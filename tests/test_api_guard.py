@@ -1167,7 +1167,8 @@ def test_partner_api_template_covers_new_operations_and_fields(tmp_path):
     for field in ("subject.kernel_caller", "object.command_line", "object.hook_id",
                   "object.thread_id", "object.module", "object.registry_path",
                   "object.value_data", "object.service_binary",
-                  "object.creation_flags", "object.parent_pid", "object.pipe_name",
+                  "object.creation_flags", "object.section_handle", "object.parent_pid",
+                  "object.pipe_name",
                   "object.privilege_mask", "object.privilege_count",
                   "object.disable_all", "object.token_information_class",
                   "object.driver_path", "object.driver_service"):
@@ -1256,6 +1257,39 @@ def test_api_guard_persistence_defense_tamper_and_token_parity():
                           "Set-MpPreference -DisableRealtimeMonitoring $true",
           "synchronous": True},
          ["defense_tamper"]),
+        ("boot_write_efi",
+         {"api": "CreateFileW", "operation": "file_write",
+          "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "file_path": r"C:\EFI\Boot\bootx64.efi", "desired_access": 0x40000000,
+          "synchronous": True},
+         ["file_tamper_abuse"]),
+        ("boot_write_bcd",
+         {"api": "CreateFileW", "operation": "file_write",
+          "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "file_path": r"C:\Boot\BCD", "desired_access": 0x40000000,
+          "synchronous": True},
+         ["file_tamper_abuse"]),
+        ("tamper_trustedinstaller_service",
+         {"api": "ChangeServiceConfigW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "service_name": "TrustedInstaller", "service_action": "config",
+          "synchronous": True},
+         ["defense_tamper"]),
+        ("tamper_trustedinstaller_registry",
+         {"api": "RegSetValueExW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+          "image": r"C:\Users\Public\dropper.exe",
+          "registry_path": r"HKLM\SYSTEM\CurrentControlSet\Services\TrustedInstaller",
+          "value_name": "Start", "value_data": "2", "synchronous": True},
+         ["defense_tamper"]),
+        ("firmware_secure_boot",
+         {"api": "SetFirmwareEnvironmentVariableW", "pid": 1111, "create_time": 10,
+          "target_pid": 1111, "image": r"C:\Users\Public\dropper.exe",
+          "value_name": "SecureBoot",
+          "registry_path": "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}",
+          "value_data": "size=1", "synchronous": True},
+         ["defense_tamper"]),
     ]
     backends = ["python"]
     if "rust" in _guard_backends():
@@ -1284,6 +1318,20 @@ def test_api_guard_persistence_defense_tamper_and_token_parity():
          "image": r"C:\Users\Public\dropper.exe",
          "registry_path": r"HKCU\Software\Vendor\App",
          "value_name": "Theme", "value_data": "dark", "synchronous": True},
+        {"api": "CreateFileW", "operation": "file_write",
+         "pid": 1111, "create_time": 10, "target_pid": 1111,
+         "image": r"C:\Windows\servicing\TrustedInstaller.exe",
+         "file_path": r"C:\EFI\Microsoft\Boot\bootmgfw.efi", "desired_access": 0x40000000,
+         "synchronous": True},
+        {"api": "ChangeServiceConfigW", "pid": 1111, "create_time": 10, "target_pid": 1111,
+         "image": r"C:\Windows\servicing\TrustedInstaller.exe",
+         "service_name": "TrustedInstaller", "service_action": "config",
+         "synchronous": True},
+        {"api": "SetFirmwareEnvironmentVariableW", "pid": 1111, "create_time": 10,
+         "target_pid": 1111, "image": r"C:\Windows\System32\svchost.exe",
+         "value_name": "SecureBoot",
+         "registry_path": "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}",
+         "value_data": "size=1", "synchronous": True},
     ]
     for event in benign:
         for backend in backends:
@@ -1483,7 +1531,7 @@ def test_api_guard_extended_operations_normalize_parity():
         file_path=r"C:\Users\Public\evil.hiv",
         service_action="config",
         service_control=0,
-        ioctl_code=0x00070004,
+        ioctl_code=0x0007C100,
         information_class=17,
         information_value=0x7FF600001234,
         url="http://example.invalid/payload.exe",
@@ -1495,7 +1543,7 @@ def test_api_guard_extended_operations_normalize_parity():
     reg_ctx = normalize_api_call(registry_raw)
     obj = reg_ctx["object"]
     assert obj["file_path"] == r"C:\Users\Public\evil.hiv"
-    assert obj["ioctl_code"] == 0x00070004
+    assert obj["ioctl_code"] == 0x0007C100
     assert obj["information_class"] == 17
     assert obj["information_value"] == 0x7FF600001234
     assert obj["network_port"] == 8443
@@ -1503,6 +1551,20 @@ def test_api_guard_extended_operations_normalize_parity():
     assert obj["user_name"] == "probe"
     if rust_core.available():
         assert rust_core.call("apiguard.normalize", event=registry_raw) == reg_ctx
+    disk_raw_write = _api(
+        "WriteFile", pid=1903, target=1903,
+        operation="device_write",
+        file_path=r"\\.\PhysicalDrive0",
+        size=65536,
+        synchronous=False,
+    )
+    write_ctx = normalize_api_call(disk_raw_write)
+    assert write_ctx["api"]["name"] == "WriteFile"
+    assert write_ctx["api"]["operation"] == "device_write"
+    assert write_ctx["object"]["file_path"] == r"\\.\PhysicalDrive0"
+    assert write_ctx["object"]["size"] == 65536
+    if rust_core.available():
+        assert rust_core.call("apiguard.normalize", event=disk_raw_write) == write_ctx
 
 
 def test_api_guard_extended_api_detectors_rust_python_parity():
@@ -1517,7 +1579,7 @@ def test_api_guard_extended_api_detectors_rust_python_parity():
             "image": r"C:\Users\Public\dropper.exe", "operation": "file_move",
             "file_path": r"C:\Windows\System32\kernel32.dll",
             "file_target": r"C:\Users\Public\k.dll", "synchronous": True,
-        }, "file_tamper_abuse", "high"),
+        }, "file_tamper_abuse", "critical"),
         ("raw_disk_open", {
             "api": "CreateFileW", "pid": 2103, "create_time": 10, "target_pid": 2103,
             "image": r"C:\Users\Public\dropper.exe", "operation": "device_open",
@@ -1527,7 +1589,60 @@ def test_api_guard_extended_api_detectors_rust_python_parity():
         ("disk_ioctl", {
             "api": "DeviceIoControl", "pid": 2104, "create_time": 10, "target_pid": 2104,
             "image": r"C:\Users\Public\dropper.exe", "operation": "device_control",
-            "ioctl_code": 0x00070004, "synchronous": True,
+            "ioctl_code": 0x0007C100, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("volume_lock_fsctl", {
+            "api": "NtFsControlFile", "pid": 2121, "create_time": 10, "target_pid": 2121,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_control",
+            "ioctl_code": 0x00090018, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("volume_dismount_fsctl", {
+            "api": "NtFsControlFile", "pid": 2122, "create_time": 10, "target_pid": 2122,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_control",
+            "ioctl_code": 0x00090020, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_disk_write", {
+            "api": "WriteFile", "pid": 2114, "create_time": 10, "target_pid": 2114,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_write",
+            "file_path": r"\\.\PhysicalDrive0", "size": 65536, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_disk_gather_write", {
+            "api": "NtWriteFileGather", "pid": 2120, "create_time": 10, "target_pid": 2120,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_write",
+            "file_path": r"\\.\PhysicalDrive0", "size": 4096, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_drive_open", {
+            "api": "CreateFileW", "pid": 2115, "create_time": 10, "target_pid": 2115,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_open",
+            "file_path": r"\\.\C:", "desired_access": 0xC0000002,
+            "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_drive_write", {
+            "api": "WriteFile", "pid": 2116, "create_time": 10, "target_pid": 2116,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_write",
+            "file_path": r"\\.\C:", "size": 512, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_drive_section_write", {
+            "api": "NtCreateSection", "pid": 2117, "create_time": 10, "target_pid": 2117,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "section",
+            "file_path": r"\\.\C:", "protection": 4, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_drive_section_ex_write", {
+            "api": "NtCreateSectionEx", "pid": 2117, "create_time": 10, "target_pid": 2117,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "section",
+            "file_path": r"\\.\C:", "protection": 4, "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_nt_disk_open", {
+            "api": "CreateFileW", "pid": 2118, "create_time": 10, "target_pid": 2118,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_open",
+            "file_path": r"\\.\Harddisk0\DR0", "desired_access": 0xC0000002,
+            "synchronous": True,
+        }, "file_tamper_abuse", "critical"),
+        ("raw_nt_partition_open", {
+            "api": "NtOpenFile", "pid": 2119, "create_time": 10, "target_pid": 2119,
+            "image": r"C:\Users\Public\dropper.exe", "operation": "device_open",
+            "file_path": r"\Device\Harddisk0\Partition1", "desired_access": 0xC0000002,
+            "synchronous": True,
         }, "file_tamper_abuse", "critical"),
         ("dll_sideload", {
             "api": "LdrLoadDll", "pid": 2105, "create_time": 10, "target_pid": 2105,
@@ -1585,6 +1700,9 @@ def test_api_guard_extended_api_detectors_rust_python_parity():
         {"api": "CreateFileW", "pid": 2202, "create_time": 10, "target_pid": 2202,
          "image": r"C:\Windows\System32\svchost.exe", "operation": "device_open",
          "file_path": r"\\.\PhysicalDrive0", "desired_access": 0, "synchronous": True},
+        {"api": "WriteFile", "pid": 2208, "create_time": 10, "target_pid": 2208,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "device_write",
+         "file_path": r"\\.\PhysicalDrive0", "size": 512, "synchronous": True},
         {"api": "NtSetInformationThread", "pid": 2203, "create_time": 10, "target_pid": 2203,
          "image": r"C:\Windows\System32\svchost.exe", "operation": "defense_evasion",
          "information_class": 17, "synchronous": False},
@@ -1601,6 +1719,17 @@ def test_api_guard_extended_api_detectors_rust_python_parity():
         {"api": "CryptUnprotectData", "pid": 2207, "create_time": 10, "target_pid": 2207,
          "image": r"C:\Windows\System32\svchost.exe", "operation": "dpapi_decrypt",
          "synchronous": True},
+        {"api": "NtCreateSection", "pid": 2209, "create_time": 10, "target_pid": 2210,
+         "image": r"C:\Users\Public\dropper.exe", "operation": "section",
+         "file_path": r"\Device\HarddiskVolume3\Windows\System32\app.dll",
+         "protection": 4, "synchronous": True},
+        {"api": "WriteFile", "pid": 2211, "create_time": 10, "target_pid": 2211,
+         "image": r"C:\Users\Public\dropper.exe", "operation": "device_write",
+         "file_path": r"\Device\HarddiskVolume3\Windows\System32\kernel32.dll",
+         "size": 512, "synchronous": True},
+        {"api": "NtCreateSection", "pid": 2212, "create_time": 10, "target_pid": 2212,
+         "image": r"C:\Windows\System32\svchost.exe", "operation": "section",
+         "file_path": r"\\.\C:", "protection": 4, "synchronous": True},
     ]
     backends = ["python"]
     if "rust" in _guard_backends():
@@ -1627,3 +1756,591 @@ def test_api_guard_extended_api_detectors_rust_python_parity():
                 if callable(close):
                     close()
             assert res["findings"] == [], (backend, event["api"], res)
+
+
+@pytest.mark.parametrize("api_name, canonical", [
+    ("LoadLibraryA", "LoadLibraryA"),
+    ("LoadLibraryW", "LoadLibraryW"),
+    ("LoadLibraryExA", "LoadLibraryExA"),
+    ("LoadLibraryExW", "LoadLibraryExW"),
+    ("LoadPackagedLibrary", "LoadPackagedLibrary"),
+])
+def test_load_library_aliases_normalize_to_module_load(api_name, canonical):
+    ctx = normalize_api_call(_api(
+        api_name, module=r"C:\Users\Public\version.dll"))
+    assert ctx["api"]["name"] == canonical
+    assert ctx["api"]["operation"] == "module_load"
+    assert ctx["api"]["family"] == "module"
+    assert ctx["object"]["module"] == r"C:\Users\Public\version.dll"
+
+
+def test_dll_sideload_detector_covers_hijack_relative_unc_and_recycle_paths():
+    cases = [
+        ("expanded_name_programdata", "LoadLibraryW",
+         r"C:\Windows\System32\trusted.exe", r"C:\ProgramData\wintrust.dll",
+         "critical", "DLL 侧加载（已知可劫持模块名）"),
+        ("relative_known_dll", "LoadLibraryExW",
+         r"C:\Windows\System32\trusted.exe", r".\version.dll",
+         "critical", "DLL 劫持（相对路径加载已知可劫持模块）"),
+        ("parent_traversal_known_dll", "LoadLibraryW",
+         r"C:\Program Files\App\app.exe", r"..\..\version.dll",
+         "critical", "DLL 劫持（相对路径加载已知可劫持模块）"),
+        ("unc_known_dll_untrusted", "LdrLoadDll",
+         r"C:\Users\Bob\Downloads\app.exe", r"\\fileserver\share\version.dll",
+         "high", "DLL 侧加载（已知可劫持模块名）"),
+        ("recycle_bin_trusted", "LoadLibraryW",
+         r"C:\Windows\System32\trusted.exe", r"C:\$Recycle.Bin\S-1-5\evil.dll",
+         "critical", "可信进程从可疑目录加载 DLL"),
+        ("recycler_trusted", "LoadLibraryW",
+         r"C:\Windows\System32\trusted.exe", r"C:\RECYCLER\evil.dll",
+         "critical", "可信进程从可疑目录加载 DLL"),
+    ]
+    for name, api_name, caller, module, severity, title in cases:
+        for backend in _guard_backends():
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(_api(
+                    api_name, pid=3001, target=3001, image=caller,
+                    module=module, synchronous=True), now=100.0)
+            finally:
+                guard.close()
+            assert [row["detector"] for row in res["findings"]] == ["dll_side_load_abuse"], (
+                name, backend, res)
+            assert res["findings"][0]["severity"] == severity, (name, backend, res)
+            assert res["findings"][0]["title"] == title, (name, backend, res)
+            assert res["decision"]["action"] == "block"
+    benign = [
+        ("system_path", "LoadLibraryW", r"C:\Windows\System32\trusted.exe",
+         r"C:\Windows\System32\version.dll"),
+        ("bare_name", "LoadLibraryW", r"C:\Windows\System32\trusted.exe", "version.dll"),
+        ("relative_unknown_trusted", "LoadLibraryExW",
+         r"C:\Windows\System32\trusted.exe", r".\plugin.dll"),
+        ("program_files_unknown", "LdrLoadDll",
+         r"C:\Windows\System32\trusted.exe", r"C:\Program Files\App\plugin.dll"),
+    ]
+    for name, api_name, caller, module in benign:
+        for backend in _guard_backends():
+            guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+            try:
+                res = guard.ingest(_api(
+                    api_name, pid=3002, target=3002, image=caller,
+                    module=module, synchronous=True), now=100.0)
+            finally:
+                guard.close()
+            assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_low_risk_hook_id_with_suspicious_module_is_blocked(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        res = guard.ingest(_api(
+            "SetWindowsHookExW", pid=3333, target=0, hook_id=4, thread_id=0,
+            module=r"C:\Users\Public\version.dll", synchronous=True), now=100.0)
+    finally:
+        guard.close()
+    assert [row["detector"] for row in res["findings"]] == ["global_hook"]
+    assert res["findings"][0]["severity"] == "high"
+    assert res["findings"][0]["title"] == "全局钩子从可疑路径加载模块"
+    assert res["decision"]["action"] == "block"
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_process_hollowing_detects_section_mapping_without_write(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        guard.ingest(_api("SuspendProcess", pid=5101, target=5102), now=1.0)
+        guard.ingest(_api(
+            "NtMapViewOfSection", pid=5101, target=5102, protection=0x20,
+            synchronous=True), now=2.0)
+        res = guard.ingest(_api(
+            "SetThreadContext", pid=5101, target=5102, synchronous=True), now=3.0)
+    finally:
+        guard.close()
+    detectors = {row["detector"] for row in res["findings"]}
+    assert "process_hollowing" in detectors
+    assert res["decision"]["action"] == "block"
+
+
+@pytest.mark.parametrize("api_name, canonical", [
+    ("SetDllDirectoryA", "SetDllDirectoryA"),
+    ("SetDllDirectoryW", "SetDllDirectoryW"),
+    ("AddDllDirectory", "AddDllDirectory"),
+])
+def test_dll_search_path_aliases_normalize_to_module_load(api_name, canonical):
+    ctx = normalize_api_call(_api(api_name, module=r"C:\Users\Public\plugins"))
+    assert ctx["api"]["name"] == canonical
+    assert ctx["api"]["operation"] == "module_load"
+    assert ctx["api"]["family"] == "module"
+    assert ctx["object"]["module"] == r"C:\Users\Public\plugins"
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_dll_search_path_hijack_detection_and_benign_controls(backend):
+    cases = [
+        ("set_public", "SetDllDirectoryW", r"C:\Users\Public\dropper.exe",
+         r"C:\Users\Public\plugins", "high"),
+        ("set_temp_trusted", "SetDllDirectoryW", r"C:\Windows\System32\trusted.exe",
+         r"C:\Temp\plugins", "critical"),
+        ("set_unc", "SetDllDirectoryA", r"C:\ProgramData\App\app.exe",
+         r"\\fileserver\share\plugins", "high"),
+        ("add_public_trusted", "AddDllDirectory", r"C:\Windows\System32\trusted.exe",
+         r"C:\Users\Public\plugins\\", "critical"),
+        ("add_local_temp", "AddDllDirectory", r"C:\Users\Bob\AppData\Local\Temp\x.exe",
+         r"C:\Users\Bob\AppData\Local\Temp\plugins", "high"),
+        ("set_parent_traversal", "SetDllDirectoryW", r"C:\Windows\System32\trusted.exe",
+         r"..\plugins", "critical"),
+        ("add_drive_relative", "AddDllDirectory", r"C:\Windows\System32\trusted.exe",
+         r"C:plugins", "critical"),
+    ]
+    for name, api_name, caller, path, severity in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=3101, target=3101, image=caller, module=path,
+                synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["dll_side_load_abuse"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == severity, (name, backend, res)
+        assert res["findings"][0]["title"] == "DLL 搜索路径被设为可疑目录"
+        assert res["decision"]["action"] == "block"
+    benign = [
+        ("restore_default", "SetDllDirectoryW", r"C:\Windows\System32\trusted.exe", ""),
+        ("system_plugins", "SetDllDirectoryW", r"C:\Windows\System32\trusted.exe",
+         r"C:\Windows\System32\plugins"),
+        ("program_files_plugins", "SetDllDirectoryA", r"C:\Users\Public\dropper.exe",
+         r"C:\Program Files\App\plugins"),
+        ("program_files_add", "AddDllDirectory", r"C:\Program Files\App\app.exe",
+         r"C:\Program Files\App\plugins"),
+    ]
+    for name, api_name, caller, path in benign:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=3102, target=3102, image=caller, module=path,
+                synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_dll_plant_write_detection_and_trusted_controls(backend):
+    cases = [
+        ("system_dll_from_public", r"C:\Users\Public\dropper.exe",
+         r"C:\Windows\System32\version.dll", "critical",
+         "系统目录 DLL 被写入（DLL 植入/劫持）"),
+        ("system_dll_from_program_files", r"C:\Program Files\App\app.exe",
+         r"C:\Windows\System32\version.dll", "high",
+         "系统目录 DLL 被写入（DLL 植入/劫持）"),
+        ("program_dll_from_public", r"C:\Users\Public\dropper.exe",
+         r"C:\Program Files\App\plugin.ocx", "high",
+         "程序目录 DLL 被可疑进程写入（DLL 植入）"),
+    ]
+    for name, caller, target, severity, title in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                "CreateFileW", pid=3201, target=3201, image=caller,
+                operation="file_write", file_path=target,
+                desired_access=0x40000000, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["file_tamper_abuse"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == severity, (name, backend, res)
+        assert res["findings"][0]["title"] == title
+        assert res["decision"]["action"] == "block"
+    benign = [
+        ("windows_servicing", r"C:\Windows\System32\servicing.exe",
+         r"C:\Windows\System32\version.dll"),
+        ("app_updates_own_dll", r"C:\Program Files\App\app.exe",
+         r"C:\Program Files\App\plugin.dll"),
+        ("non_module_write", r"C:\Users\Public\dropper.exe",
+         r"C:\Program Files\App\readme.txt"),
+        ("user_dir_dll", r"C:\Users\Public\dropper.exe",
+         r"C:\Users\Public\plugin.dll"),
+    ]
+    for name, caller, target in benign:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                "CreateFileW", pid=3202, target=3202, image=caller,
+                operation="file_write", file_path=target,
+                desired_access=0x40000000, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_sensitive_process_remote_execution_blocked_without_memory_write(backend):
+    cases = [
+        ("lsass_thread", "CreateRemoteThread", r"C:\Windows\System32\lsass.exe"),
+        ("lsass_apc", "QueueUserAPC", r"C:\Windows\System32\lsass.exe"),
+        ("explorer_context", "SetThreadContext", r"C:\Windows\explorer.exe"),
+        ("dreamav_thread", "CreateRemoteThread", r"C:\Program Files\DreamAV\DreamAV.exe"),
+    ]
+    for name, api_name, target_image in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5301, target=5302, target_image=target_image,
+                synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["remote_injection"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == "critical"
+        assert res["findings"][0]["title"] == "向关键进程执行远程注入"
+        assert res["decision"]["action"] == "block"
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        benign = guard.ingest(_api(
+            "CreateRemoteThread", pid=5303, target=5304,
+            image=r"C:\Windows\System32\trusted.exe",
+            target_image=r"C:\Windows\System32\victim.exe",
+            synchronous=True), now=100.0)
+    finally:
+        guard.close()
+    assert benign["findings"] == []
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_knowndlls_registry_tamper_and_delete_blocked(backend):
+    key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs"
+    cases = [
+        ("set_public", "RegSetValueExW", r"C:\Users\Public\dropper.exe",
+         "registry_set", "KnownDlls 劫持配置被篡改"),
+        ("delete_public", "RegDeleteValueW", r"C:\Users\Public\dropper.exe",
+         "registry_delete", "KnownDlls 劫持配置被删除"),
+        ("delete_programdata", "RegDeleteKeyW", r"C:\ProgramData\dropper.exe",
+         "registry_delete", "KnownDlls 劫持配置被删除"),
+    ]
+    for name, api_name, caller, operation, title in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5401, target=5401, image=caller,
+                operation=operation, registry_path=key + r"\version",
+                value_name="version", value_data=r"C:\Users\Public\fake.dll",
+                synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["defense_tamper"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == "critical"
+        assert res["findings"][0]["title"] == title
+        assert res["decision"]["action"] == "block"
+    for api_name, operation in (("RegSetValueExW", "registry_set"),
+                                ("RegDeleteValueW", "registry_delete")):
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5402, target=5402,
+                image=r"C:\Windows\System32\services.exe",
+                operation=operation, registry_path=key,
+                value_name="version", synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (api_name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_repeated_remote_apc_injection_without_memory_write(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        first = guard.ingest(_api(
+            "QueueUserAPC", pid=5501, target=5502, synchronous=True), now=1.0)
+        second = guard.ingest(_api(
+            "QueueUserAPC", pid=5501, target=5502, synchronous=True), now=2.0)
+    finally:
+        guard.close()
+    assert first["findings"] == []
+    assert [row["detector"] for row in second["findings"]] == ["remote_injection"]
+    assert second["findings"][0]["severity"] == "high"
+    assert second["findings"][0]["title"] == "跨进程 APC 队列注入"
+    assert second["decision"]["action"] == "block"
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        guard.ingest(_api("QueueUserAPC", pid=5503, target=5504, synchronous=True), now=1.0)
+        trusted = guard.ingest(_api(
+            "QueueUserAPC", pid=5503, target=5504,
+            image=r"C:\Windows\System32\trusted.exe", synchronous=True), now=2.0)
+    finally:
+        guard.close()
+    assert trusted["findings"] == []
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_process_creation_from_section_handle_detected(backend):
+    ctx = normalize_api_call(_api("NtCreateProcessEx", section=0x1430))
+    assert ctx["api"]["name"] == "NtCreateProcessEx"
+    assert ctx["api"]["operation"] == "process_create"
+    assert ctx["object"]["section_handle"] == 0x1430
+    for api_name, caller in (
+        ("NtCreateProcessEx", r"C:\Users\Public\dropper.exe"),
+        ("NtCreateProcess", r"C:\ProgramData\dropper.exe"),
+    ):
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5601, target=5602, image=caller,
+                section_handle=0x1430, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["process_hollowing"], (
+            api_name, backend, res)
+        assert res["findings"][0]["severity"] == "critical"
+        assert res["findings"][0]["title"] == "从内存节区直接创建进程（进程幽灵/替身注入）"
+        assert res["decision"]["action"] == "block"
+    benign_cases = [
+        (r"C:\Windows\System32\smss.exe", 0x1430),
+        (r"C:\Program Files\App\app.exe", 0),
+        (r"C:\Users\Public\dropper.exe", 0),
+    ]
+    for caller, section_handle in benign_cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                "NtCreateProcessEx", pid=5603, target=5603, image=caller,
+                section_handle=section_handle, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (caller, section_handle, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_process_reflection_injection_and_alert_resume_chain(backend):
+    ctx = normalize_api_call(_api("RtlCreateProcessReflection"))
+    assert ctx["api"]["name"] == "RtlCreateProcessReflection"
+    assert ctx["api"]["operation"] == "process_create"
+    for caller, severity in (
+        (r"C:\Users\Public\dropper.exe", "critical"),
+        (r"C:\Tools\worker.exe", "high"),
+    ):
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                "RtlCreateProcessReflection", pid=5651, target=5651, image=caller,
+                synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["process_hollowing"], (
+            caller, backend, res)
+        assert res["findings"][0]["severity"] == severity
+        assert res["findings"][0]["title"] == "进程反射克隆执行代码（Process Reflection 注入）"
+        assert res["decision"]["action"] == "block"
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        trusted = guard.ingest(_api(
+            "RtlCreateProcessReflection", pid=5652, target=5652,
+            image=r"C:\Windows\System32\WerFault.exe", synchronous=True), now=100.0)
+    finally:
+        guard.close()
+    assert trusted["findings"] == [], (backend, trusted)
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        guard.ingest(_api(
+            "NtSuspendThread", pid=5653, target=5654, synchronous=True), now=1.0)
+        guard.ingest(_api(
+            "NtWriteVirtualMemory", pid=5653, target=5654, size=16,
+            synchronous=True), now=2.0)
+        resumed = guard.ingest(_api(
+            "NtAlertResumeThread", pid=5653, target=5654, synchronous=True), now=3.0)
+    finally:
+        guard.close()
+    assert [row["detector"] for row in resumed["findings"]] == ["process_hollowing"], (
+        backend, resumed)
+    assert resumed["findings"][0]["severity"] == "critical"
+    assert resumed["decision"]["action"] == "block"
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_module_delete_move_detection_and_trusted_controls(backend):
+    cases = [
+        ("system_dll_delete_public", "DeleteFileW", r"C:\Users\Public\dropper.exe",
+         "file_delete", r"C:\Windows\System32\version.dll", None,
+         "critical", "系统目录 DLL 被删除或移动（DLL 劫持准备）"),
+        ("system_dll_move_programdata", "MoveFileExW", r"C:\ProgramData\dropper.exe",
+         "file_move", r"C:\Windows\SysWOW64\version.dll",
+         r"C:\ProgramData\version.dll",
+         "critical", "系统目录 DLL 被删除或移动（DLL 劫持准备）"),
+        ("system_dll_delete_program_files", "DeleteFileW",
+         r"C:\Program Files\Vendor\App\app.exe", "file_delete",
+         r"C:\Windows\System32\version.dll", None,
+         "high", "系统目录 DLL 被删除或移动（DLL 劫持准备）"),
+        ("program_dll_delete_public", "DeleteFileW", r"C:\Users\Public\dropper.exe",
+         "file_delete", r"C:\Program Files\App\plugin.dll", None,
+         "high", "程序目录 DLL 被删除或移动（DLL 劫持准备）"),
+        ("program_dll_move_public", "MoveFileExW", r"C:\Users\Public\dropper.exe",
+         "file_move", r"C:\Program Files (x86)\App\plugin.ocx",
+         r"C:\Users\Public\plugin.ocx",
+         "high", "程序目录 DLL 被删除或移动（DLL 劫持准备）"),
+    ]
+    for name, api_name, caller, operation, path, target, severity, title in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            extra = {"file_path": path}
+            if target is not None:
+                extra["file_target"] = target
+            res = guard.ingest(_api(
+                api_name, pid=5701, target=5701, image=caller,
+                operation=operation, synchronous=True, **extra), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["file_tamper_abuse"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == severity, (name, backend, res)
+        assert res["findings"][0]["title"] == title, (name, backend, res)
+        assert res["decision"]["action"] == "block"
+    benign_cases = [
+        ("windows_service", "DeleteFileW", r"C:\Windows\System32\servicing.exe",
+         "file_delete", r"C:\Windows\System32\version.dll", None),
+        ("program_files_self_update", "DeleteFileW", r"C:\Program Files\App\app.exe",
+         "file_delete", r"C:\Program Files\App\plugin.dll", None),
+        ("program_files_self_move", "MoveFileExW", r"C:\Program Files\App\app.exe",
+         "file_move", r"C:\Program Files\App\plugin.dll",
+         r"C:\Program Files\App\plugin.bak"),
+        ("public_non_module", "DeleteFileW", r"C:\Users\Public\dropper.exe",
+         "file_delete", r"C:\Program Files\App\readme.txt", None),
+    ]
+    for name, api_name, caller, operation, path, target in benign_cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            extra = {"file_path": path}
+            if target is not None:
+                extra["file_target"] = target
+            res = guard.ingest(_api(
+                api_name, pid=5702, target=5702, image=caller,
+                operation=operation, synchronous=True, **extra), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_module_link_creation_detection_and_trusted_controls(backend):
+    ctx = normalize_api_call(_api(
+        "CreateHardLinkW", file_path=r"C:\Windows\System32\version.dll",
+        file_target=r"C:\Users\Public\fake.dll"))
+    assert ctx["api"]["name"] == "CreateHardLinkW"
+    assert ctx["api"]["operation"] == "file_write"
+    assert ctx["object"]["file_path"] == r"C:\Windows\System32\version.dll"
+    assert ctx["object"]["file_target"] == r"C:\Users\Public\fake.dll"
+    cases = [
+        ("hardlink_system_public", "CreateHardLinkW", r"C:\Users\Public\dropper.exe",
+         r"C:\Windows\System32\version.dll", r"C:\Users\Public\fake.dll",
+         "critical", "系统目录 DLL 被链接植入（DLL 劫持）"),
+        ("symlink_system_programdata", "CreateSymbolicLinkW",
+         r"C:\ProgramData\dropper.exe", r"C:\Windows\SysWOW64\version.dll",
+         r"C:\ProgramData\fake.dll",
+         "critical", "系统目录 DLL 被链接植入（DLL 劫持）"),
+        ("symlink_program_public", "CreateSymbolicLinkA", r"C:\Users\Public\dropper.exe",
+         r"C:\Program Files\App\plugin.dll", r"C:\Users\Public\fake.dll",
+         "high", "程序目录 DLL 被可疑进程链接植入（DLL 劫持）"),
+        ("hardlink_program_public", "CreateHardLinkA", r"C:\Users\Public\dropper.exe",
+         r"C:\Program Files (x86)\App\plugin.ocx", r"C:\Users\Public\fake.ocx",
+         "high", "程序目录 DLL 被可疑进程链接植入（DLL 劫持）"),
+    ]
+    for name, api_name, caller, path, target, severity, title in cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5801, target=5801, image=caller,
+                file_path=path, file_target=target, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert [row["detector"] for row in res["findings"]] == ["file_tamper_abuse"], (
+            name, backend, res)
+        assert res["findings"][0]["severity"] == severity, (name, backend, res)
+        assert res["findings"][0]["title"] == title, (name, backend, res)
+        assert res["decision"]["action"] == "block"
+    benign_cases = [
+        ("windows_service", "CreateHardLinkW", r"C:\Windows\System32\trusted.exe",
+         r"C:\Windows\System32\version.dll", r"C:\Users\Public\fake.dll"),
+        ("program_files_self", "CreateSymbolicLinkW", r"C:\Program Files\App\app.exe",
+         r"C:\Program Files\App\plugin.dll", r"C:\Program Files\App\real.dll"),
+        ("public_user_dir", "CreateHardLinkW", r"C:\Users\Public\dropper.exe",
+         r"C:\Users\Public\plugin.dll", r"C:\Users\Public\real.dll"),
+    ]
+    for name, api_name, caller, path, target in benign_cases:
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            res = guard.ingest(_api(
+                api_name, pid=5802, target=5802, image=caller,
+                file_path=path, file_target=target, synchronous=True), now=100.0)
+        finally:
+            guard.close()
+        assert res["findings"] == [], (name, backend, res)
+
+
+@pytest.mark.parametrize("api_name,canonical,operation", [
+    ("QueueUserAPC2", "QueueUserAPC2", "apc"),
+    ("NtQueueApcThreadEx", "NtQueueApcThreadEx", "apc"),
+    ("NtQueueApcThreadEx2", "NtQueueApcThreadEx2", "apc"),
+    ("NtCreateThread", "NtCreateThread", "thread_create"),
+    ("NtAllocateVirtualMemoryEx", "NtAllocateVirtualMemoryEx", "alloc"),
+    ("NtMapViewOfSectionEx", "NtMapViewOfSectionEx", "mapview"),
+    ("ZwMapViewOfSectionEx", "NtMapViewOfSectionEx", "mapview"),
+    ("NtUnmapViewOfSectionEx", "NtUnmapViewOfSectionEx", "unmap"),
+    ("ZwUnmapViewOfSectionEx", "NtUnmapViewOfSectionEx", "unmap"),
+    ("Wow64SuspendThread", "Wow64SuspendThread", "suspend"),
+    ("NtAlertResumeThread", "NtAlertResumeThread", "resume"),
+    ("RtlCreateProcessReflection", "RtlCreateProcessReflection", "process_create"),
+])
+def test_modern_injection_api_aliases_normalize(api_name, canonical, operation):
+    from dreamav import rust_core
+    ctx = normalize_api_call(_api(api_name, protection=0x40, size=0x1000))
+    assert ctx["api"]["name"] == canonical
+    assert ctx["api"]["operation"] == operation
+    if rust_core.available():
+        assert rust_core.call("apiguard.normalize", event=_api(
+            api_name, protection=0x40, size=0x1000)) == ctx
+
+
+@pytest.mark.parametrize("backend", _guard_backends())
+def test_modern_injection_api_chain_and_apc_aliases_detected(backend):
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        first = guard.ingest(_api(
+            "NtAllocateVirtualMemoryEx", pid=5901, target=5902,
+            protection=0x40, size=0x1000, synchronous=True), now=1.0)
+        second = guard.ingest(_api(
+            "NtCreateThreadEx", pid=5901, target=5902, synchronous=True), now=2.0)
+    finally:
+        guard.close()
+    assert first["findings"] == []
+    detectors = [row["detector"] for row in second["findings"]]
+    assert "remote_injection" in detectors, (backend, second)
+    injection = next(row for row in second["findings"]
+                     if row["detector"] == "remote_injection")
+    assert injection["severity"] == "high"
+    for base_pid, api_name in enumerate(
+            ("QueueUserAPC2", "NtQueueApcThreadEx", "NtQueueApcThreadEx2"), start=5910):
+        guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+        try:
+            one = guard.ingest(_api(
+                api_name, pid=base_pid, target=5999, synchronous=True), now=1.0)
+            two = guard.ingest(_api(
+                api_name, pid=base_pid, target=5999, synchronous=True), now=2.0)
+        finally:
+            guard.close()
+        assert one["findings"] == [], (api_name, backend, one)
+        assert [row["detector"] for row in two["findings"]] == ["remote_injection"], (
+            api_name, backend, two)
+        assert two["findings"][0]["title"] == "跨进程 APC 队列注入"
+    guard = ApiBehaviorGuard({"mode": "protect"}, backend=backend)
+    try:
+        map1 = guard.ingest(_api(
+            "NtMapViewOfSectionEx", pid=5930, target=5931,
+            protection=0x40, size=0x1000, synchronous=True), now=1.0)
+        map2 = guard.ingest(_api(
+            "NtQueueApcThreadEx2", pid=5930, target=5931, synchronous=True), now=2.0)
+    finally:
+        guard.close()
+    assert map1["findings"] == []
+    assert "remote_injection" in [row["detector"] for row in map2["findings"]]
+

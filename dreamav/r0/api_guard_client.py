@@ -689,6 +689,41 @@ def _flag_names(mask: int, names: dict[int, str]) -> list[str]:
     return [name for bit, name in names.items() if mask & bit]
 
 
+def readiness_error(version: dict[str, Any], status: dict[str, Any] | None = None) -> str:
+    """Validate the fixed wire layout and all six registered callbacks, without I/O.
+
+    GET_STATUS.Enabled is always 1 in this ABI, even if registration only
+    partially succeeded or no tenant has installed any rules.
+    """
+    if not isinstance(version, dict):
+        return "DreamAVApiGuard 版本信息无效"
+    # These sizes are compiled into the ctypes rule/event arrays. A larger
+    # buffer on one side is not automatically compatible with the other.
+    expected = {"abi_version": ABI_VERSION, "driver_version_code": DRIVER_VERSION,
+                "driver_version": DRIVER_VERSION_TEXT, "callback_mask": CB_ALL,
+                "max_rules": MAX_RULES, "max_events": MAX_EVENTS, "event_batch": EVENT_BATCH,
+                "max_owners": MAX_OWNERS, "events_per_owner": EVENTS_PER_OWNER}
+    for field, value in expected.items():
+        actual = version.get(field)
+        if type(actual) is not type(value) or actual != value:
+            return f"DreamAVApiGuard {field} 不匹配：{actual!r}，需要 {value!r}"
+    if status is None:
+        return ""
+    if not isinstance(status, dict):
+        return "DreamAVApiGuard 状态信息无效"
+    for field in ("abi_version", "driver_version_code", "driver_version", "callback_mask"):
+        actual = status.get(field)
+        if type(actual) is not type(expected[field]) or actual != expected[field]:
+            return f"DreamAVApiGuard 状态与版本中的 {field} 不一致：{actual!r}"
+    if status.get("enabled") is not True or status.get("mode") not in ("monitor", "block"):
+        return "DreamAVApiGuard 未启用或工作模式不受支持"
+    count = status.get("rule_count")
+    limit = MAX_OWNER_RULES if status.get("scope") == "tenant" else MAX_RULES
+    if type(count) is not int or not 0 <= count <= limit:
+        return "DreamAVApiGuard 规则数量无效"
+    return ""
+
+
 def _status_dict(value: _Status, *, device: str | None = None,
                  read_only: bool | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
@@ -833,7 +868,9 @@ def _event_to_dict(value: _Event) -> dict[str, Any]:
         "applied_access_hex": f"0x{int(value.applied_access):08X}",
         "result_status": result_status,
         "result_status_hex": f"0x{result_status:08X}",
-        "blocked": result_status == STATUS_ACCESS_DENIED,
+        # Older drivers reported a shared denial to monitor-only owners too.
+        "blocked": (result_status == STATUS_ACCESS_DENIED and action_code == ACTION_BLOCK
+                    and not (flags & EVENT_FLAG_WOULD_BLOCK)),
         "flags": flags,
         "flag_names": _flag_names(flags, EVENT_FLAG_NAMES),
         "caller": caller_display,
@@ -1088,14 +1125,20 @@ def probe(device: str = DEFAULT_DEVICE, owner_id: int | None = None) -> dict[str
     to inspect a single tenant without modifying anything.
     """
     client = ApiGuardClient(device, owner_id=OWNER_SYSTEM)
+    opened = False
     try:
         client.open(fallback_read_only=True)
+        opened = True
         status = client.status(owner_id=owner_id)
         version = client.version()
-        return {**status, "device": device, "version": version,
+        error = readiness_error(version, status)
+        return {**status, "available": True, "device": device, "version": version,
+                "ready": not error, "active": not error and status["rule_count"] > 0,
+                "degraded": bool(error or status.get("last_error")), "error": error,
                 "read_only": client.read_only}
     except Exception as exc:  # noqa: BLE001 - probe must never break the caller
-        return {"available": False, "device": device,
+        return {"available": opened, "device": device, "ready": False,
+                "active": False, "degraded": opened,
                 "error": f"{type(exc).__name__}: {exc}"}
     finally:
         client.close()

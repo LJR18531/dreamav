@@ -152,10 +152,21 @@ def test_rust_apirules_evaluate_direct_and_json_fallback(monkeypatch: pytest.Mon
     assert matches == expected
 
     # Old DLL: force the evaluator capability flag off and verify the JSON op is used.
-    monkeypatch.setattr(rust_core, "call", lambda op, **fields: {"matches": [{"rule_id": "fake.fallback", "op": op}]})
+    # 伪造命中必须与已加载内置规则元数据一致，才能通过回包校验。
+    fake_rule = rp._RULE_BY_ID["dreamav.api.memory_injection.remote_write_lsass"]
+    sentinel = {
+        "rule_id": fake_rule["id"],
+        "severity": fake_rule["severity"],
+        "enforcement": fake_rule["enforcement"],
+        "score": fake_rule["dreamav"]["score"],
+        "op": "apirules.evaluate",
+    }
+    monkeypatch.setattr(
+        rust_core, "call",
+        lambda op, **fields: {"matches": [dict(sentinel, op=op)]})
     monkeypatch.setattr(rust_core, "apirules_uses_direct_evaluator", lambda: False)
     fallback = rp.evaluate_builtin_api_rules(ROOT_EVENT)
-    assert fallback == [{"rule_id": "fake.fallback", "op": "apirules.evaluate"}]
+    assert fallback == [sentinel]
 
 
 def test_rust_core_direct_wrappers_fallback_without_symbols(monkeypatch: pytest.MonkeyPatch):

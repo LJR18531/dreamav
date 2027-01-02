@@ -17,6 +17,7 @@ pub const BOOT_SCHEMA: u32 = 1;
 const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VBR_COUNT: usize = 64;
 const MAX_GPT_ENTRIES: u32 = 4096;
+const ESP_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const HIGH_ENTROPY_THRESHOLD: f64 = 7.2;
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +129,8 @@ pub struct GptReport {
     pub entry_count: u32,
     pub entry_size: u32,
     pub partitions: Vec<GptPartition>,
+    pub esp_present: bool,
+    pub esp_partitions: Vec<u32>,
     pub anomalies: Vec<BootAnomaly>,
 }
 
@@ -153,6 +156,8 @@ impl Default for GptReport {
             entry_count: 0,
             entry_size: 0,
             partitions: Vec::new(),
+            esp_present: false,
+            esp_partitions: Vec::new(),
             anomalies: Vec::new(),
         }
     }
@@ -1142,6 +1147,13 @@ pub fn analyze_gpt(
         report.entry_count = side.header.entry_count;
         report.entry_size = side.header.entry_size;
         report.partitions = side.entries.clone();
+        report.esp_partitions = report
+            .partitions
+            .iter()
+            .filter(|p| p.type_guid.eq_ignore_ascii_case(ESP_TYPE_GUID))
+            .map(|p| p.index)
+            .collect();
+        report.esp_present = !report.esp_partitions.is_empty();
     }
     report.valid = match (primary_side.as_ref(), backup_side.as_ref()) {
         (Some(p), Some(b)) => p.valid && b.valid && report.backup_matches != Some(false),
@@ -1606,7 +1618,15 @@ mod tests {
         let mut entries_buf = vec![0u8; entry_bytes_len];
         for (i, (first, last, name)) in entries.iter().enumerate() {
             let base = i * entry_size;
-            entries_buf[base..base + 16].copy_from_slice(&guid_bytes((i + 1) as u8));
+            if *name == "EFI System" {
+                // Mixed-endian GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+                entries_buf[base..base + 16].copy_from_slice(&[
+                    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+                    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+                ]);
+            } else {
+                entries_buf[base..base + 16].copy_from_slice(&guid_bytes((i + 1) as u8));
+            }
             entries_buf[base + 16..base + 32].copy_from_slice(&guid_bytes(((i + 1) as u8).wrapping_add(40)));
             entries_buf[base + 32..base + 40].copy_from_slice(&first.to_le_bytes());
             entries_buf[base + 40..base + 48].copy_from_slice(&last.to_le_bytes());
@@ -1784,6 +1804,9 @@ mod tests {
         assert_eq!(report.entries_crc_ok, Some(true));
         assert_eq!(report.partitions.len(), 2);
         assert_eq!(report.partitions[0].name, "EFI System");
+        assert_eq!(report.partitions[0].type_guid, ESP_TYPE_GUID);
+        assert!(report.esp_present);
+        assert_eq!(report.esp_partitions, vec![0]);
         assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
     }
 
@@ -1804,6 +1827,8 @@ mod tests {
         let report2 = analyze_gpt(Some(&primary2), Some(&backup2), 512, Some(4096 * 512), true);
         assert!(!report2.valid);
         assert!(report2.anomalies.iter().any(|a| a.code == "gpt.backup_entries_crc_mismatch"));
+        assert!(!report2.esp_present);
+        assert!(report2.esp_partitions.is_empty());
     }
 
     #[test]

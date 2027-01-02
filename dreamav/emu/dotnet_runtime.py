@@ -70,6 +70,11 @@ _FAST_IL_KIND = {
     "rem": 73, "neg": 74, "not": 75, "conv.i8": 76, "conv.u8": 77,
     "box": 78, "unbox.any": 79, "ldftn": 80, "ldelema": 81,
     "initobj": 82, "ldobj": 83,
+    "stind.i1": 84, "stind.i2": 84, "stind.i4": 84, "stind.i8": 84,
+    "stind.r4": 84, "stind.r8": 84, "stind.ref": 84,
+    "ldind.i1": 85, "ldind.i2": 85, "ldind.i4": 85, "ldind.i8": 85,
+    "ldind.u1": 85, "ldind.u2": 85, "ldind.u4": 85, "ldind.u8": 85,
+    "ldind.r4": 85, "ldind.r8": 85, "ldind.ref": 85,
 }
 
 
@@ -226,16 +231,23 @@ class _CilThrow(Exception):
 class _Ref:
     """byref（托管指针）最小模型：绑定到 local/arg/field/array 元素。"""
 
-    __slots__ = ("getter", "setter")
+    __slots__ = ("getter", "setter", "arr", "idx")
 
-    def __init__(self, getter, setter) -> None:
+    def __init__(self, getter=None, setter=None, *, arr=None, idx: int = 0) -> None:
         self.getter = getter
         self.setter = setter
+        self.arr = arr
+        self.idx = idx
 
     def get(self):
+        if self.arr is not None:
+            return self.arr.items[self.idx]
         return self.getter()
 
     def set(self, value) -> None:
+        if self.arr is not None:
+            self.arr.items[self.idx] = value
+            return
         self.setter(value)
 
 
@@ -1256,31 +1268,76 @@ class CilModule:
             eh: list[dict[str, int]] = []
             if flags & 0x0008:
                 try:
-                    sec_rva = int(row.Rva) + header_size + code_size
-                    sec_rva = (sec_rva + 3) & ~3
-                    sec = bytes(self.pe.get_data(sec_rva, 4 + 24 * 32) or b"")
-                    if len(sec) >= 4 and sec[0] == 0x41:
-                        # DataSize 字节表示后面 clause 数据大小（部分样本不含 4 字节头）
-                        dsize = sec[1]
-                        start = 4
-                        ncand = min(32, max(0, dsize // 24))
-                        if ncand == 0 and len(sec) >= 28:
-                            ncand = 1
-                        for k in range(ncand):
-                            off = start + k * 24
-                            if off + 24 > len(sec):
+                    sec_rva = (int(row.Rva) + header_size + code_size + 3) & ~3
+                    for _sec_i in range(8):
+                        # ECMA-335 II.25.4.5: CorILMethod_Sect 头 4 字节。
+                        # 小段 0x01: DataSize 1 字节 + 2 字节保留；条款 12 字节
+                        # 大段 0x41: DataSize 3 字节；条款 24 字节
+                        # DataSize 均包含 4 字节节头本身。
+                        hdr = bytes(self.pe.get_data(sec_rva, 4) or b"")
+                        if len(hdr) < 2:
+                            break
+                        kind = hdr[0]
+                        more = bool(kind & 0x80)
+                        fat = bool(kind & 0x40)
+                        if (kind & 0x3F) != 0x01:
+                            if not more:
                                 break
-                            fl, toff, tlen, hoff, hlen, extra = struct.unpack_from("<HIIIIi", sec, off)
-                            if fl > 4 or tlen == 0 or hlen == 0:
-                                continue
-                            if toff + tlen > code_size or hoff + hlen > code_size:
-                                continue
-                            eh.append({
-                                "flags": fl, "try_off": toff, "try_len": tlen,
-                                "handler_off": hoff, "handler_len": hlen, "extra": extra & 0xFFFFFFFF,
-                            })
+                            if fat:
+                                if len(hdr) < 4:
+                                    break
+                                sz = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16)
+                            else:
+                                sz = hdr[1]
+                            if sz < 4:
+                                break
+                            sec_rva = (sec_rva + sz + 3) & ~3
+                            continue
+                        if fat:
+                            if len(hdr) < 4:
+                                break
+                            data_size = hdr[1] | (hdr[2] << 8) | (hdr[3] << 16)
+                            start = sec_rva + 4
+                            body_size = max(0, data_size - 4)
+                            ncand = min(64, body_size // 24)
+                            raw_clauses = bytes(self.pe.get_data(start, ncand * 24) or b"")
+                            for k in range(ncand):
+                                if (k + 1) * 24 > len(raw_clauses):
+                                    break
+                                fl, toff, tlen, hoff, hlen, extra = struct.unpack_from("<IIIIII", raw_clauses, k * 24)
+                                if fl > 4 or tlen == 0 or hlen == 0:
+                                    continue
+                                if toff + tlen > code_size or hoff + hlen > code_size:
+                                    continue
+                                eh.append({
+                                    "flags": fl, "try_off": toff, "try_len": tlen,
+                                    "handler_off": hoff, "handler_len": hlen, "extra": extra & 0xFFFFFFFF,
+                                })
+                            next_rva = sec_rva + data_size
+                        else:
+                            data_size = hdr[1]
+                            start = sec_rva + 4
+                            body_size = max(0, data_size - 4)
+                            ncand = min(64, body_size // 12)
+                            raw_clauses = bytes(self.pe.get_data(start, ncand * 12) or b"")
+                            for k in range(ncand):
+                                if (k + 1) * 12 > len(raw_clauses):
+                                    break
+                                fl, toff, tlen, hoff, hlen, extra = struct.unpack_from("<HHBHB I", raw_clauses, k * 12)
+                                if fl > 4 or tlen == 0 or hlen == 0:
+                                    continue
+                                if toff + tlen > code_size or hoff + hlen > code_size:
+                                    continue
+                                eh.append({
+                                    "flags": fl, "try_off": toff, "try_len": tlen,
+                                    "handler_off": hoff, "handler_len": hlen, "extra": extra & 0xFFFFFFFF,
+                                })
+                            next_rva = sec_rva + data_size
+                        if not more or next_rva <= sec_rva:
+                            break
+                        sec_rva = (next_rva + 3) & ~3
                 except Exception:
-                    eh = []
+                    pass
             body = {
                 "code": code, "maxstack": maxstack, "locals": locals_types,
                 "eh": eh, "local_tok": local_tok,
@@ -1517,7 +1574,11 @@ class CilModule:
         host._fast_external_total += 1
         if code <= 3:
             host._fast_counts[code] += 1
-        if host.api_calls > 400_000:
+        if host.api_calls > 150_000:
+            # 确定性托管模拟的 API 硬上限：部分样本/托管壳会在 connect/Sleep 或
+            # 字符串/UI 循环里调用数十万次外部方法，单样本可拖到 6-11 秒并主导
+            # 高负荷下的总耗时；15 万次已覆盖延迟后执行业务载荷的样本（约 12 万次
+            # 调用后才 CreateProcess）并远超所有行为链/风暴判定阈值。
             raise _StopExec("dotnet_max_api_calls")
         if code in (1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 17):
             receiver = args[0] if args else None
@@ -2276,9 +2337,9 @@ class CilModule:
                             elif fk == 40:
                                 take = an > bn
                             elif fk == 41:
-                                take = (a == b) or (an == bn)
+                                take = _il_eq(a, b)
                             else:
-                                take = not ((a == b) or (an == bn))
+                                take = not _il_eq(a, b)
                         except Exception:
                             take = False
                         if take:
@@ -2290,6 +2351,18 @@ class CilModule:
                         if type(a) is int and type(b) is int:
                             r = a + b
                             spush(r if -0x80000000 <= r <= 0x7FFFFFFF else _i32(r))
+                        elif (
+                            isinstance(a, str) and len(a) == 1 and isinstance(b, (int, float))
+                        ) or (
+                            isinstance(b, str) and len(b) == 1 and isinstance(a, (int, float))
+                        ) or (
+                            isinstance(a, str) and len(a) == 1 and isinstance(b, str) and len(b) == 1
+                        ):
+                            # IL 的 System.Char 位于求值栈时是数值；部分运行时把
+                            # String.get_Chars 结果建模成单字符字符串，char + int /
+                            # char + char 必须按码点相加而不是字符串拼接。
+                            r = _num(a) + _num(b)
+                            spush(r if isinstance(r, int) and -0x80000000 <= r <= 0x7FFFFFFF else _i32(int(r)))
                         elif isinstance(a, str) or isinstance(b, str) or isinstance(a, _Obj) or isinstance(b, _Obj):
                             spush(_sval(a) + _sval(b))
                         else:
@@ -2323,11 +2396,7 @@ class CilModule:
                     if fk == 49:  # ceq
                         b = stack.pop() if stack else None
                         a = stack.pop() if stack else None
-                        try:
-                            eq = a == b or _num(a) == _num(b)
-                        except Exception:
-                            eq = a is b
-                        stack.append(1 if eq else 0)
+                        stack.append(1 if _il_eq(a, b) else 0)
                         continue
                     if fk == 50:  # ldfld
                         owner, fname, _ = self._field_info(operand)
@@ -2517,7 +2586,7 @@ class CilModule:
                         idx = int(_num(stack.pop() if stack else 0))
                         arr = stack.pop() if stack else None
                         if isinstance(arr, _Array) and 0 <= idx < len(arr.items):
-                            stack.append(_Ref(lambda a=arr, i=idx: a.items[i], lambda v, a=arr, i=idx: a.items.__setitem__(i, v)))
+                            stack.append(_Ref(arr=arr, idx=idx))
                         else:
                             stack.append(None)
                         continue
@@ -2531,6 +2600,21 @@ class CilModule:
                     if fk == 83:  # ldobj
                         r = stack.pop() if stack else None
                         stack.append(r.get() if isinstance(r, _Ref) else r)
+                        continue
+                    if fk == 84:  # stind.*
+                        v = spop() if stack else None
+                        r = spop() if stack else None
+                        if isinstance(r, _Ref):
+                            r.set(v)
+                        continue
+                    if fk == 85:  # ldind.*
+                        r = spop() if stack else None
+                        if isinstance(r, _Ref):
+                            stack.append(r.get())
+                        elif isinstance(r, _Array):
+                            stack.append(r.items[0] if r.items else 0)
+                        else:
+                            stack.append(r if r is not None else 0)
                         continue
 
                 # ---------------- 指令语义 ----------------
@@ -2699,10 +2783,18 @@ class CilModule:
                 if name in ("add", "add.ovf", "add.ovf.un"):
                     b = stack.pop() if stack else 0
                     a = stack.pop() if stack else 0
-                    if isinstance(a, str) or isinstance(b, str) or isinstance(a, _Obj) or isinstance(b, _Obj):
-                        stack.append(_sval(a) + _sval(b))
-                    elif isinstance(a, int) and isinstance(b, int):
+                    if isinstance(a, int) and isinstance(b, int):
                         stack.append(_i32(a + b))
+                    elif (
+                        isinstance(a, str) and len(a) == 1 and isinstance(b, (int, float))
+                    ) or (
+                        isinstance(b, str) and len(b) == 1 and isinstance(a, (int, float))
+                    ) or (
+                        isinstance(a, str) and len(a) == 1 and isinstance(b, str) and len(b) == 1
+                    ):
+                        stack.append(_i32(int(_num(a) + _num(b))))
+                    elif isinstance(a, str) or isinstance(b, str) or isinstance(a, _Obj) or isinstance(b, _Obj):
+                        stack.append(_sval(a) + _sval(b))
                     else:
                         stack.append(_num(a) + _num(b))
                     continue
@@ -2784,11 +2876,7 @@ class CilModule:
                     a = stack.pop() if stack else None
                     an, bn = _num(a), _num(b)
                     if name == "ceq":
-                        try:
-                            eq = a == b or an == bn
-                        except Exception:
-                            eq = a is b
-                        stack.append(1 if eq else 0)
+                        stack.append(1 if _il_eq(a, b) else 0)
                     elif name == "cgt":
                         stack.append(1 if an > bn else 0)
                     elif name == "cgt.un":
@@ -2823,10 +2911,7 @@ class CilModule:
                     a = stack.pop() if stack else None
                     an, bn = _num(a), _num(b)
                     if base in ("beq", "bne.un"):
-                        try:
-                            eq = a == b or an == bn
-                        except Exception:
-                            eq = a is b
+                        eq = _il_eq(a, b)
                         take = eq if base == "beq" else not eq
                     elif base in ("bge", "bgt", "ble", "blt"):
                         try:
@@ -2980,7 +3065,7 @@ class CilModule:
                     idx = int(_num(stack.pop() if stack else 0))
                     arr = stack.pop() if stack else None
                     if isinstance(arr, _Array) and 0 <= idx < len(arr.items):
-                        stack.append(_Ref(lambda a=arr, i=idx: a.items[i], lambda v, a=arr, i=idx: a.items.__setitem__(i, v)))
+                        stack.append(_Ref(arr=arr, idx=idx))
                     else:
                         stack.append(None)
                     continue
@@ -3054,7 +3139,8 @@ class CilModule:
                 for clause in sorted(eh, key=lambda c: c["try_len"]):
                     if clause["flags"] == 0 and clause["try_off"] <= op_off < clause["try_off"] + clause["try_len"]:
                         pc = clause["handler_off"]
-                        stack = [exc.obj]
+                        stack.clear()
+                        stack.append(exc.obj)
                         handled = True
                         break
                 if not handled:
@@ -3522,7 +3608,7 @@ def _compile_jit_region(region: list[tuple[int, str, Any, int]]) -> dict[str, An
             mark_uses(a)
             mark_uses(b)
             if name == "ceq":
-                e = f"(1 if ({a}) == ({b}) else 0)"
+                e = f"(1 if _il_eq({a}, {b}) else 0)"
             elif name == "cgt":
                 e = f"(1 if ({a}) > ({b}) else 0)"
             elif name == "clt":
@@ -3587,7 +3673,7 @@ def _compile_jit_region(region: list[tuple[int, str, Any, int]]) -> dict[str, An
         src.append(f"    locals_[{i}] = l{i}")
     src.append("    return _it, _ex")
     try:
-        ns: dict[str, Any] = {"_w": _i32}
+        ns: dict[str, Any] = {"_w": _i32, "_il_eq": _il_eq}
         exec("\n".join(src), ns)
         fn = ns["_jit"]
     except Exception:
@@ -3626,8 +3712,11 @@ def _run_jit_loop(host: Any, jit: dict[str, Any], locals_: list[Any], args: list
         done, exited = fn(locals_, args, 16384)
         if done:
             # JIT 以原生 Python 循环执行等价 IL；按 64 条 IL 折 1 个预算单位计费，
-            # 无限循环仍由 max_seconds 硬截止，避免大数组解密循环误触 max_ops。
+            # 确定性模式由 max_ops 截断（与解释器预算同一口径）；非确定性模式仍由
+            # max_seconds 硬截止，避免大数组解密循环误触 max_ops。
             host.insns += max(1, (done * count + 63) // 64)
+            if getattr(host, "deterministic", False) and host.insns >= host.budget.max_ops:
+                raise _StopExec("dotnet_max_ops")
         if exited:
             return int(jit["exit"])
         if host.time_exceeded():
@@ -3672,6 +3761,10 @@ def _num(v: Any) -> Any:
     if isinstance(v, str):
         if len(v) == 1:
             return ord(v)
+        if len(v) > 256:
+            # 超长字符串不可能是正常数值字面量；避免对异常/混淆字符串反复执行
+            # int()/float() 解析（IL 中 char 被错误拼成增长字符串时尤其昂贵）。
+            return 0
         try:
             return int(v.strip() or "0", 0)
         except Exception:
@@ -3683,6 +3776,38 @@ def _num(v: Any) -> Any:
         return int(v)
     except Exception:
         return 0
+
+
+def _il_eq(a: Any, b: Any) -> bool:
+    """IL ceq/beq/bne.un 的相等语义：引用类型按对象身份比较，值类型按数值。
+
+    不能对引用和 null 退化到 _num(v)==0 的数值比较：否则任意非空对象都会与
+    null/0 判等，lock-free 初始化循环（new object + CAS + 判空）会永远重试；
+    两个不同对象只要内部数值字段相同也会误判相等。
+    """
+    if a is b:
+        return True
+    if a is None or b is None:
+        other = b if a is None else a
+        return other is None or (
+            isinstance(other, (int, float)) and not isinstance(other, bool) and other == 0
+        )
+    if isinstance(a, str) or isinstance(b, str):
+        return isinstance(a, str) and isinstance(b, str) and a == b
+    if isinstance(a, _Box) or isinstance(b, _Box):
+        if isinstance(a, _Box) and isinstance(b, _Box):
+            return _il_eq(a.value, b.value)
+        return False
+    if isinstance(a, (int, float, bool)) and isinstance(b, (int, float, bool)):
+        return _num(a) == _num(b)
+    if isinstance(a, (_Obj, _Array, _Delegate, _Ref, set, dict, list, tuple)) or isinstance(
+        b, (_Obj, _Array, _Delegate, _Ref, set, dict, list, tuple)
+    ):
+        return False
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
 
 
 def _sval(v: Any) -> str:
@@ -3710,12 +3835,21 @@ def _sval(v: Any) -> str:
 # 宿主：行为事件记录 + 外部调用/BCL/PInvoke 分发
 # ---------------------------------------------------------------------------
 class DotNetRuntime:
-    def __init__(self, data: bytes, *, name: str = "sample.exe", max_seconds: float = 1.2, max_ops: int = 350_000) -> None:
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        name: str = "sample.exe",
+        max_seconds: float = 1.2,
+        max_ops: int = 350_000,
+        deterministic: bool = False,
+    ) -> None:
         self.data = data
         self.entry_module = None
         self.call_stack: list[tuple[Any, int]] = []
         self.name = name
         self.budget = DotNetBudget(data, max_seconds=max_seconds, max_ops=max_ops)
+        self.deterministic = bool(deterministic)
         self.events: list[dict[str, Any]] = []
         self._event_seen: set[tuple] = set()
         self.api_names: Counter = Counter()
@@ -3797,6 +3931,8 @@ class DotNetRuntime:
 
     # ---- 基础 ----
     def time_exceeded(self) -> bool:
+        if self.deterministic:
+            return False
         if self._deadline is not None:
             return time.process_time() > self._deadline
         return (time.process_time() - self.start_time) > self.budget.max_seconds
@@ -4158,6 +4294,15 @@ class DotNetRuntime:
     def call_pinvoke(self, mod: CilModule, dll: str, entry: str, receiver: Any, args: list[Any], ret: str) -> Any:
         e = (entry or "").lower()
         a = args or []
+
+        # 高频且极简的休眠桩前置：原实现位于长 if 链中段，Sleep 密集循环
+        # （每轮上万次）每次都要顺序比较数百个 API 名，纯字符串比较就能耗掉数秒。
+        if e in ("sleep", "sleepex"):
+            ms = self._arg_int(a[0]) if a else 0
+            if self.thread_sleep_events < 120:
+                self.emit("sleep", "Sleep", f"{ms}ms", action="sleep", ms=ms)
+                self.thread_sleep_events += 1
+            return 0
 
         def default_ret() -> Any:
             t = (ret or "").replace("ref ", "")
@@ -4955,6 +5100,74 @@ class DotNetRuntime:
     # ---- 外部构造 ----
     def construct_external(self, mod: CilModule, tname: str, args: list[Any]) -> Any:
         t = tname
+        # 高频构造目标前置：字符串解码/混淆循环每轮都会 new StringBuilder、
+        # new string(char[]) 与 Func 委托；避免每次走完数十条类型判断。
+        if t == "System.Text.StringBuilder":
+            s = str(args[0]) if args and isinstance(args[0], str) else ""
+            return _Obj(t, {"text": s})
+        if t in ("System.IntPtr", "System.UIntPtr"):
+            # IntPtr 是值类型，必须表现为整数指针：混淆器常用于 new IntPtr(handle)
+            # 后调用 Marshal.ReadIntPtr/ReadInt32；保留 _Obj 会让 int() 转换抛
+            # TypeError 并中断类型初始化器，导致后续委托/静态字段全部未初始化。
+            a = args[0] if args else 0
+            if isinstance(a, _Obj):
+                a = a.ext.get("value", 0)
+            elif isinstance(a, _Box):
+                a = a.value
+            try:
+                return int(a or 0)
+            except Exception:
+                return 0
+        if t.startswith((
+            "System.Func", "System.Action", "System.Predicate", "System.Comparison",
+            "System.EventHandler", "System.Threading.ThreadStart",
+            "System.Threading.ParameterizedThreadStart",
+        )):
+            if len(args) >= 2:
+                return mod._make_delegate(args)
+            if len(args) == 1 and isinstance(args[0], _Delegate):
+                return args[0]
+            return _Delegate(mod, 0)
+        if t == "System.String" and len(args) == 1 and isinstance(args[0], _Array):
+            items = args[0].items
+            s = ""
+            if items:
+                x0 = items[0]
+                try:
+                    if isinstance(x0, str):
+                        if len(items) == 1:
+                            s = x0
+                        else:
+                            try:
+                                s = "".join(items)
+                            except TypeError:
+                                s = "".join(str(x or "") for x in items)
+                    elif isinstance(items, (bytes, bytearray, memoryview)):
+                        s = bytes(items).decode("latin-1")
+                    elif len(items) >= 512 and x0 == 0 and isinstance(items, (list, tuple)) and items.count(0) == len(items):
+                        s = "\x00" * len(items)
+                    else:
+                        try:
+                            s = bytes(items).decode("latin-1")
+                        except Exception:
+                            try:
+                                from array import array as _array
+                                import sys as _sys
+                                try:
+                                    buf = _array("H", items)
+                                except Exception:
+                                    buf = _array("H", (int(x or 0) & 0xFFFF for x in items))
+                                if _sys.byteorder != "little":
+                                    buf.byteswap()
+                                s = buf.tobytes().decode("utf-16-le", "surrogatepass")
+                            except Exception:
+                                s = "".join(chr(int(x or 0) & 0xFFFF) for x in items)
+                except Exception:
+                    try:
+                        s = "".join(str(x or "") for x in items)
+                    except Exception:
+                        s = ""
+            return s
         if "System.Diagnostics.StackTrace" in t:
             frames: list[_Obj] = []
             for cm, mr in reversed(list(getattr(self, "call_stack", []) or [])):
@@ -4980,7 +5193,11 @@ class DotNetRuntime:
             obj = _Obj(t, {"interval": 100, "enabled": False, "tick": [], "started": False})
             self.timers.append(obj)
             return obj
-        if any(x in t for x in ("System.Windows.Forms.Form", "System.Windows.Forms.UserControl", ".Form")):
+        if (
+            "System.Windows.Forms.Form" in t
+            or "System.Windows.Forms.UserControl" in t
+            or (".Form" in t and not t.startswith("System.Windows.Forms."))
+        ):
             obj = _Obj(t, {"handlers": {}, "controls": [], "text": "", "visible": True, "timer": None})
             self.forms.append(obj)
             return obj
@@ -5011,8 +5228,30 @@ class DotNetRuntime:
                                     s = "".join(items)
                                 except TypeError:
                                     s = "".join(str(x or "") for x in items)
+                        elif isinstance(items, (bytes, bytearray, memoryview)):
+                            # 字节/字符数组的常见批量构造：不能逐个 chr() 走 Python
+                            # 循环（大数组重复构造字符串会放大成数亿次生成器迭代）。
+                            s = bytes(items).decode("latin-1")
+                        elif len(items) >= 512 and x0 == 0 and isinstance(items, (list, tuple)) and items.count(0) == len(items):
+                            s = "\x00" * len(items)
                         else:
-                            s = "".join(chr(int(x or 0) & 0xFFFF) for x in items)
+                            # 常见 char[]/小整数数组（0..255）走 C 层 bytes 构造；
+                            # 超范围字符再用 array('H') 按 UTF-16 批量解码。
+                            try:
+                                s = bytes(items).decode("latin-1")
+                            except Exception:
+                                try:
+                                    from array import array as _array
+                                    import sys as _sys
+                                    try:
+                                        buf = _array("H", items)
+                                    except Exception:
+                                        buf = _array("H", (int(x or 0) & 0xFFFF for x in items))
+                                    if _sys.byteorder != "little":
+                                        buf.byteswap()
+                                    s = buf.tobytes().decode("utf-16-le", "surrogatepass")
+                                except Exception:
+                                    s = "".join(chr(int(x or 0) & 0xFFFF) for x in items)
                     except Exception:
                         try:
                             s = "".join(str(x or "") for x in items)
@@ -5202,6 +5441,13 @@ class DotNetRuntime:
             return _Obj(t, {"key": args[0] if args else None, "value": args[1] if len(args) > 1 else None})
         if "System.Random" in t:
             return _Obj(t, {"seed": self.next_rand()})
+        if t.startswith("System.WeakReference"):
+            # 弱引用在确定性单次模拟中没有 GC 回收阶段，但目标对象必须真实可读回；
+            # 否则 XNamespace/缓存表的「弱引用缓存未命中 -> 新建 -> CAS 安装」循环
+            # 永远读不到刚写入的目标，会无限重建。
+            target = args[0] if args else None
+            track = bool(args[1]) if len(args) > 1 and isinstance(args[1], (bool, int)) else False
+            return _Obj(t, {"target": target, "track_resurrection": track})
         if "System.Type" in t:
             return _TypeRefObj(str(args[0]) if args else "", mod)
         if "System.Threading.Tasks.Task" in t:
@@ -5471,7 +5717,7 @@ class DotNetRuntime:
 
     def call_external(self, mod: CilModule, tname: str, mname: str, instance: Any, args: list[Any], ret: str, *, newobj: bool = False, param_types: list[str] | None = None) -> Any:
         self.api_calls += 1
-        if self.api_calls > 400_000:
+        if self.api_calls > 150_000:
             raise _StopExec("dotnet_max_api_calls")
         if isinstance(instance, _Ref):
             try:
@@ -5485,6 +5731,24 @@ class DotNetRuntime:
         if isinstance(instance, _Delegate) and m in ("Invoke", "DynamicInvoke"):
             return mod._invoke_delegate(instance, args)
         base_t = t.split("<", 1)[0]
+        if base_t.startswith("System.WeakReference"):
+            ext = instance.ext if isinstance(instance, _Obj) else {}
+            if m in ("get_Target", "Target"):
+                return ext.get("target")
+            if m in ("set_Target", "set_Target_"):
+                if isinstance(instance, _Obj):
+                    ext["target"] = args[0] if args else None
+                return None
+            if m in ("get_IsAlive",):
+                return 1 if ext.get("target") is not None else 0
+            if m in ("TryGetTarget",):
+                target = ext.get("target")
+                for a in args:
+                    if isinstance(a, _Ref):
+                        a.set(target)
+                        break
+                return 1 if target is not None else 0
+            return None
         if "System.ServiceModel." in base_t:
             return self._servicemodel_method(mod, base_t, m, instance, args)
         # 委托/闭包调用（Func<T>/Action<T> 等经 callvirt Invoke）：直接执行已绑定的方法。
@@ -5601,6 +5865,46 @@ class DotNetRuntime:
             return self._wpf_app_method(mod, t, m, instance, args)
         if "System.Windows." in t and "System.Windows.Forms" not in t and any(x in t for x in ("Window", "Controls", "UIElement", "FrameworkElement", "Page", "UserControl")):
             return self._wpf_window_method(mod, t, m, instance, args)
+        # 高频基础方法前置：字符串解码循环对 Convert.ToChar / FromBase64String、
+        # String.ToCharArray / Replace、Encoding.UTF8.GetString 等每轮调用数千次，
+        # 直接按与下方分支一致的语义返回，省去长分派链与额外包装调用。
+        if t == "System.Convert":
+            if m == "ToChar":
+                a = args[0] if args else None
+                try:
+                    return ord(str(a)[0]) if a else 0
+                except Exception:
+                    return 0
+            if m == "FromBase64String":
+                raw = str((args[0] if args else None) or "").strip()
+                pad = "=" * ((4 - len(raw) % 4) % 4)
+                try:
+                    b = base64.b64decode(raw + pad)
+                except Exception:
+                    b = b""
+                return _Array("System.Byte", list(b))
+        if t == "System.Object" and m == ".ctor":
+            return None
+        if t == "System.String":
+            if m == "ToCharArray":
+                s = instance if isinstance(instance, str) else ""
+                return _Array("System.Char", list(s))
+            if m == "Replace":
+                s = instance if isinstance(instance, str) else ""
+                if len(args) >= 2:
+                    return s.replace(str(args[0]), str(args[1]))
+                return s
+        if t == "System.Text.Encoding":
+            if m == "get_UTF8":
+                return "utf-8"
+            if m == "GetString" and instance == "utf-8" and len(args) == 1:
+                buf = args[0]
+                if isinstance(buf, _Array) and isinstance(buf.items, (bytearray, bytes, memoryview)):
+                    raw = bytes(buf.items)
+                    try:
+                        return raw.decode("utf-8", "replace")
+                    except Exception:
+                        return raw.decode("latin1", "replace")
         key_full = f"{base_t}.{m}"
         # 高频纯工具类型前置分派：System.Drawing.* / Convert / Math 在像素扫描、
         # 图标解码、资源解密循环里每像素调用多次，避免逐个走下方数十个类型判断。
@@ -5840,6 +6144,8 @@ class DotNetRuntime:
             return self._reflection_method(mod, t, m, instance, args)
         if "ResourceManager" in t:
             return self._resource_method(mod, t, m, instance, args)
+        if "ResourceSet" in t:
+            return self._resource_set_method(mod, t, m, instance, args)
         if "WindowsFormsApplicationBase" in t:
             return self._vb_app_method(mod, t, m, instance, args)
         if "System.Windows.Forms.Application" in t:
@@ -5855,7 +6161,7 @@ class DotNetRuntime:
         if "System.Linq.Enumerable" in t:
             return self._linq_method(mod, m, instance, args)
         bg = t.split("<", 1)[0]
-        if any(x in base_t or x in bg for x in ("IEnumerator", "Enumerator")) and ("MoveNext" in m or "Current" in m or "Reset" in m or "Dispose" in m):
+        if any(x in base_t or x in bg for x in ("IEnumerator", "Enumerator")) and ("MoveNext" in m or "Current" in m or "Reset" in m or "Dispose" in m or "get_Key" in m or "get_Value" in m or "get_Entry" in m):
             if m == "Dispose":
                 return None
             return self._enumerator_method(m, instance)
@@ -6067,8 +6373,10 @@ class DotNetRuntime:
             return None
         if "System.Threading.CancellationToken" in t:
             return None
-        if "System.Diagnostics.FileVersionInfo" in t:
-            return _Obj(t, {"file": args[0] if args else ""})
+        # System.Diagnostics.StackTrace/StackFrame：此前统一走未建模默认返回，
+        # 接入真实对象后会让部分样本在反射/帧处理分支异常退出，暂不启用。
+        if "System.Diagnostics.FileVersionInfo" in base_t:
+            return _Obj(base_t, {"file": args[0] if args else ""})
         if "System.IO.DriveInfo" in t:
             return self._driveinfo_method(m, instance, args)
         if "System.StringComparer" in t:
@@ -6602,26 +6910,69 @@ class DotNetRuntime:
 
     def _bitconverter_method(self, m: str, args: list[Any]) -> Any:
         try:
+            if m == "get_IsLittleEndian":
+                return 1
             if m == "ToString":
                 a = args[0]
+                start = int(args[1] or 0) if len(args) > 1 else 0
                 if isinstance(a, _Array):
-                    return "-".join(f"{int(x or 0) & 0xFF:02X}" for x in a.items[:32])
+                    seq = a.items[max(0, start):]
+                    if len(args) > 2:
+                        seq = seq[:max(0, int(args[2] or 0))]
+                    return "-".join(f"{int(x or 0) & 0xFF:02X}" for x in seq[:64])
                 if isinstance(a, (bytes, bytearray)):
-                    return "-".join(f"{x:02X}" for x in a[:32])
+                    seq = a[max(0, start):]
+                    if len(args) > 2:
+                        seq = seq[:max(0, int(args[2] or 0))]
+                    return "-".join(f"{x:02X}" for x in seq[:64])
                 return ""
             if m == "GetBytes":
                 v = args[0]
+                if isinstance(v, bool):
+                    return _Array("System.Byte", [1 if v else 0])
                 if isinstance(v, int):
                     size = 4 if -0x80000000 <= v <= 0x7FFFFFFF else 8
                     return _Array("System.Byte", list((v & ((1 << (size * 8)) - 1)).to_bytes(size, "little")))
                 if isinstance(v, float):
                     return _Array("System.Byte", list(struct.pack("<d", float(v))))
                 return _Array("System.Byte", [0] * 8)
-            if m in ("ToInt32", "ToUInt32", "ToInt64"):
+            if m in (
+                "ToBoolean", "ToChar", "ToInt16", "ToUInt16", "ToInt32", "ToUInt32",
+                "ToInt64", "ToUInt64", "ToSingle", "ToDouble",
+            ):
                 a = args[0]
-                b = bytes(int(x or 0) & 0xFF for x in a.items) if isinstance(a, _Array) else b""
-                n = 4 if "32" in m else 8
-                return int.from_bytes(b[:n].ljust(n, b"\x00"), "little", signed=m.startswith("ToInt"))
+                offset = int(args[1] or 0) if len(args) > 1 else 0
+                if offset < 0:
+                    return 0
+                raw: bytes
+                if isinstance(a, _Array):
+                    items = a.items
+                    if isinstance(items, (bytes, bytearray, memoryview)):
+                        raw = bytes(items)[offset:]
+                    else:
+                        raw = bytes(int(x or 0) & 0xFF for x in items[offset:])
+                elif isinstance(a, (bytes, bytearray, memoryview)):
+                    raw = bytes(a)[offset:]
+                else:
+                    return 0
+                sizes = {
+                    "ToBoolean": 1, "ToChar": 2, "ToInt16": 2, "ToUInt16": 2,
+                    "ToInt32": 4, "ToUInt32": 4, "ToInt64": 8, "ToUInt64": 8,
+                    "ToSingle": 4, "ToDouble": 8,
+                }
+                n = sizes.get(m, 4)
+                chunk = raw[:n]
+                if len(chunk) < n:
+                    return 0
+                if m == "ToBoolean":
+                    return 1 if chunk[0] else 0
+                if m == "ToChar":
+                    return int.from_bytes(chunk, "little")
+                if m == "ToSingle":
+                    return struct.unpack("<f", chunk)[0]
+                if m == "ToDouble":
+                    return struct.unpack("<d", chunk)[0]
+                return int.from_bytes(chunk, "little", signed=m.startswith("ToInt"))
         except Exception:
             return 0
         return 0
@@ -7191,6 +7542,9 @@ class DotNetRuntime:
         if m == "Exists":
             return 1 if (self._is_self_path(path) or path.lower() in self.vfs) else 0
         if m in ("WriteAllBytes", "WriteAllText", "AppendAllText", "WriteAllLines", "AppendAllLines", "AppendText", "Create", "CreateText", "OpenWrite", "WriteAllBytesAsync", "WriteAllTextAsync"):
+            if not path:
+                # 空路径/未选择保存文件时真实 .NET 会抛参数异常，不应伪造一条空路径写事件。
+                return None
             content = None
             if len(args) >= 2:
                 if base_t.endswith("FileInfo"):
@@ -7681,6 +8035,12 @@ class DotNetRuntime:
             return None
         if "HttpContent" in t:
             if m in ("ReadAsStringAsync", "ReadAsByteArrayAsync", "ReadAsStreamAsync"):
+                # 真正从 HttpResponseMessage 读取响应体：等价于底层 WinHTTP 的
+                # ReceiveResponse + QueryDataAvailable + ReadData。只统计真正被消费
+                # 的响应体，不把仅发出 PostAsync 遥测上报的调用算作下载/联网强证据。
+                if isinstance(ext, dict) and ext.get("url"):
+                    for _nm in ("WinHttpReceiveResponse", "WinHttpQueryDataAvailable", "WinHttpReadData"):
+                        self.api_names[_nm] += 1
                 if m == "ReadAsByteArrayAsync":
                     result = _Array("System.Byte", list(b"OK"))
                 elif m == "ReadAsStreamAsync":
@@ -7731,7 +8091,7 @@ class DotNetRuntime:
 
     def _webrequest_method(self, mod: CilModule, t: str, m: str, instance: Any, args: list[Any]) -> Any:
         if m == "Create" or m == "CreateHttp":
-            url = str(args[0]) if args else ""
+            url = self._arg_str(args[0]) if args else ""
             return _Obj(t, {"url": url, "headers": {}})
         if m == "GetResponse" or m == "GetResponseAsync":
             url = instance.ext.get("url", "") if isinstance(instance, _Obj) else ""
@@ -7804,14 +8164,59 @@ class DotNetRuntime:
             "WmiPrvSE", "audiodg", "LogonUI", "Userinit", "taskmgr", "chrome", "msedge",
             "firefox", "OneDrive", "Teams", "Store", "Widgets", "PhoneExperienceHost",
         ]
-        return [_Obj("System.Diagnostics.Process", {"name": nm, "title": nm, "id": 1000 + i}) for i, nm in enumerate(names)]
+        # 真实 Process.GetProcesses() 会包含当前进程自身；把当前进程放在首位并赋予
+        # 数值 PID（与 GetCurrentProcess().Id 一致），否则样本枚举进程查找自身时
+        # 永远匹配不到而提前退出。
+        result = [_Obj("System.Diagnostics.Process", {"name": self.name, "title": self.name, "id": 4242, "self": True})]
+        result.extend(
+            _Obj("System.Diagnostics.Process", {"name": nm, "title": nm, "id": 1000 + i})
+            for i, nm in enumerate(names)
+        )
+        return result
+
+    def _process_module_filename(self, proc: Any) -> str:
+        if isinstance(proc, _Obj):
+            fn = proc.ext.get("filename")
+            if isinstance(fn, str) and fn:
+                return fn
+            nm = str(proc.ext.get("name") or self.name)
+            if proc.ext.get("self") or nm == self.name:
+                return "C:\\dreamav\\" + self.name
+            low = nm.lower()
+            if low in ("system", "registry"):
+                return "C:\\Windows\\System32\\" + low
+            return "C:\\Windows\\System32\\" + nm + ".exe"
+        return "C:\\dreamav\\" + self.name
 
     def _process_method(self, mod: CilModule, t: str, m: str, instance: Any, args: list[Any]) -> Any:
+        if "ProcessModuleCollection" in t:
+            if m in ("get_Item", "idx_get"):
+                idx = int(args[0] or 0) if args else 0
+                if isinstance(instance, _Array) and 0 <= idx < len(instance.items):
+                    return instance.items[idx]
+                return None
+            if m in ("get_Count", "get_Length"):
+                if isinstance(instance, _Array):
+                    return len(instance.items)
+                return 0
+            return None
         if "ProcessModule" in t:
             if m == "get_FileName":
+                if isinstance(instance, _Obj):
+                    fn = instance.ext.get("filename")
+                    if isinstance(fn, str) and fn:
+                        return fn
                 return "C:\\dreamav\\" + self.name
             if m == "get_ModuleName":
+                if isinstance(instance, _Obj):
+                    nm = instance.ext.get("name")
+                    if isinstance(nm, str) and nm:
+                        return nm
                 return self.name
+            if m == "get_ModuleMemorySize":
+                return 4096
+            if m == "get_BaseAddress":
+                return 0x400000
             return None
         if "ProcessStartInfo" in t:
             if m == "get_FileName":
@@ -7865,10 +8270,12 @@ class DotNetRuntime:
             if m == "GetCurrentProcess":
                 return _Obj("System.Diagnostics.Process", {"name": self.name, "title": self.name, "id": 4242})
             if m == "get_MainModule":
-                return _Obj("System.Diagnostics.ProcessModule", {"filename": "C:\\dreamav\\" + self.name, "name": self.name})
+                fn = self._process_module_filename(instance)
+                return _Obj("System.Diagnostics.ProcessModule", {"filename": fn, "name": fn.replace("/", "\\").rsplit("\\", 1)[-1]})
             if m in ("get_Modules", "GetModules"):
+                fn = self._process_module_filename(instance)
                 return _Array("System.Diagnostics.ProcessModule", [
-                    _Obj("System.Diagnostics.ProcessModule", {"filename": "C:\\dreamav\\" + self.name, "name": self.name})
+                    _Obj("System.Diagnostics.ProcessModule", {"filename": fn, "name": fn.replace("/", "\\").rsplit("\\", 1)[-1]})
                 ])
             if m in ("StartInfo", "get_StartInfo", "set_StartInfo"):
                 if isinstance(instance, _Obj):
@@ -7883,10 +8290,21 @@ class DotNetRuntime:
                 return _Obj("System.Diagnostics.ProcessStartInfo", {"filename": "", "args": ""})
             if m == "get_Handle":
                 return 4321
-            if m in ("get_ProcessName", "get_MainWindowTitle", "get_Id"):
+            if m == "get_Id":
                 if isinstance(instance, _Obj):
-                    return instance.ext.get("name" if m != "get_MainWindowTitle" else "title", "explorer")
+                    try:
+                        return int(instance.ext.get("id", 0) or 0)
+                    except (TypeError, ValueError):
+                        return 0
                 return 0
+            if m == "get_ProcessName":
+                if isinstance(instance, _Obj):
+                    return instance.ext.get("name", "explorer")
+                return ""
+            if m == "get_MainWindowTitle":
+                if isinstance(instance, _Obj):
+                    return instance.ext.get("title", "")
+                return ""
             if m in ("WaitForExit", "Kill", "Close", "Dispose", "CloseMainWindow"):
                 if m == "Kill":
                     self.emit("process", "TerminateProcess", "Process.Kill", action="terminate_process")
@@ -8556,6 +8974,64 @@ class DotNetRuntime:
                 return val
         return None
 
+    def _resource_set_method(self, mod: CilModule, t: str, m: str, instance: Any, args: list[Any]) -> Any:
+        rmod = mod
+        base = ""
+        if isinstance(instance, _Obj):
+            am = instance.ext.get("asm_module")
+            if isinstance(am, CilModule):
+                rmod = am
+            base = str(instance.ext.get("base", "") or "")
+        if m in ("GetEnumerator", "GetEnumeratorImpl"):
+            table = rmod.get_resource_table(base) if base else rmod.get_resource_table(None)
+            if not table:
+                # 与 GetObject 的兜底一致：基名被混淆时可回落到第一个带条目的 resources
+                for row in getattr(rmod, "mresources", []):
+                    rn = str(getattr(row, "Name", "") or "")
+                    if rn.lower().endswith(".resources") and not rn.lower().endswith(".g.resources"):
+                        stem = rn[:-len(".resources")]
+                        t2 = rmod.get_resource_table(stem)
+                        if t2:
+                            table = t2
+                            break
+            keys: list[Any] = []
+            vals: list[Any] = []
+            entries: list[Any] = []
+            for k, v in list(table.items())[:4096]:
+                vv = v
+                if isinstance(v, (bytes, bytearray)):
+                    vv = _Array("System.Byte", bytearray(v))
+                elif isinstance(v, dict):
+                    if "__user__" in v:
+                        tn = str(v.get("__user__", ""))
+                        b = bytes(v.get("bytes", b"") or b"")
+                        if any(x in tn for x in ("Bitmap", "Icon", "Image")):
+                            vv = _Obj("System.Drawing.Bitmap", {"data": b, "width": 0, "height": 0})
+                        else:
+                            vv = _Array("System.Byte", bytearray(b))
+                    else:
+                        vv = _Obj("System.Collections.Hashtable", {"dict": dict(v)})
+                keys.append(k)
+                vals.append(vv)
+                entries.append(_Obj("System.Collections.DictionaryEntry", {"key": k, "value": vv}))
+            return _Obj("System.Resources.ResourceSet+ResourceEnumerator",
+                        {"items": entries, "keys": keys, "values": vals, "idx": -1})
+        if m == "GetString":
+            name = str(args[0]) if args else ""
+            table = rmod.get_resource_table(base) if base else rmod.get_resource_table(None)
+            v = table.get(name)
+            return v if isinstance(v, str) else ("" if v is None else str(v))
+        if m == "GetObject":
+            name = str(args[0]) if args else ""
+            table = rmod.get_resource_table(base) if base else rmod.get_resource_table(None)
+            v = table.get(name)
+            if isinstance(v, (bytes, bytearray)):
+                return _Array("System.Byte", bytearray(v))
+            return v
+        if m in ("get_ResourceManager",):
+            return instance
+        return None
+
     def _vb_app_method(self, mod: CilModule, t: str, m: str, instance: Any, args: list[Any]) -> Any:
         if not isinstance(instance, _Obj):
             return None
@@ -9004,18 +9480,30 @@ class DotNetRuntime:
         return None
 
     def _run_ui_pump(self, mod: CilModule, form: Any) -> None:
-        if self._in_ui_pump or self._timer_ticks_left > 0:
+        if self._timer_ticks_left > 0:
             return
         form = self._ui_unwrap(form)
-        if not isinstance(form, _Obj):
-            for f in self.forms:
-                ff = self._ui_unwrap(f)
-                if isinstance(ff, _Obj) and ("Form" in (ff.type or "") or (isinstance(ff.ext, dict) and ff.ext.get("_winforms"))):
-                    form = ff
-                    break
-        if not isinstance(form, _Obj):
-            return
+        nested = bool(self._in_ui_pump)
+        active_forms: set[int] = self.__dict__.setdefault("_ui_pump_active", set())
+        if nested:
+            depth = int(self.__dict__.get("_ui_pump_depth", 0) or 0)
+            # 允许事件处理器中弹出的模态子窗体继续泵事件（ShowDialog 常承载真正逻辑），
+            # 但限制嵌套深度并禁止同一窗体递归重入，避免 Show/DoEvents 自激。
+            if not isinstance(form, _Obj) or depth >= 3 or id(form) in active_forms:
+                return
+        else:
+            if not isinstance(form, _Obj):
+                for f in self.forms:
+                    ff = self._ui_unwrap(f)
+                    if isinstance(ff, _Obj) and ("Form" in (ff.type or "") or (isinstance(ff.ext, dict) and ff.ext.get("_winforms"))):
+                        form = ff
+                        break
+            if not isinstance(form, _Obj):
+                return
+        prev_in_pump = self._in_ui_pump
         self._in_ui_pump = True
+        active_forms.add(id(form))
+        self._ui_pump_depth = int(self.__dict__.get("_ui_pump_depth", 0) or 0) + 1
         try:
             # 1) 触发窗体子类 override 的 OnLoad/OnShown/... 虚方法（WinForms/WPF 不通过 event 表调用）
             if isinstance(form, _Obj):
@@ -9050,6 +9538,13 @@ class DotNetRuntime:
             all_controls: list[Any] = []
             if isinstance(form, _Obj):
                 cstack: list[Any] = [form]
+                # 设计器/异常中止时控件可能已保存在窗体字段/属性中但尚未挂入 Controls 集合；
+                # 将这类控件对象也纳入事件泵，避免按钮/Load 事件处理器永远不触发。
+                for _v in list((form.ext or {}).values()):
+                    if isinstance(_v, _Obj) and isinstance(_v.ext, dict) and (
+                        "handlers" in _v.ext or "controls" in _v.ext
+                    ):
+                        cstack.append(_v)
                 cseen: set[int] = set()
                 while cstack:
                     c0 = cstack.pop()
@@ -9076,37 +9571,53 @@ class DotNetRuntime:
                         cext0["checked"] = 1
             # 1b) 模拟用户交互：遍历窗体控件树并触发一次已注册的事件处理器
             # （包括按钮点击、链接点击、文本变更、勾选变更等，隐藏逻辑常在事件里）
-            triggered = 0
+            # 先保证每个不同的处理器方法至少触发一次（菜单项/加载器等唯一逻辑不能被
+            # 大量共享同一处理器的网格按钮耗尽触发配额），再补触发剩余控件事件。
+            jobs: list[tuple[Any, _Delegate]] = []
+            ev_order = (
+                "Load", "Shown", "Click", "LinkClicked", "MouseClick", "DoubleClick",
+                "ItemClick", "TextChanged", "CheckedChanged", "SelectedIndexChanged",
+                "ValueChanged", "KeyDown", "KeyPress", "KeyUp", "MouseDown", "MouseUp",
+            )
             for ctl in all_controls:
-                if triggered >= 48 or self.insns >= self.budget.max_ops or self.time_exceeded():
-                    break
                 if not isinstance(ctl, _Obj):
                     continue
                 cext = ctl.ext if isinstance(ctl.ext, dict) else {}
                 chs = cext.get("handlers") or {}
                 if not chs:
                     continue
-                ev_order = (
-                    "Load", "Shown", "Click", "LinkClicked", "MouseClick", "DoubleClick",
-                    "ItemClick", "TextChanged", "CheckedChanged", "SelectedIndexChanged",
-                    "ValueChanged", "KeyDown", "KeyPress", "KeyUp", "MouseDown", "MouseUp",
-                )
                 evnames = [e for e in ev_order if e in chs]
                 evnames += [e for e in chs if e not in evnames]
                 for ev in evnames:
                     for dlg in list(chs.get(ev, [])):
-                        if triggered >= 48 or self.insns >= self.budget.max_ops or self.time_exceeded():
-                            break
                         dlg = self._ui_delegate(dlg)
-                        if not isinstance(dlg, _Delegate):
-                            continue
-                        triggered += 1
-                        try:
-                            mod._invoke_delegate(dlg, [ctl, _Obj("System.EventArgs")])
-                        except _CilThrow:
-                            pass
-                        except Exception:
-                            pass
+                        if isinstance(dlg, _Delegate):
+                            jobs.append((ctl, dlg))
+            unique_jobs: list[tuple[Any, _Delegate]] = []
+            rest_jobs: list[tuple[Any, _Delegate]] = []
+            seen_tokens: set[Any] = set()
+            seen_pairs: set[tuple[int, Any]] = set()
+            for ctl, dlg in jobs:
+                tok = dlg.token or id(dlg)
+                if tok not in seen_tokens:
+                    seen_tokens.add(tok)
+                    unique_jobs.append((ctl, dlg))
+                    continue
+                pair = (id(ctl), tok)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    rest_jobs.append((ctl, dlg))
+            triggered = 0
+            for ctl, dlg in unique_jobs + rest_jobs:
+                if triggered >= 96 or self.insns >= self.budget.max_ops or self.time_exceeded():
+                    break
+                triggered += 1
+                try:
+                    mod._invoke_delegate(dlg, [ctl, _Obj("System.EventArgs")])
+                except _CilThrow:
+                    pass
+                except Exception:
+                    pass
             # 2) 循环触发已启动 Timer 的 Tick（最多 80 次，支持键盘轮询/网络回连类行为）
             for _ in range(80):
                 active = [tm for tm in self.timers if isinstance(tm, _Obj) and (tm.ext.get("enabled") or tm.ext.get("started"))]
@@ -9126,7 +9637,9 @@ class DotNetRuntime:
                 if self.insns >= self.budget.max_ops or self.time_exceeded():
                     break
         finally:
-            self._in_ui_pump = False
+            active_forms.discard(id(form))
+            self._ui_pump_depth = max(0, int(self.__dict__.get("_ui_pump_depth", 1) or 1) - 1)
+            self._in_ui_pump = prev_in_pump
 
     def _bitmap_decode(self, bitmap: Any) -> dict[str, Any]:
         """惰性解码 System.Drawing.Bitmap 内的 PNG/BMP/GIF/JPEG 像素。
@@ -9414,6 +9927,10 @@ class DotNetRuntime:
                 return _Obj("System.Windows.Forms.DataGridViewRowCollection", {"items": []})
             if m in ("DoEvents",):
                 return None
+            if m.startswith("get_"):
+                key = m[4:].lower()
+                if key in ext:
+                    return ext.get(key)
             return None
         if "System.Windows.Forms.HtmlDocument" in t or "HtmlElement" in t or "WebBrowser" in t:
             return None
@@ -9439,6 +9956,8 @@ class DotNetRuntime:
                 return frames[idx] if 0 <= idx < len(frames) else None
             if m == "get_FrameCount":
                 return len(frames)
+            if m == "GetFrames":
+                return _Array("System.Diagnostics.StackFrame", list(frames))
             if m == "ToString":
                 return ""
             return None
@@ -9542,6 +10061,23 @@ class DotNetRuntime:
             if m in ("Increment", "Decrement", "Add", "Exchange", "CompareExchange"):
                 ref = args[0] if args else None
                 if isinstance(ref, _Ref):
+                    # 先按 .NET 语义处理交换类原语：位置为引用类型（对象/数组槽位）时
+                    # 不能被强制转成 int；CompareExchange 的参数顺序是
+                    # (location1, value, comparand)，返回的是写入前的旧值。
+                    if m == "CompareExchange":
+                        old = ref.get()
+                        comparand = args[2] if len(args) > 2 else 0
+                        # 引用类型槽位的初始值是 null/None，comparand 也为 null 时应当
+                        # 判定相等并完成写入；只有数值槽位（comparand 非 None）才把
+                        # 未初始化的 None 当作 0。
+                        old_cmp = 0 if (old is None and comparand is not None) else old
+                        if old_cmp == comparand:
+                            ref.set(args[1] if len(args) > 1 else 0)
+                        return old_cmp
+                    if m == "Exchange":
+                        old = ref.get()
+                        ref.set(args[1] if len(args) > 1 else 0)
+                        return 0 if old is None else old
                     v = int(ref.get() or 0)
                     if m == "Increment":
                         v += 1
@@ -9549,11 +10085,6 @@ class DotNetRuntime:
                         v -= 1
                     elif m == "Add":
                         v += int(args[1] or 0)
-                    elif m == "Exchange":
-                        v = args[1]
-                    elif m == "CompareExchange":
-                        if v == args[1]:
-                            v = args[2]
                     ref.set(v)
                     return v
                 return 0
@@ -10331,6 +10862,24 @@ class DotNetRuntime:
             idx = ext.get("idx", 0)
             items = ext.get("items", [])
             return items[idx] if 0 <= idx < len(items) else None
+        if m in ("get_Key", "get_Value", "get_Entry"):
+            idx = ext.get("idx", 0)
+            if m == "get_Key":
+                keys = ext.get("keys")
+                if keys is not None:
+                    return keys[idx] if 0 <= idx < len(keys) else None
+                items = ext.get("items", [])
+                ent = items[idx] if 0 <= idx < len(items) else None
+                return ent.ext.get("key") if isinstance(ent, _Obj) else None
+            if m == "get_Value":
+                vals = ext.get("values")
+                if vals is not None:
+                    return vals[idx] if 0 <= idx < len(vals) else None
+                items = ext.get("items", [])
+                ent = items[idx] if 0 <= idx < len(items) else None
+                return ent.ext.get("value") if isinstance(ent, _Obj) else None
+            items = ext.get("items", [])
+            return items[idx] if 0 <= idx < len(items) else None
         if m == "Reset":
             ext["idx"] = -1
             return None
@@ -10797,7 +11346,9 @@ class DotNetRuntime:
                 return None
         if "FileIO" in t or "FileSystem" in t:
             if m in ("WriteAllText", "WriteAllBytes"):
-                self.record_file_write(str(args[0]) if args else "", args[1] if len(args) > 1 else b"", "FileSystem." + m)
+                p0 = args[0] if args else None
+                if isinstance(p0, str) and p0.strip():
+                    self.record_file_write(p0, args[1] if len(args) > 1 else b"", "FileSystem." + m)
                 return None
             if m in ("ReadAllText",):
                 p = str(args[0]).lower() if args else ""
@@ -10924,6 +11475,7 @@ def run_dotnet(
     name: str = "sample.exe",
     max_seconds: float = 1.2,
     max_ops: int = 350_000,
+    deterministic: bool = False,
 ) -> DotNetEmuResult | None:
     """尝试对 .NET/CLI PE 做托管 IL 指令级模拟；解析失败返回 None（调用方保持旧行为）。"""
     res = DotNetEmuResult()
@@ -10946,7 +11498,7 @@ def run_dotnet(
                 )
     except Exception:
         _is_dll = False
-    host = DotNetRuntime(data, name=name, max_seconds=max_seconds, max_ops=max_ops)
+    host = DotNetRuntime(data, name=name, max_seconds=max_seconds, max_ops=max_ops, deterministic=deterministic)
     mod = None
     try:
         mod = CilModule(data, host, name=name)
@@ -10977,12 +11529,23 @@ def run_dotnet(
             "且无任何文件/网络/UI 行为（疑似托管代码虚拟化/混淆保护壳或密集解密计算循环）",
             action="il_compute_storm", il_ops=host.insns, api_calls=host.api_calls,
         )
-    if not host.events:
+    if all(
+        (e.get("type") == "sleep") or (e.get("type") == "process" and e.get("action") == "exit")
+        for e in host.events
+    ):
         _fc = host._fast_counts
         _chars = _fc[1]
         _slen = _fc[2]
         _sappend = _fc[3]
-        if _chars >= 50000 and _slen >= 15000 and _sappend >= 15000 and host.api_calls >= 100000:
+        _is_budget_storm = _chars >= 50000 and _slen >= 15000 and _sappend >= 15000 and host.api_calls >= 100000
+        # 语义修复后，部分混淆器的字符串还原循环能在预算内正常结束并返回；此时
+        # 计数规模远小于「跑满预算」场景，但 2000+ 次字符扫描与 StringBuilder 追加
+        # 且无任何文件/网络/UI 行为仍是清晰的字符串解密/常量还原特征。
+        _is_return_storm = (
+            res.stopped_reason in ("dotnet_entry_returned", "dotnet_exit_process", "dotnet_cctor_returned")
+            and _chars >= 1500 and _slen >= 1500 and _sappend >= 1500 and host.api_calls >= 5000
+        )
+        if _is_budget_storm or _is_return_storm:
             host.emit(
                 "obfuscation", "DotNetStringDecodeLoop",
                 f".NET 运行时密集执行字符扫描与字符串拼接（String.get_Chars×{_chars}、"
@@ -11003,7 +11566,7 @@ def run_dotnet(
                 action="il_silent_compute", api_calls=host.api_calls, il_ops=host.insns,
             )
         elif (
-            res.stopped_reason in ("dotnet_max_seconds", "dotnet_max_ops")
+            res.stopped_reason in ("dotnet_max_seconds", "dotnet_max_ops", "dotnet_max_api_calls")
             and (
                 host.api_calls >= 15_000
                 or host.insns >= 800_000
@@ -11028,7 +11591,7 @@ def run_dotnet(
     if (
         not host.events
         and _is_dll
-        and res.stopped_reason in ("dotnet_max_seconds", "dotnet_max_ops")
+        and res.stopped_reason in ("dotnet_max_seconds", "dotnet_max_ops", "dotnet_max_api_calls")
         and host.api_calls >= 20_000
         and host.insns >= 500_000
         and not any(

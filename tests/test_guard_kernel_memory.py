@@ -96,22 +96,17 @@ def test_guard_memory_kernel_clear_uses_driver(tmp_path: Path, monkeypatch: Any)
     assert events[0]["args"][1] == "cleared"
 
 
-def test_self_ppl_ui_and_api_are_wired() -> None:
-    from dreamav.gui_web import server
-
-    assert "r0_self_protection_status" in server._R0_READS
-    assert "r0_self_protection_set" in server._R0_WRITES
+def test_self_ppl_ui_and_api_are_retired() -> None:
     root = Path(__file__).resolve().parent.parent
     html = (root / "dreamav" / "gui_web" / "webui" / "index.html").read_text(
         encoding="utf-8")
     js = (root / "dreamav" / "gui_web" / "webui" / "app.js").read_text(
         encoding="utf-8")
-    for element_id in ("self-ppl-card", "self-ppl-badge", "self-ppl-enable",
-                       "self-ppl-disable", "self-ppl-refresh"):
-        assert f'id="{element_id}"' in html
-    assert "PPL" in html and "EPROCESS" in html
-    assert "r0_self_protection_set" in js
-    assert "r0_self_protection_status" in js
+    assert 'id="self-ppl-badge">已停用' in html
+    assert 'id="self-ppl-enable"' not in html and 'id="self-ppl-disable"' not in html
+    assert "r0_self_protection_set" not in js and "r0_self_protection_status" not in js
+    assert "kg.running || kg.owned" not in js and "kg.ready === true && kg.active === true" in js
+    assert "runtime.ok !== true" in js and "runtime.protection_status?.enabled !== true" in js
 
 
 def test_kernel_process_rows_include_critical_system_processes(monkeypatch: Any) -> None:

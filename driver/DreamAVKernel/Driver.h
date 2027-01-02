@@ -233,7 +233,3 @@ NTSTATUS DreamAVGetProcessPpl(_In_ const DREAMAV_PROCESS_ID_INPUT *Input,
                               _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);
 NTSTATUS DreamAVSetProcessPpl(_In_ const DREAMAV_PROCESS_PPL_INPUT *Input,
                               _Out_ PDREAMAV_PROCESS_PPL_OUTPUT Output);
-
-/* Shred.c: R0 random overwrite + truncate + delete for one validated file. */
-NTSTATUS DreamAVShredFile(_In_ const DREAMAV_SHRED_INPUT *Input,
-                          _Out_ PDREAMAV_SHRED_OUTPUT Output);

@@ -56,7 +56,7 @@
         intensity: state.intensity,
         engines: selectedEngines(),
         depth: Number(($('#opt-depth') || {}).value || 0),
-        showClean: Boolean($('#opt-show-clean') && $('#opt-show-clean').checked),
+        showClean: Boolean(state.showClean),
         recentPaths: Array.isArray(state.recentPaths) ? state.recentPaths.slice(0, RECENT_PATHS_MAX) : [],
         profileOverride: state.profileOverride || '',
       }));
@@ -65,7 +65,7 @@
 
   function applySavedPrefs(prefs) {
     if (!prefs) return;
-    if (prefs.showClean && $('#opt-show-clean')) $('#opt-show-clean').checked = true;
+    if (prefs.showClean) state.showClean = true;
     if (Array.isArray(prefs.engines) && prefs.engines.length) {
       setEngineSelection(prefs.engines.filter((key) => ENGINE_KEYS.includes(key)));
     }
@@ -109,7 +109,8 @@
   }
 
   /* 扫描强度预设：与后端 dreamav/gui_web/api.py 的 SCAN_PROFILES 对齐。
-     自定义扫描默认「极深」；快速/全盘默认「快速」，手动选深度/极深会提示很慢。 */
+     自定义扫描默认「深度」并按目标规模自动配速（目标很大自动降为快速）；
+     快速/全盘默认「快速」，手动选深度/极深会提示很慢。 */
   const INTENSITY = {
     fast: {
       label: '快速',
@@ -132,7 +133,7 @@
   };
 
   function intensityForMode(mode) {
-    return mode === 'custom' ? 'ultra' : 'fast';
+    return mode === 'custom' ? 'deep' : 'fast';
   }
 
   function applyIntensity(level, { announce = false } = {}) {
@@ -188,6 +189,20 @@
     return index > 1 ? text.slice(0, index) : '';
   }
 
+  function isVirtualScanPath(value) {
+    return /^[a-z][a-z0-9+.-]*:\/\//i.test(String(value || ''));
+  }
+
+  function virtualPathParts(value) {
+    const text = String(value || '');
+    const match = text.match(/^([a-z][a-z0-9+.-]*:\/\/)(.*)$/i);
+    if (!match) return null;
+    const parts = match[2].split(/[\\/]+/).filter(Boolean);
+    const name = parts.length ? parts[parts.length - 1] : match[2];
+    const dir = match[1] + (parts.length > 1 ? parts.slice(0, -1).join('/') : '');
+    return { name: name || text, dir: dir || match[1] };
+  }
+
   function humanSize(bytes) {
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
     let value = Number(bytes) || 0;
@@ -232,11 +247,10 @@
     guard: { title: '主动防御', topbar: '主动防御（R3）' },
     toolbox: { title: '工具箱', topbar: '工具箱' },
     suite: { title: '安全体验中心', topbar: '工具箱 / 安全体验中心' },
-    advanced: { title: '高级防护中心', topbar: '工具箱 / 高级防护中心' },
     fileprotect: { title: '高级文件保护', topbar: '工具箱 / 高级文件保护' },
     network: { title: '网络控制', topbar: '工具箱 / 网络控制' },
     startup: { title: '启动项管理', topbar: '工具箱 / 启动项管理' },
-    schedule: { title: '计划与历史', topbar: '日志与报告 / 计划与历史' },
+    hardening: { title: '安全加固', topbar: '工具箱 / 安全加固' },
     quarantine: { title: '隔离区', topbar: '工具箱 / 隔离区' },
     trust: { title: '信任区', topbar: '工具箱 / 信任区' },
     urls: { title: '恶意网址库', topbar: '工具箱 / 恶意网址库' },
@@ -244,7 +258,7 @@
     log: { title: '日志中心', topbar: '日志与报告 / 日志中心' },
     timeline: { title: '安全时间线', topbar: '日志与报告 / 时间线' },
     trace: { title: '威胁溯源', topbar: '工具箱 / 威胁溯源' },
-    reports: { title: '报告', topbar: '日志与报告 / 报告' },
+    reports: { title: '报告', topbar: '设置与关于 / 报告' },
     engines: { title: '引擎详情', topbar: '工具箱 / 引擎详情' },
     cobra: { title: '烛龙引擎', topbar: '工具箱 / 烛龙引擎' },
     sandbox: { title: 'SandboxCatch', topbar: '工具箱 / SandboxCatch' },
@@ -264,23 +278,23 @@
   };
   const WORKSPACE_OF_PANEL = {
     guard: 'guard',
-    toolbox: 'toolbox', suite: 'toolbox', advanced: 'toolbox', fileprotect: 'toolbox',
-    network: 'toolbox', startup: 'toolbox', quarantine: 'toolbox', trust: 'toolbox',
+    toolbox: 'toolbox', suite: 'toolbox', fileprotect: 'toolbox',
+    network: 'toolbox', startup: 'toolbox', hardening: 'toolbox', quarantine: 'toolbox', trust: 'toolbox',
     urls: 'toolbox', trace: 'toolbox', engines: 'toolbox', cobra: 'toolbox', sandbox: 'toolbox',
     fingerprint: 'toolbox',
-    log: 'logs', timeline: 'logs', reports: 'logs', schedule: 'logs',
+    log: 'logs', timeline: 'logs',
+    reports: 'settings',
     settings: 'settings', 'settings-ai': 'settings', about: 'settings',
   };
   const WORKSPACE_TABS = {
     logs: [
       { id: 'log', label: '日志中心' },
       { id: 'timeline', label: '时间线' },
-      { id: 'reports', label: '报告' },
-      { id: 'schedule', label: '计划与历史' },
     ],
     settings: [
       { id: 'settings', label: '常规' },
       { id: 'settings-ai', label: 'AI 配置助手' },
+      { id: 'reports', label: '报告' },
       { id: 'about', label: '关于' },
     ],
   };
@@ -307,6 +321,10 @@
     cache: { quick: null, full: null },
     status: null,
     engines: [],
+    // 是否把判定为安全的文件也列在结果里（由「设置 → 查杀设置 → 显示安全项目」控制）
+    showClean: false,
+    // 服务器配置的默认引擎集合（设置 → 高级设置 → 引擎设置）；下次首屏用它同步复选框
+    configuredEngines: null,
     connected: false,
     scanning: false,
     scanState: 'idle',
@@ -325,6 +343,11 @@
     scanTotal: 0,
     scanScanned: 0,
     scanThreats: 0,
+    scanBoardSig: '',
+    scanPaused: false,
+    scanSpeed: 0,
+    scanCurrent: '',
+    scanCheckpoint: null,
     lastScanLog: '',
     lastScan: null,
     intensity: 'fast',
@@ -371,7 +394,7 @@
     'guard_decoys_enable', 'guard_decoys_disable', 'guard_decoys_repair', 'guard_rule_add', 'guard_rule_remove',
     'guard_rule_toggle', 'guard_rule_reload', 'guard_protected_add', 'guard_protected_remove', 'backend_set',
     'wesp_start', 'wesp_stop', 'wesp_set_file_events', 'wesp_set_scan_strength',
-    'access_configure', 'access_verify_password', 'access_revoke_tokens',
+    'access_configure', 'access_verify_password', 'access_revoke_tokens', 'request_exit',
     'network_control_apply', 'network_control_disable', 'network_control_restore', 'network_control_pick_program',
     'file_protect_enable', 'file_protect_disable', 'file_protect_add', 'file_protect_remove',
     'file_protect_grant', 'file_protect_revoke', 'file_protect_reapply',
@@ -429,11 +452,21 @@
     if (!r0Session) throw new Error('请从 DreamAV 启动界面打开这个页面');
     const headers = { 'Content-Type': 'application/json', 'X-DreamAV-R0-Session': r0Session };
     if (accessToken) headers['X-DreamAV-Auth'] = accessToken;
-    return fetch(`/api/${name}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ args }),
-    });
+    // Only bound idempotent startup reads, never cancel or repeat a policy change.
+    const timeout = name === 'get_status' ? 60000 :
+      ['quick_targets', 'list_drives', 'scan_plans_list', 'scan_running', 'overview', 'onboarding_status'].includes(name) ? 10000 : 0;
+    const controller = timeout && typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), timeout);
+    try {
+      return await fetch(`/api/${name}`, {
+        method: 'POST', headers, body: JSON.stringify({ args }), signal: controller?.signal,
+      });
+    } catch (error) {
+      if (controller?.signal.aborted) throw new Error('本地服务响应超时，请稍后重试');
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function closeAccessGate(ok) {
@@ -923,6 +956,14 @@
     const firstStatus = !state.status;
     state.status = status;
     state.connected = true;
+    if (status.user_desktop) {
+      for (const id of ['#onboarding-install', '#onboarding-decline', '#settings-open-driver']) {
+        const button = $(id);
+        if (button) { button.hidden = true; button.disabled = true; }
+      }
+      const hint = $('#settings-links-card .enh-card-sub');
+      if (hint) hint.textContent = '普通用户模式可直接扫描文件，无需安装驱动或开启测试模式。';
+    }
     $('#engine-detail-btn').disabled = false;
     $('#about-version').textContent = status.version ? `v${status.version}` : '—';
     $('#foot-meta').textContent = status.version ? `v${status.version}` : '';
@@ -932,9 +973,9 @@
     }
     if (status.models) {
       const parts = [];
-      if (status.models.tree) parts.push('树模型');
-      if (status.models.cnn) parts.push('CNN');
-      $('#model-state').textContent = parts.length ? `${parts.join(' + ')} 已加载` : '未找到模型';
+      if (status.models.tree) parts.push(status.models.tree_loaded ? '树模型已加载' : '树模型文件就绪');
+      if (status.models.cnn) parts.push(status.models.cnn_loaded ? 'CNN 已加载' : 'CNN 文件就绪');
+      $('#model-state').textContent = parts.join(' · ') || '未找到模型';
     }
     if (status.reports_dir) $('#report-dir').textContent = status.reports_dir;
     if (status.root) $('#about-root').textContent = status.root;
@@ -1063,9 +1104,33 @@
 
   function currentShowAll() {
     return Boolean(
-      ($('#opt-show-clean') && $('#opt-show-clean').checked)
+      state.showClean
       || ($('#opt-show-all') && $('#opt-show-all').checked)
     );
+  }
+
+  /* 安全文件显示开关（扫描页复选框已移除，统一由设置页「显示安全项目」控制）：
+     同步设置页复选框、本地偏好、结果过滤，并把开关同步给本次会话的扫描状态。 */
+  function syncShowCleanUI() {
+    const settingsBox = $('#settings-show-clean');
+    if (settingsBox) settingsBox.checked = Boolean(state.showClean);
+    savePrefs();
+    try { if (typeof applyResultFilter === 'function') applyResultFilter(); } catch { /* 过滤刷新失败不影响开关 */ }
+  }
+
+  async function setShowClean(enabled, { notifyServer = true } = {}) {
+    state.showClean = Boolean(enabled);
+    syncShowCleanUI();
+    if (!notifyServer) return;
+    try {
+      const data = await callApi('scan_set_show_clean', state.showClean);
+      if (data && data.ok && Array.isArray(data.results)) {
+        for (const row of data.results) queueResult(row, false);
+      }
+      try { if (typeof applyResultFilter === 'function') applyResultFilter(); } catch { /* ignore */ }
+    } catch (error) {
+      toast(`安全文件显示切换失败：${error.message}`);
+    }
   }
 
   function buildCurrentScanSpec() {
@@ -1135,15 +1200,19 @@
     const form = $('#scan-plan-form');
     if (form && !state.planFormOpen) form.hidden = true;
     if (state.scanPlansError) {
+      chips.hidden = false;
       chips.innerHTML = `<span class="ux-plan-empty">读取扫描方案失败：${escapeHtml(state.scanPlansError)}</span>`
         + '<button class="ux-recent-clear" type="button" data-plan-retry="1">重试</button>';
       return;
     }
     const plans = Array.isArray(state.scanPlans) ? state.scanPlans : [];
     if (!plans.length) {
-      chips.innerHTML = '<span class="ux-plan-empty">保存常用配置，下次一键套用；悬停方案可查看完整参数。</span>';
+      // 还没有方案时隐藏 chips 区，方案栏只保留「＋ 保存当前」入口
+      chips.hidden = true;
+      chips.innerHTML = '';
       return;
     }
+    chips.hidden = false;
     const disabled = state.scanning ? ' disabled' : '';
     chips.innerHTML = plans.map((plan) => {
       const id = escapeHtml(plan.id);
@@ -1321,7 +1390,11 @@
     const derivedProfile = level !== 'custom' ? level : intensityForMode(mode);
     state.profileOverride = explicitProfile && explicitProfile !== derivedProfile ? explicitProfile : '';
     if ($('#opt-show-all')) $('#opt-show-all').checked = Boolean(spec.show_all);
-    if (!spec.show_all && $('#opt-show-clean')) $('#opt-show-clean').checked = false;
+    if (!spec.show_all) {
+      state.showClean = false;
+      const settingsBox = $('#settings-show-clean');
+      if (settingsBox) settingsBox.checked = false;
+    }
     renderTargets();
     savePrefs();
     try { if (typeof applyResultFilter === 'function') applyResultFilter(); } catch { /* 过滤刷新失败不影响配置套用 */ }
@@ -1386,6 +1459,14 @@
     start.disabled = state.scanning || !hasTargets;
     start.hidden = state.scanning;
     $('#stop-scan').hidden = !state.scanning;
+    const pause = $('#pause-scan');
+    if (pause) {
+      pause.hidden = !state.scanning;
+      pause.textContent = state.scanPaused ? '继续' : '暂停';
+      pause.title = state.scanPaused
+        ? '继续扫描（从暂停的位置接着扫）'
+        : '暂停后当前文件处理完即停，点「继续」恢复';
+    }
   }
 
   async function setMode(mode, { focusInput = true } = {}) {
@@ -1430,7 +1511,13 @@
   function splitPaths(raw) {
     return String(raw || '')
       .split(/[\r\n]+/)
-      .map((line) => normalizeTarget(line))
+      .map((line) => {
+        const normalized = normalizeTarget(line);
+        if (normalized) return normalized;
+        // 含环境变量 / ~ 的写法（%TEMP%、~/Downloads）先放行，交给后端展开
+        const trimmed = String(line || '').trim().replace(/^["']|["']$/g, '');
+        return /[%~]/.test(trimmed) ? trimmed : '';
+      })
       .filter(Boolean);
   }
 
@@ -1456,18 +1543,40 @@
     return added;
   }
 
-  function commitPathInput() {
+  /* 展开 %VAR% / ~ 等写法；全是绝对路径时直接返回，不请求后端 */
+  async function resolvePaths(paths) {
+    const list = Array.isArray(paths) ? paths : [paths];
+    if (!list.some((item) => /[%~]/.test(item))) return list;
+    try {
+      const data = await callApi('expand_paths', list);
+      if (data && data.ok !== false && Array.isArray(data.paths)) {
+        const out = [];
+        let missing = 0;
+        for (const item of data.paths) {
+          if (item && item.exists) out.push(item.expanded);
+          else missing += 1;
+        }
+        if (missing) toast(`${missing} 个路径不存在（环境变量未定义或路径无效），已跳过`);
+        return out;
+      }
+    } catch { /* 展开失败退回原样，由后端扫描时报错 */ }
+    return list;
+  }
+
+  async function commitPathInput() {
     if (state.scanning) { toast('扫描进行中，无法修改扫描目标'); return; }
     const input = $('#path-input');
     const raw = input.value.trim();
     if (!raw) return;
     const paths = splitPaths(raw);
     if (!paths.length) {
-      toast('请输入绝对路径，例如 C:\\Windows\\System32\\notepad.exe');
+      toast('请输入绝对路径，例如 C:\\Windows\\System32\\notepad.exe（也支持 %TEMP% 这类环境变量）');
       input.focus();
       return;
     }
-    const added = addCustomTargets(paths);
+    const resolved = await resolvePaths(paths);
+    if (!resolved.length) { input.focus(); return; }
+    const added = addCustomTargets(resolved);
     input.value = '';
     input.focus();
     if (added) toast(`已添加 ${added} 个扫描位置`);
@@ -2031,6 +2140,8 @@
 
   function setScanning(scanning) {
     state.scanning = scanning;
+    const board = $('#scan-board');
+    if (board) board.hidden = !scanning;
     if (scanning) {
       state.planFormOpen = false;
       const form = $('#scan-plan-form');
@@ -2059,6 +2170,201 @@
     $('#progress-bar').classList.remove('is-done');
     $('#progress-phase').textContent = '正在加载引擎…';
     $('#progress-stats').textContent = '';
+    resetScanBoard();
+  }
+
+  const SCAN_BOARD_ICONS = {
+    startup: 'i-play',
+    tasks: 'i-clock',
+    drivers: 'i-sliders',
+    win_temp: 'i-zap',
+    user_temp: 'i-folder',
+    downloads_desktop: 'i-download',
+    boot: 'i-shield',
+    processes: 'i-scan',
+    autostart: 'i-play',
+    services: 'i-sliders',
+    components: 'i-engines',
+    critical: 'i-lock',
+  };
+  const SCAN_BOARD_TITLES = {
+    quick: '正在进行快速扫描…',
+    full: '正在进行全盘扫描…',
+    custom: '正在进行自定义扫描…',
+  };
+  const SCAN_BOARD_STATUS = {
+    pending: '等待扫描',
+    scanning: '正在扫描…',
+    safe: '安全',
+    empty: '未发现文件',
+    skipped: '已跳过',
+    stopped: '已停止',
+    error: '读取失败',
+  };
+
+  function scanBoardIcon(item) {
+    const id = String((item && item.id) || '');
+    if (SCAN_BOARD_ICONS[id]) return SCAN_BOARD_ICONS[id];
+    const kind = String((item && item.kind) || '');
+    if (kind === 'drive') return 'i-drive';
+    if (kind === 'category') return 'i-shield';
+    return 'i-folder';
+  }
+
+  function scanBoardStatusText(item) {
+    const status = String((item && item.status) || 'pending');
+    if (status === 'threat') {
+      const threats = Math.max(1, Number(item && item.threats) || 0);
+      return `发现 ${threats} 项风险`;
+    }
+    return SCAN_BOARD_STATUS[status] || '等待扫描';
+  }
+
+  function formatBoardClock(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const h = String(Math.floor(total / 3600)).padStart(2, '0');
+    const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+    const s = String(total % 60).padStart(2, '0');
+    return `${h}:${m}:${s}`;
+  }
+
+  function shortenScanPath(value) {
+    const text = String(value || '');
+    const limit = (typeof window !== 'undefined' && window.innerWidth <= 640) ? 46 : 96;
+    if (text.length <= limit) return text;
+    const parts = text.split(/[\\/]+/).filter(Boolean);
+    if (parts.length <= 1) return `…${text.slice(-(limit - 1))}`;
+    let tail = parts[parts.length - 1];
+    for (let i = parts.length - 2; i >= 0; i -= 1) {
+      const next = `${parts[i]}\\${tail}`;
+      if (next.length + 1 > limit) break;
+      tail = next;
+    }
+    if (tail.length + 1 > limit) tail = tail.slice(-(limit - 1));
+    return `…${tail}`;
+  }
+
+  function resetScanBoard() {
+    const board = $('#scan-board');
+    if (!board) return;
+    board.hidden = false;
+    const mode = (state.lastScan && state.lastScan.mode) || state.mode || 'quick';
+    const title = $('#scan-board-title');
+    if (title) title.textContent = SCAN_BOARD_TITLES[mode] || SCAN_BOARD_TITLES.quick;
+    const current = $('#scan-board-current');
+    if (current) {
+      current.textContent = '正在准备扫描…';
+      current.title = '';
+      current.classList.add('is-phase');
+    }
+    const phase = $('#scan-board-phase');
+    if (phase) phase.textContent = '正在加载引擎…';
+    const stats = $('#scan-board-stats');
+    if (stats) stats.textContent = '已扫描 0 个文件 · 0 个威胁';
+    const elapsed = $('#scan-board-elapsed');
+    if (elapsed) elapsed.textContent = '已用时间 00:00:00';
+    const bar = $('#scan-board-bar');
+    if (bar) {
+      bar.classList.remove('is-done', 'is-indeterminate');
+      bar.style.width = '0%';
+    }
+    const stop = $('#scan-board-stop');
+    if (stop) stop.disabled = false;
+    const grid = $('#scan-board-grid');
+    if (grid) grid.innerHTML = '<div class="scan-board-placeholder">正在准备扫描项目…</div>';
+    state.scanBoardSig = '';
+  }
+
+  function renderScanBoard(progress) {
+    const board = $('#scan-board');
+    if (!board || board.hidden) return;
+    const data = progress && typeof progress === 'object' ? progress : {};
+    const mode = (state.lastScan && state.lastScan.mode) || state.mode || 'quick';
+    const title = $('#scan-board-title');
+    if (title) title.textContent = SCAN_BOARD_TITLES[mode] || SCAN_BOARD_TITLES.quick;
+    const phaseText = String(data.phase || '').trim();
+    const currentRaw = String(data.current || '').trim();
+    const fallback = phaseText && phaseText !== '就绪' && phaseText !== '完成'
+      ? phaseText : '正在准备扫描…';
+    const displayPath = currentRaw || fallback;
+    const currentEl = $('#scan-board-current');
+    if (currentEl) {
+      currentEl.textContent = shortenScanPath(displayPath);
+      currentEl.title = currentRaw || displayPath;
+      currentEl.classList.toggle('is-phase', !currentRaw);
+    }
+    const phaseEl = $('#scan-board-phase');
+    if (phaseEl) phaseEl.textContent = phaseText || '正在扫描…';
+    const done = Number(data.done) || 0;
+    const total = Number(data.total) || 0;
+    const threats = Number(data.threats) || 0;
+    const statsEl = $('#scan-board-stats');
+    if (statsEl) statsEl.textContent = `已扫描 ${done} 个文件 · ${threats} 个威胁`;
+    const elapsedEl = $('#scan-board-elapsed');
+    if (elapsedEl) elapsedEl.textContent = `已用时间 ${formatBoardClock(state.scanElapsed)}`;
+    const bar = $('#scan-board-bar');
+    if (bar) {
+      if (total) {
+        bar.classList.remove('is-indeterminate');
+        bar.style.width = `${Math.min(100, (done / total) * 100)}%`;
+      } else if (state.scanning) {
+        bar.classList.add('is-indeterminate');
+        bar.style.width = '100%';
+      }
+    }
+    const grid = $('#scan-board-grid');
+    if (!grid) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const sig = items.map((item) => `${item && item.id}:${item && item.label}:${item && item.kind}`).join('|');
+    if (sig !== state.scanBoardSig) {
+      state.scanBoardSig = sig;
+      if (!items.length) {
+        grid.innerHTML = '<div class="scan-board-placeholder">正在准备扫描项目…</div>';
+      } else {
+        grid.innerHTML = items.map((item) => {
+          const label = String((item && item.label) || (item && item.id) || '');
+          return `<div class="scan-item" role="listitem" data-scan-item="${escapeHtml(String((item && item.id) || ''))}">
+            <span class="scan-item-icon">${ICON(scanBoardIcon(item))}</span>
+            <span class="scan-item-copy">
+              <span class="scan-item-title">${escapeHtml(label)}</span>
+              <span class="scan-item-status" data-scan-status></span>
+            </span>
+            <span class="scan-item-count" data-scan-count hidden></span>
+          </div>`;
+        }).join('');
+      }
+    }
+    if (items.length) {
+      const nodes = grid.querySelectorAll('.scan-item');
+      items.forEach((item, index) => {
+        const el = nodes[index];
+        if (!el) return;
+        const status = String((item && item.status) || 'pending');
+        el.dataset.status = status;
+        el.classList.toggle('is-scanning', status === 'scanning');
+        el.classList.toggle('is-safe', status === 'safe');
+        el.classList.toggle('is-threat', status === 'threat');
+        const statusEl = el.querySelector('[data-scan-status]');
+        if (statusEl) statusEl.textContent = scanBoardStatusText(item);
+        const countEl = el.querySelector('[data-scan-count]');
+        if (countEl) {
+          const scanned = Math.max(0, Number(item && item.scanned) || 0);
+          if (scanned > 0) {
+            countEl.textContent = `${scanned.toLocaleString('zh-CN')} 项`;
+            countEl.hidden = false;
+          } else {
+            countEl.textContent = '';
+            countEl.hidden = true;
+          }
+        }
+        const parts = [
+          String((item && item.label) || ''),
+          String((item && item.desc) || ''),
+          String((item && item.note) || ''),
+        ].filter(Boolean);
+        el.title = parts.join(' · ');
+      });
+    }
   }
 
   function sendScanStatus(scanState, info = {}) {
@@ -2086,19 +2392,32 @@
     const total = Number(progress.total) || 0;
     const done = Number(progress.done) || 0;
     const threats = Number(progress.threats) || 0;
+    const paused = Boolean(progress.paused);
+    const current = String(progress.current || '');
     state.scanElapsed = Number(elapsed) || state.scanElapsed;
     state.scanTotal = total;
     state.scanScanned = done;
     state.scanThreats = threats;
+    state.scanCurrent = current;
+    if (state.scanning && state.scanPaused !== paused) {
+      state.scanPaused = paused;
+      updateStartButton();
+    }
     if (state.scanning) {
-      sendScanStatus('running', { percent: total ? done / total : -1, scanned: done, threats });
+      sendScanStatus(paused ? 'paused' : 'running', { percent: total ? done / total : -1, scanned: done, threats });
     }
     const phase = progress.phase || (state.scanning ? '正在扫描…' : '就绪');
-    $('#progress-phase').textContent = phase;
+    $('#progress-phase').textContent = state.scanning && paused ? '已暂停（点「继续」恢复扫描）' : phase;
     const counts = `已扫描 ${done} 个文件 · ${threats} 个威胁`;
     $('#progress-stats').textContent = total
       ? `${done} / ${total} 个文件 · ${threats} 个威胁 · ${formatElapsed(state.scanElapsed)}`
       : `${counts} · ${formatElapsed(state.scanElapsed)}`;
+    const currentLine = $('#progress-current');
+    if (currentLine) {
+      const showCurrent = Boolean(current) && state.scanning;
+      currentLine.hidden = !showCurrent;
+      currentLine.textContent = showCurrent ? `当前：${current}` : '';
+    }
     const bar = $('#progress-bar');
     if (total) {
       bar.classList.remove('is-indeterminate');
@@ -2116,39 +2435,47 @@
     } else if (state.scanning) {
       $('#target-sub').textContent = `${state.targets.length} 个位置 · 边发现边扫描`;
     }
+    renderScanBoard(progress);
   }
 
-  async function startScan() {
+  async function startScan(opts = {}) {
+    const resume = Boolean(opts && opts.resume);
     if (state.scanning) return;
-    const hasCustomCategories = state.mode === 'custom' && state.categories.size > 0;
-    if (!state.targets.length && !hasCustomCategories) { toast('请先选择扫描目标'); return; }
-    const engines = selectedEngines();
-    if (!engines.length) { toast('至少选择一个引擎'); return; }
-    const scanCategories = state.mode === 'custom'
-      ? Array.from(state.categories.entries()).map(([id, info]) => ({
-        id,
-        label: String((info && info.label) || id),
-        count: Number(info && info.count) || 0,
-      }))
-      : [];
-    const scanIntensity = state.intensity;
-    const payload = {
-      mode: state.mode,
-      targets: [...state.targets],
-      categories: state.mode === 'custom' ? Array.from(state.categories.keys()) : [],
-      options: {
-        engines,
-        depth: Number($('#opt-depth').value),
-        profile: state.profileOverride || state.intensity || (state.mode === 'custom' ? 'ultra' : 'fast'),
-        show_all: Boolean(
-          ($('#opt-show-clean') && $('#opt-show-clean').checked) ||
-          ($('#opt-show-all') && $('#opt-show-all').checked)
-        ),
-      },
-    };
+    let scanIntensity = state.intensity;
+    let scanCategories = [];
+    let payload;
+    if (resume) {
+      payload = { resume: true };
+    } else {
+      const hasCustomCategories = state.mode === 'custom' && state.categories.size > 0;
+      if (!state.targets.length && !hasCustomCategories) { toast('请先选择扫描目标'); return; }
+      const engines = selectedEngines();
+      if (!engines.length) { toast('至少选择一个引擎'); return; }
+      scanCategories = state.mode === 'custom'
+        ? Array.from(state.categories.entries()).map(([id, info]) => ({
+          id,
+          label: String((info && info.label) || id),
+          count: Number(info && info.count) || 0,
+        }))
+        : [];
+      payload = {
+        mode: state.mode,
+        targets: [...state.targets],
+        categories: state.mode === 'custom' ? Array.from(state.categories.keys()) : [],
+        options: {
+          engines,
+          depth: Number($('#opt-depth').value),
+          profile: state.profileOverride || state.intensity || (state.mode === 'custom' ? 'deep' : 'fast'),
+          show_all: Boolean(
+            state.showClean ||
+            ($('#opt-show-all') && $('#opt-show-all').checked)
+          ),
+        },
+      };
+    }
     const button = $('#start-scan');
     button.disabled = true;
-    button.textContent = '正在启动…';
+    button.textContent = resume ? '正在继续…' : '正在启动…';
     let response = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -2165,21 +2492,27 @@
     button.innerHTML = `${ICON('i-play')}开始扫描`;
     if (!response || !response.ok) {
       button.disabled = false;
-      toast((response && response.error) || '启动扫描失败');
+      toast((response && response.error) || (resume ? '继续扫描失败' : '启动扫描失败'));
+      if (resume) void loadScanCheckpoint();
       return;
     }
 
     resetResults();
-    state.lastScan = {
-      mode: payload.mode,
-      intensity: scanIntensity,
-      targets: [...payload.targets],
-      categories: scanCategories,
-    };
+    if (!resume) {
+      state.lastScan = {
+        mode: payload.mode,
+        intensity: scanIntensity,
+        targets: [...payload.targets],
+        categories: scanCategories,
+      };
+    }
+    state.scanPaused = false;
     state.startedAt = performance.now();
     setScanning(true);
     state.scanState = 'scanning';
     document.body.dataset.scanState = 'scanning';
+    const resumeBar = $('#scan-resume-bar');
+    if (resumeBar) resumeBar.hidden = true;
     showProgressBlock();
     sendScanStatus('running', { percent: 0, scanned: 0, threats: 0 });
     if (state.pollTimer) clearInterval(state.pollTimer);
@@ -2187,13 +2520,73 @@
     pollEvents();
   }
 
+  async function togglePauseScan() {
+    if (!state.scanning) return;
+    const wantPause = !state.scanPaused;
+    try {
+      const res = await callApi(wantPause ? 'pause_scan' : 'resume_scan');
+      if (!res || res.ok === false) throw new Error((res && res.error) || '操作失败');
+      state.scanPaused = Boolean(res.paused);
+      updateStartButton();
+      $('#progress-phase').textContent = state.scanPaused ? '已暂停（点「继续」恢复扫描）' : '正在继续扫描…';
+      sendScanStatus(state.scanPaused ? 'paused' : 'running', {
+        percent: -1, scanned: state.scanScanned, threats: state.scanThreats,
+      });
+      toast(state.scanPaused ? '已暂停扫描，点「继续」可接着扫' : '已继续扫描');
+    } catch (error) {
+      toast(`${wantPause ? '暂停' : '继续'}失败：${error.message}`);
+    }
+  }
+
+  async function loadScanCheckpoint() {
+    const bar = $('#scan-resume-bar');
+    const text = $('#scan-resume-text');
+    if (!bar || !text) return;
+    try {
+      const data = await callApi('scan_checkpoint');
+      if (data && data.ok && data.available && !state.scanning) {
+        state.scanCheckpoint = data;
+        const parts = [];
+        if (data.saved_at_text) parts.push(data.saved_at_text);
+        parts.push(`已扫描 ${Number(data.scanned) || 0} 个文件`);
+        const threats = Number(data.threats) || 0;
+        if (threats > 0) parts.push(`已发现 ${threats} 个威胁`);
+        text.textContent = `上次扫描被中断：${parts.join(' · ')}`;
+        bar.hidden = false;
+      } else {
+        state.scanCheckpoint = null;
+        bar.hidden = true;
+      }
+    } catch {
+      bar.hidden = true;
+    }
+  }
+
+  async function discardScanCheckpoint() {
+    const bar = $('#scan-resume-bar');
+    try {
+      await callApi('scan_checkpoint_clear');
+      state.scanCheckpoint = null;
+      if (bar) bar.hidden = true;
+      toast('已放弃上次扫描断点');
+    } catch (error) {
+      toast(`放弃断点失败：${error.message}`);
+    }
+  }
+
   async function stopScan() {
     if (!state.scanning) return;
     try {
       await callApi('stop_scan');
+      state.scanPaused = false;
+      updateStartButton();
       $('#progress-phase').textContent = '正在停止…';
+      const boardStop = $('#scan-board-stop');
+      if (boardStop) boardStop.disabled = true;
+      const boardPhase = $('#scan-board-phase');
+      if (boardPhase) boardPhase.textContent = '正在停止…';
       sendScanStatus('paused', { percent: -1, scanned: state.scanScanned, threats: state.scanThreats });
-      toast('正在停止扫描…');
+      toast('正在停止扫描，已扫描的进度会保留为断点…');
     } catch (error) {
       toast(`停止失败：${error.message}`);
     }
@@ -2223,7 +2616,7 @@
         } else if (event.type === 'schedule') {
         const info = event.payload || {};
         toast(info.ok ? `定时任务「${info.name || '扫描'}」已启动` : `定时任务启动失败：${info.error || '未知原因'}`);
-        if (state.panel === 'schedule') loadSchedule();
+        if (state.panel === 'settings') loadSchedule();
       } else if (event.type === 'url_feeds') {
         const info = event.payload || {};
         if (state.panel === 'urls') loadUrlLibrary();
@@ -2231,11 +2624,11 @@
       } else if (event.type === 'removable') {
         const info = event.payload || {};
         if (info.action === 'arrived') {
-          toast(`检测到可移动盘 ${info.drive || ''}${info.label ? `（${info.label}）` : ''}，可在「计划与历史」中加入扫描`);
+          toast(`检测到可移动盘 ${info.drive || ''}${info.label ? `（${info.label}）` : ''}，可在「设置 → 查杀设置」开启插入后自动快速扫描`);
         } else if (info.action === 'removed') {
           toast(`可移动盘 ${info.drive || ''} 已移除`);
         }
-        if (state.panel === 'schedule') loadSchedule();
+        if (state.panel === 'settings') loadSchedule();
       } else if (event.type === 'removable_auto') {
         const info = event.payload || {};
         if (info.queued) toast(`可移动盘 ${info.drive} 已排队，当前扫描结束后自动扫描`);
@@ -2288,12 +2681,17 @@
 
     const stats = (doneEvent && doneEvent.stats) || {};
     const scanned = Number((doneEvent && doneEvent.scanned) ?? stats.scanned ?? state.scanScanned) || 0;
+    const usedCategories = Array.isArray(doneEvent && doneEvent.categories)
+      ? doneEvent.categories : [];
+    const scanUnit = usedCategories.length ? '项' : '个文件';
     const statsThreats = Number(stats.malicious || 0) + Number(stats.suspicious || 0);
     const threats = Number((doneEvent && doneEvent.threats)
       ?? stats.threats
       ?? (statsThreats || state.scanThreats)) || 0;
     state.scanScanned = scanned;
     state.scanThreats = threats;
+    state.scanPaused = false;
+    const stopped = Boolean(doneEvent && doneEvent.stopped);
     sendScanStatus(errorMessage ? 'error' : 'done', {
       percent: 100, scanned, threats,
     });
@@ -2329,23 +2727,37 @@
         $('#empty-state h3').textContent = '扫描没有完成';
         $('#empty-state p').textContent = errorMessage;
       }
+      void loadScanCheckpoint();
+      return;
+    }
+
+    if (stopped) {
+      bar.style.width = '100%';
+      bar.classList.remove('is-indeterminate');
+      $('#progress-phase').textContent = '扫描已停止';
+      $('#progress-stats').textContent = `${scanned} 个文件 · ${threats} 个威胁 · ${formatElapsed(state.scanElapsed)}`;
+      $('#result-meta').textContent = scanned
+        ? `${scanned} 个文件 · ${threats} 个威胁 · 已停止（可继续上次扫描）`
+        : '扫描已停止';
+      toast(`扫描已停止：已扫描 ${scanned} 个文件${threats ? `，发现 ${threats} 个威胁` : ''}`);
+      void loadScanCheckpoint();
       return;
     }
 
     bar.style.width = '100%';
     bar.classList.add('is-done');
     $('#progress-phase').textContent = '扫描完成';
-    $('#progress-stats').textContent = `${scanned} 个文件 · ${threats} 个威胁 · ${formatElapsed(state.scanElapsed)}`;
+    $('#progress-stats').textContent = `${scanned} ${scanUnit} · ${threats} 个威胁 · ${formatElapsed(state.scanElapsed)}`;
     $('#result-meta').textContent = scanned
-      ? `${scanned} 个文件 · ${threats} 个威胁 · 用时 ${formatElapsed(state.scanElapsed)}`
-      : '未发现可扫描文件';
+      ? `${scanned} ${scanUnit} · ${threats} 个威胁 · 用时 ${formatElapsed(state.scanElapsed)}`
+      : '未发现可扫描项目';
 
     if (!listed) {
       $('#empty-state').classList.remove('is-busy');
       if (scanned > 0) {
         $('#empty-state h3').textContent = '未发现威胁';
         $('#empty-state p').textContent =
-          `已扫描 ${scanned} 个文件，没有发现恶意或可疑文件；完整明细已写入扫描日志。`;
+          `已扫描 ${scanned} ${scanUnit}，没有发现恶意或可疑项目；完整明细已写入扫描日志。`;
       } else {
         $('#empty-state h3').textContent = '没有可扫描的文件';
         $('#empty-state p').textContent = '目标位置为空，或当前账户无权读取。请换一个扫描位置再试。';
@@ -2356,20 +2768,19 @@
       const parts = [];
       if (counts.malicious) parts.push(`${counts.malicious} 个恶意`);
       if (counts.suspicious) parts.push(`${counts.suspicious} 个可疑`);
-      const usedCategories = Array.isArray(doneEvent && doneEvent.categories)
-        ? doneEvent.categories : [];
       const categoryPart = usedCategories.length ? ` · ${usedCategories.length} 个系统项目` : '';
-      toast(`扫描完成：${scanned} 个文件${categoryPart}${parts.length ? ` · ${parts.join(' · ')}` : ' · 未发现威胁'}`);
+      toast(`扫描完成：${scanned} ${scanUnit}${categoryPart}${parts.length ? ` · ${parts.join(' · ')}` : ' · 未发现威胁'}`);
     }
     updateSummary();
     updateReportCount();
     void refreshOverview();
+    void loadScanCheckpoint();
   }
 
   /* ---------------------------------------------------------------- 结果渲染 */
   function wantsCleanResults() {
     return Boolean(
-      ($('#opt-show-clean') && $('#opt-show-clean').checked) ||
+      state.showClean ||
       ($('#opt-show-all') && $('#opt-show-all').checked) ||
       state.verdictFilter === 'clean'
     );
@@ -2404,7 +2815,8 @@
     const label = result.verdict_label || VERDICT_LABEL[verdict] || verdict;
     const score = Math.max(0, Math.min(1, Number(result.score) || 0));
     const name = basename(result.path);
-    const dir = dirname(result.path) || result.path;
+    const virtualParts = virtualPathParts(result.path);
+    const dir = virtualParts ? virtualParts.dir : (dirname(result.path) || result.path);
     return `<tr data-index="${index}" data-verdict="${escapeHtml(verdict)}">
       <td class="col-check"><label class="checkbox"><input type="checkbox" class="row-check" data-index="${index}" aria-label="选择 ${escapeHtml(name)}" /><span></span></label></td>
       <td><div class="file-name" title="${escapeHtml(result.path)}">${escapeHtml(name)}</div><div class="file-dir" title="${escapeHtml(dir)}">${escapeHtml(dir)}</div></td>
@@ -2581,8 +2993,9 @@
     const score = Math.max(0, Math.min(1, Number(result.score) || 0));
     $('#detail-title').textContent = basename(result.path);
     $('#detail-actions').hidden = false;
-    $('#detail-quarantine').disabled = !result.sha256;
-    $('#detail-trust').disabled = !result.sha256;
+    $('#detail-quarantine').disabled = !result.sha256 || isVirtualScanPath(result.path);
+    $('#detail-trust').disabled = !result.sha256 || isVirtualScanPath(result.path);
+    $('#detail-deep').disabled = isVirtualScanPath(result.path);
 
     const engineScores = Object.entries(result.engines || {}).filter(([, value]) => value !== null && value !== undefined);
     const engineHtml = engineScores.length
@@ -2680,7 +3093,7 @@
       const dnaText = cobraDna.matched
         ? `命中 ${cobraFams.slice(0, 3).map((f) => `${f.family}（${Number(f.hits) || 0} 片段 / ${(Number(f.confidence || 0) * 100).toFixed(0)}%）`).join('、')}`
         : `未命中（片段 ${Number(cobraDna.fragments_total) || 0} / 家族 ${Number(cobraDna.evaluated_families) || 0}）`;
-      const canClean = Boolean(cobraRepair.available && result.path && !String(result.path).startsWith('<') && !String(result.path).includes('!'));
+      const canClean = Boolean(cobraRepair.available && result.path && !isVirtualScanPath(result.path) && !String(result.path).startsWith('<') && !String(result.path).includes('!'));
       const cobraRealtime = cobra.realtime && typeof cobra.realtime === 'object' ? cobra.realtime : null;
       const realtimeText = cobraRealtime
         ? `${cobraRealtime.fast_path === 'pe_infection' ? '感染快速通道（跳过慢速链）' : '完整扫描 + 烛龙复核'}`
@@ -2831,13 +3244,39 @@
     }
   }
 
-  async function exportResultsCsv() {
+  /* 扫描页「导出报告」下拉栏：CSV / TXT / HTML / JSON 到用户选择的目录 */
+  function setExportMenuOpen(open) {
+    const menu = $('#export-results-menu');
+    const button = $('#btn-export-results');
+    if (!menu || !button) return;
+    menu.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+  }
+
+  async function exportScanData(fmt) {
+    setExportMenuOpen(false);
+    if (!state.results.length) { toast('当前没有扫描结果'); return; }
+    let directory = '';
+    const hasHost = Boolean(window.chrome && window.chrome.webview);
+    if (hasHost) {
+      // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
+      let picked = [];
+      try {
+        picked = await callApi('pick_folders');
+      } catch { picked = []; }
+      if (!Array.isArray(picked) || !picked.length) return;
+      directory = picked[0];
+    }
+    // 浏览器/HTTP 模式拿不到原生选择框：退回默认报告目录
     try {
-      const response = await callApi('export_results_csv');
-      if (!response || response.ok === false) throw new Error((response && response.error) || '导出失败');
-      toast(`已导出 ${response.count || 0} 条扫描结果：${response.path || ''}`);
+      const args = directory ? [fmt, directory] : [fmt];
+      const response = await callApi('export_scan_data', ...args);
+      if (!response || response.ok === false) {
+        throw new Error((response && response.error) || '导出失败');
+      }
+      toast(`已导出 ${response.count || 0} 条结果（${String(fmt).toUpperCase()}）：${response.path || ''}`);
     } catch (error) {
-      toast(`导出 CSV 失败：${error.message}`);
+      toast(`导出失败：${error.message}`);
     }
   }
 
@@ -3492,6 +3931,8 @@
   }
 
   function openPanel(name) {
+    // 原「高级防护中心」页面已整体迁入「设置 → 高级设置」，旧入口/深链统一落到设置页。
+    if (name === 'advanced') name = 'settings';
     if (!PANELS[name]) return;
     // 顶部一级入口和页内二级页都只负责打开目标页；重复点击不会把页面收起。
     if (state.panel === name) return;
@@ -3578,28 +4019,21 @@
 
   async function loadPanel(name) {
     if (name === 'guard') {
-      // 先按上次停留的标签隐藏非当前分区，避免并行加载期间长页面全部铺开。
-      try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
+      // 防护页只保留防护状态卡片；旧 setGuardTab 子标签已迁入设置页分区。
       await Promise.all([loadGuard(), loadOnboarding(false), loadAccess(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
-      try { setGuardTab(localStorage.getItem('dreamav.guardTab.v1') || 'overview'); } catch { setGuardTab('overview'); }
       startGuardPolling();
       startR0FilePolling();
     } else if (name === 'suite') {
       if (window.DreamAVSecuritySuite && typeof window.DreamAVSecuritySuite.open === 'function') {
         await window.DreamAVSecuritySuite.open();
       }
-    } else if (name === 'advanced') {
-      if (window.DreamAVAdvancedSuite && typeof window.DreamAVAdvancedSuite.open === 'function') {
-        await window.DreamAVAdvancedSuite.open();
-      }
     } else if (name === 'fileprotect') {
       await loadFileProtect();
       startFileProtectPolling();
     } else if (name === 'network') await loadNetworkControl();
     else if (name === 'startup') await loadStartup();
-    else if (name === 'schedule') await loadSchedule();
     else if (name === 'quarantine') await loadQuarantine();
-    else if (name === 'trust') await loadTrust();
+    else if (name === 'trust') { await loadTrust(); }
     else if (name === 'urls') await loadUrlLibrary();
     else if (name === 'log') startLogPolling();
     else if (name === 'timeline') await loadTimeline();
@@ -3611,6 +4045,24 @@
     } else if (name === 'engines') await loadEngines();
     else if (name === 'sandbox') { await loadSandbox(); window.__dreamavLoadCloudmirrorCenter?.(); }
     else if (name === 'settings-ai') { try { await loadAiAssistant(); } catch { /* AI 助手不可用时保留卡片错误提示 */ } }
+    else if (name === 'settings') {
+      // 主动防御配置卡片已并入设置页：进入时拉一次配置与状态数据
+      await Promise.all([loadGuard(), loadOnboarding(false), loadAccess(), loadR0File(), loadWesp(), loadWfp(), loadEtw()]);
+      void loadSettingsQuarantineAuto();
+      void loadSettingsAutostart();
+      void loadSettingsRemovableAuto();
+      // 定时扫描（新建计划 / 我的计划）已迁入查杀设置：进入设置页时同步刷新计划列表与方案下拉
+      void loadSchedule();
+      // 原「高级防护中心」22 张卡片已迁入设置页折叠分组：首次进入时注入并刷新
+      if (window.DreamAVAdvancedSuite && typeof window.DreamAVAdvancedSuite.open === 'function') {
+        Promise.resolve(window.DreamAVAdvancedSuite.open()).catch(() => { /* 高级防护卡片刷新失败不影响设置页 */ });
+      }
+      // 安全文件显示开关：同步当前状态到设置页复选框
+      const settingsShowClean = $('#settings-show-clean');
+      if (settingsShowClean) settingsShowClean.checked = Boolean(state.showClean);
+      // 高级设置 → 引擎设置：读取默认引擎开关
+      void loadEngineSettings();
+    }
     else if (name === 'about') loadAbout();
   }
 
@@ -3883,10 +4335,9 @@
 
   async function loadSchedule() {
     try {
-      const [data, removable, exclusions] = await Promise.all([
+      const [data, removable] = await Promise.all([
         callApi('scan_schedules'),
         callApi('removable_drives').catch(() => ({ ok: false, drives: [] })),
-        callApi('exclusions_status').catch(() => ({ ok: false, items: [] })),
       ]);
       if (!data || data.ok === false) throw new Error((data && data.error) || '读取计划失败');
       scheduleItems = Array.isArray(data.schedules) ? data.schedules : [];
@@ -3895,7 +4346,6 @@
       renderScheduleFormOptions();
       renderSchedule(data);
       renderRemovable(removable);
-      renderExclusions(exclusions);
     } catch (error) {
       if ($('#schedule-list')) {
         $('#schedule-list').innerHTML =
@@ -3976,6 +4426,7 @@
     const box = $('#removable-list');
     if (!box) return;
     if ($('#removable-auto')) $('#removable-auto').checked = Boolean(data && data.auto_scan);
+    if ($('#settings-removable-auto')) $('#settings-removable-auto').checked = Boolean(data && data.auto_scan);
     const drives = Array.isArray(data && data.drives) ? data.drives : [];
     if (!drives.length) {
       box.innerHTML = '<p class="panel-note">未检测到可移动盘。插入 U 盘/移动硬盘后这里会自动出现。</p>';
@@ -6065,50 +6516,6 @@
     }
   }
 
-  function renderExclusions(data) {
-    const box = $('#exclusion-list');
-    const items = Array.isArray(data && data.items) ? data.items : [];
-    if ($('#exclusion-count')) $('#exclusion-count').textContent = String(items.length);
-    if (!box) return;
-    if (!items.length) {
-      box.innerHTML = '<p class="panel-note">还没有排除项。</p>';
-      return;
-    }
-    box.innerHTML = items.map((item) => `<div class="entry">
-      <div class="entry-main">
-        <div class="entry-title mono">${escapeHtml(item.path || '')}</div>
-        <div class="entry-meta">${item.kind === 'dir' ? '目录' : '文件'} · ${escapeHtml(item.created_at || '')}</div>
-      </div>
-      <button class="btn btn-ghost btn-sm" type="button" data-exclusion-remove="${escapeHtml(item.id)}">移除</button>
-    </div>`).join('');
-    box.querySelectorAll('[data-exclusion-remove]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        try {
-          const response = await callApi('exclusions_remove', button.dataset.exclusionRemove);
-          if (!response || response.ok === false) throw new Error((response && response.error) || '移除失败');
-          await loadSchedule();
-        } catch (error) {
-          toast(`移除失败：${error.message}`);
-        }
-      });
-    });
-  }
-
-  async function addExclusion() {
-    const input = $('#exclusion-input');
-    const value = (input && input.value.trim()) || '';
-    if (!value) { toast('请输入要排除的绝对路径'); return; }
-    try {
-      const response = await callApi('exclusions_add', value);
-      if (!response || response.ok === false) throw new Error((response && response.error) || '添加失败');
-      if (input) input.value = '';
-      toast('已添加扫描排除项');
-      await loadSchedule();
-    } catch (error) {
-      toast(`添加失败：${error.message}`);
-    }
-  }
-
   function renderHistory() {
     const box = $('#history-list');
     if (!box) return;
@@ -7271,10 +7678,68 @@
       ? `主动防御运行中（${status.mode === 'protect' ? '防护模式' : '监控模式'}）`
       : failure ? `主动防御清理未确认：${failure}` : `主动防御${phase}`;
     $('#guard-running').textContent = running && !failure
-      ? `是（${status.mode === 'protect' ? '防护' : '监控'}）` : phase;
+      ? `受保护（${status.mode === 'protect' ? '防护' : '监控'}）` : phase;
+    const verdict = $('#guard-status-verdict');
+    if (verdict) {
+      if (failure) {
+        verdict.textContent = `防护退出异常（${failure}），当前无法确认电脑是否受保护。建议点「重试停止」确认清理后再重新启动。`;
+        verdict.style.color = '#b54708';
+      } else if (stopping) {
+        verdict.textContent = '防护正在停止，这段时间电脑可能处于无防护状态。';
+        verdict.style.color = '#b54708';
+      } else if (starting) {
+        verdict.textContent = '防护正在启动，请稍候。';
+        verdict.style.color = '';
+      } else if (unknown) {
+        verdict.textContent = '正在确认防护状态，请稍候。';
+        verdict.style.color = '';
+      } else if (running) {
+        const moduleNames = [
+          ['file', '文件监控'], ['autostart', '自启动'], ['process', '进程'],
+          ['registry', '注册表'], ['services', '服务'], ['tasks', '计划任务'],
+          ['browser', '浏览器设置'], ['self', '自我保护'],
+        ];
+        const off = moduleNames.filter(([key]) => (status.modules || {})[key] === false)
+          .map(([, name]) => name);
+        verdict.textContent = off.length
+          ? `电脑正在受保护，但「${off.join('、')}」监控没有开启，覆盖有缺口。建议到「设置与关于 → 主动防御配置」补齐后再确认。`
+          : '电脑正在受保护：文件落地、注册表修改、进程启动、自启动项等行为都在监控中，发现威胁会按当前策略自动处理。';
+        verdict.style.color = off.length ? '#b54708' : '';
+      } else {
+        verdict.textContent = '当前没有开启主动防护，电脑处于不设防状态。建议点「启动防护」开启，protect 模式会真实隔离文件。';
+        verdict.style.color = '#b54708';
+      }
+    }
     $('#guard-start').disabled = Boolean(unknown || running || starting || stopping || failure);
     $('#guard-stop').disabled = guardStopping || !(unknown || running || starting || stopping || failure);
     $('#guard-stop').textContent = !guardStopping && (stopping || failure) ? '重试停止' : '停止';
+    // 主动防御页顶部总开关：与实际运行状态保持一致；启停过程中不可操作
+    const master = $('#guard-master-toggle');
+    if (master) {
+      master.checked = Boolean(isRunning || starting);
+      master.disabled = Boolean(guardStarting || guardStopping || starting || stopping || failure || unknown);
+      master.setAttribute('aria-checked', master.checked ? 'true' : 'false');
+      master.title = failure ? `主动防御清理未确认：${failure}`
+        : stopping ? '正在停止主动防御'
+          : starting ? '正在启动主动防御'
+            : unknown ? '正在确认主动防御状态'
+              : master.checked ? '点击关闭主动防御' : '点击开启主动防御';
+    }
+    const masterChip = $('#guard-master-chip');
+    if (masterChip) {
+      masterChip.classList.toggle('is-on', Boolean(isRunning));
+      masterChip.classList.toggle('is-ok', Boolean(isRunning));
+      masterChip.classList.toggle('is-off', !isRunning && !starting && !stopping && !failure && !unknown);
+      masterChip.classList.toggle('is-busy', Boolean(starting || stopping));
+      masterChip.classList.toggle('is-warn', Boolean(failure || unknown));
+    }
+    const masterChipText = $('#guard-master-chip-text');
+    if (masterChipText) masterChipText.textContent = phase;
+    const masterLabel = $('#guard-master-label');
+    if (masterLabel) {
+      masterLabel.textContent = failure ? '需处理' : stopping ? '停止中…' : starting ? '启动中…'
+        : unknown ? '确认中…' : isRunning ? '已开启' : '已关闭';
+    }
     const note = $('#guard-note');
     if (failure) note.textContent = `清理未确认：${failure}`;
     else if (stopping) note.textContent = '已请求停止，正在确认后台监控、处置或 WESP 已退出。';
@@ -7333,11 +7798,14 @@
     renderDecoys(status.decoys, running);
     if ($('#guard-r0')) {
       const r0 = (status && status.r0) || {};
-      if (r0.available) {
+      if (r0.available && r0.ready === true && r0.read_only === false && !r0.error) {
         const allow = Number(r0.allowed_processes || 0);
         $('#guard-r0').textContent = `已加载（${r0.mode === 'block' ? '阻止' : '监测'}` +
           `${allow ? ` · allow ${allow}` : ''}）`;
         $('#guard-r0').style.color = r0.mode === 'block' ? '#b54708' : '';
+      } else if (r0.available) {
+        $('#guard-r0').textContent = r0.read_only ? '只读连接，无法设置保护' : `未就绪 · ${r0.error || '状态未确认'}`;
+        $('#guard-r0').style.color = '#b54708';
       } else {
         $('#guard-r0').textContent = '未加载（可选内核驱动）';
         $('#guard-r0').style.color = '#667085';
@@ -7437,7 +7905,7 @@
     check('#guard-system', status && status.include_system_processes);
     check('#guard-behavior', !status?.behavior || status.behavior.enabled);
     check('#guard-self-ppl', !status?.self_ppl || status.self_ppl.enabled);
-    check('#guard-etw-ti', !status?.threat_intel || status.threat_intel.enabled);
+    check('#guard-etw-ti', false);
     check('#guard-vulnerable-driver', !!status?.vulnerable_driver?.enabled);
     check('#guard-r0-block', !!status?.r0_block?.enabled);
     check('#guard-r0-registry', !!status?.r0_registry?.enabled);
@@ -7462,7 +7930,316 @@
     check('#memory-hvm-recheck', (memory.hvm_recheck && typeof memory.hvm_recheck === 'object' && memory.hvm_recheck.enabled !== undefined
       ? memory.hvm_recheck.enabled : memory.hvm_recheck_enabled) !== false);
     set('#memory-guard-mode', memory.guard_mode || 'disabled');
+    syncAdvRealtime(status);
     guardControlsSynced = true;
+  }
+
+  /* 高级设置卡（设置页）的实时防护开关：与防护策略卡双向镜像。 */
+  const ADV_REALTIME_PAIRS = [
+    ['adv-realtime', 'guard-realtime'],
+    ['adv-realtime-hvm', 'guard-realtime-hvm'],
+    ['adv-realtime-repair', 'guard-realtime-repair'],
+  ];
+
+  function syncAdvRealtime(status) {
+    const realtime = (status && status.realtime_scan) || {};
+    const pairs = {
+      'adv-realtime': [realtime.enabled, '#guard-realtime'],
+      'adv-realtime-hvm': [realtime.hvm_enabled, '#guard-realtime-hvm'],
+      'adv-realtime-repair': [realtime.auto_repair, '#guard-realtime-repair'],
+    };
+    for (const [advId, [value, guardSel]] of Object.entries(pairs)) {
+      const adv = document.getElementById(advId);
+      if (!adv) continue;
+      const guard = $(guardSel);
+      if (value !== undefined) adv.checked = Boolean(value);
+      else if (guard) adv.checked = guard.checked; // 状态还没来，跟随策略卡当前值
+    }
+    const line = $('#adv-realtime-status');
+    if (line) {
+      const running = status && status.running;
+      if (typeof running !== 'boolean') line.textContent = '正在读取实时防护状态…';
+      else if (!realtime.enabled) line.textContent = '实时防护当前未启用：文件落地不会自动查杀。';
+      else line.textContent = `实时防护运行中：${realtime.hvm_enabled ? 'HVM 沙盘开' : 'HVM 沙盘关'} · ${realtime.auto_repair ? '检出后自动清毒' : '只查不修'} · 已扫描 ${Number((realtime.engine || {}).scans) || 0} 个文件。`;
+    }
+  }
+
+  function bindAdvRealtime() {
+    for (const [advId, guardSel] of ADV_REALTIME_PAIRS) {
+      const adv = document.getElementById(advId);
+      if (!adv || adv.dataset.bound) continue;
+      adv.dataset.bound = '1';
+      adv.addEventListener('change', () => {
+        const guard = $(guardSel);
+        if (guard) guard.checked = adv.checked; // startGuard 启动时读取策略卡的值
+        const line = $('#adv-realtime-status');
+        if (line) line.textContent = '已记录改动：防护运行中时，停止防护后重新启动才会生效。';
+      });
+    }
+  }
+
+  /* 基础设置 → 软件设置：开机自启动（HKCU Run 注册表项）。 */
+  async function loadSettingsAutostart() {
+    const toggle = $('#settings-autostart-toggle');
+    const pill = $('#settings-autostart-pill');
+    const note = $('#settings-autostart-note');
+    if (!toggle) return;
+    try {
+      const data = await callApi('autostart_status');
+      if (!data || data.ok === false) {
+        if (pill) pill.textContent = '读取失败';
+        if (note) note.textContent = (data && data.error) || '读取开机自启状态失败';
+        return;
+      }
+      toggle.checked = Boolean(data.enabled);
+      toggle.disabled = data.supported === false;
+      if (pill) pill.textContent = data.enabled ? '已开启' : '未开启';
+      if (note) {
+        if (data.supported === false) note.textContent = '仅 Windows 支持开机自启动。';
+        else if (data.enabled && data.command) note.textContent = `当前启动项：${data.command}`;
+        else note.textContent = data.note || '写入当前用户注册表启动项（HKCU Run），不需要管理员权限。';
+      }
+    } catch (error) {
+      if (pill) pill.textContent = '读取失败';
+      if (note) note.textContent = `读取开机自启状态失败：${error.message}`;
+    }
+  }
+
+  function bindSettingsAutostart() {
+    const toggle = $('#settings-autostart-toggle');
+    if (!toggle || toggle.dataset.bound) return;
+    toggle.dataset.bound = '1';
+    toggle.addEventListener('change', async () => {
+      const want = Boolean(toggle.checked);
+      toggle.disabled = true;
+      try {
+        const res = await callApi('autostart_set', want);
+        if (!res || res.ok === false) throw new Error((res && res.error) || '设置失败');
+        toast(want ? '已开启开机自启动：登录 Windows 后自动启动 DreamAV' : '已关闭开机自启动');
+      } catch (error) {
+        toggle.checked = !want;
+        toast(`开机自启设置失败：${error.message}`);
+      } finally {
+        toggle.disabled = false;
+        await loadSettingsAutostart();
+      }
+    });
+  }
+
+  /* 基础设置 → 隔离设置：隔离区自动清理（隔离区页只做过期预览与手动清理，配置统一在这里）。 */
+  async function loadSettingsQuarantineAuto() {
+    const toggle = $('#settings-q-auto-enabled');
+    const daysInput = $('#settings-q-auto-days');
+    const pill = $('#settings-q-auto-state');
+    const note = $('#settings-q-auto-note');
+    if (!toggle) return;
+    let cfg = null;
+    try {
+      const data = await callApi('quarantine_auto_clean_get');
+      if (data && data.ok !== false) cfg = data;
+    } catch { /* 读取失败保持当前显示 */ }
+    if (!cfg) return;
+    toggle.checked = Boolean(cfg.enabled);
+    if (daysInput) {
+      daysInput.max = String(Number(cfg.max_days) || 365);
+      daysInput.value = Number(cfg.days) || 30;
+    }
+    if (pill) {
+      pill.textContent = cfg.enabled ? `已开启 · 保留 ${cfg.days} 天` : '未开启';
+    }
+    if (note) {
+      note.textContent = cfg.enabled
+        ? (cfg.enabled_at_text
+          ? `已于 ${cfg.enabled_at_text} 开启；后台每小时最多检查一次，只处理开启后新隔离且超过 ${cfg.days} 天的条目。开启前的旧条目始终保留。`
+          : `自动清理已开启：只处理开启后新隔离且超过 ${cfg.days} 天的条目，开启前的旧条目始终保留。`)
+        : '自动清理未开启。开启前已隔离的旧条目始终保留；保留天数可设 1–365 天。预览与手动清理在「工具箱 → 隔离区」。';
+    }
+  }
+
+  function bindSettingsQuarantineAuto() {
+    const save = $('#settings-q-auto-save');
+    if (!save || save.dataset.bound) return;
+    save.dataset.bound = '1';
+    save.addEventListener('click', async () => {
+      const enabled = Boolean($('#settings-q-auto-enabled')?.checked);
+      const raw = String($('#settings-q-auto-days')?.value || '').trim();
+      if (!/^\d+$/.test(raw)) { toast('保留天数必须是 1–365 的整数', 'warn'); return; }
+      const days = Number(raw);
+      if (days < 1 || days > 365) { toast('保留天数范围应为 1–365 天（最多一年）', 'warn'); return; }
+      try {
+        const res = await callApi('quarantine_auto_clean_set', enabled, days);
+        if (!res || res.ok === false) throw new Error(res?.error || '保存失败');
+        toast(enabled ? `隔离区自动清理已开启：保留 ${days} 天（不会立即删除任何文件）` : '隔离区自动清理已关闭');
+        await loadSettingsQuarantineAuto();
+      } catch (error) {
+        toast(`隔离区自动清理保存失败：${error.message}`);
+      }
+    });
+  }
+
+  /* 基础设置 → 查杀设置：扫描结果显示安全项目（统一由这里的开关控制，扫描页不再放复选框）。 */
+  function bindSettingsScan() {
+    const settingsBox = $('#settings-show-clean');
+    if (!settingsBox || settingsBox.dataset.bound) return;
+    settingsBox.dataset.bound = '1';
+    settingsBox.addEventListener('change', () => {
+      void setShowClean(Boolean(settingsBox.checked));
+    });
+  }
+
+  /* 高级设置 → 引擎设置：默认引擎开关（写入 config.json 的 engines.enabled）。 */
+  let engineSettingsState = { items: [], defaultKeys: [], loaded: false };
+
+  async function loadEngineSettings() {
+    const grid = $('#settings-engine-grid');
+    if (!grid) return;
+    try {
+      const data = await callApi('engine_settings');
+      if (!data || data.ok === false) throw new Error((data && data.error) || '读取失败');
+      engineSettingsState = {
+        items: Array.isArray(data.items) ? data.items : [],
+        defaultKeys: Array.isArray(data.default) ? data.default : [],
+        loaded: true,
+      };
+      renderEngineSettings(data);
+    } catch (error) {
+      engineSettingsState.loaded = false;
+      grid.innerHTML = `<p class="panel-note">读取默认引擎失败：${escapeHtml(error.message)}</p>`;
+      const pill = $('#settings-engine-pill');
+      if (pill) pill.textContent = '读取失败';
+    }
+  }
+
+  function renderEngineSettings(data) {
+    const grid = $('#settings-engine-grid');
+    if (!grid) return;
+    const items = engineSettingsState.items;
+    const enabled = new Set(Array.isArray(data && data.enabled) ? data.enabled : []);
+    if (!items.length) {
+      grid.innerHTML = '<p class="panel-note">没有可配置的引擎。</p>';
+    } else {
+      grid.innerHTML = items.map((item) => `<label class="check" title="${escapeHtml(item.note || '')}">
+        <input type="checkbox" data-settings-engine="${escapeHtml(item.key)}" ${enabled.has(item.key) ? 'checked' : ''} />
+        <span>${escapeHtml(item.display)}${item.default ? '' : ' <em class="panel-note">（非内置默认）</em>'}</span>
+      </label>`).join('');
+      grid.querySelectorAll('input[data-settings-engine]').forEach((box) => {
+        box.addEventListener('change', () => {
+          const on = [...grid.querySelectorAll('input[data-settings-engine]')].filter((b) => b.checked).length;
+          const pill = $('#settings-engine-pill');
+          if (pill) pill.textContent = `已勾选 ${on} / ${items.length}`;
+          const note = $('#settings-engine-note');
+          if (note) note.textContent = '有未保存的改动';
+        });
+      });
+    }
+    const pill = $('#settings-engine-pill');
+    if (pill) pill.textContent = `已启用 ${enabled.size} / ${items.length}`;
+    const note = $('#settings-engine-note');
+    if (note) {
+      note.textContent = data && data.explicit
+        ? `已写入 config.json${data.config_file ? `：${data.config_file}` : ''}`
+        : '尚未写入 config.json，当前按内置默认/实际加载结果展示';
+    }
+  }
+
+  function engineSettingsPicked() {
+    const grid = $('#settings-engine-grid');
+    if (!grid) return [];
+    return [...grid.querySelectorAll('input[data-settings-engine]:checked')]
+      .map((box) => box.dataset.settingsEngine);
+  }
+
+  async function saveEngineSettings(keys, { successText = '' } = {}) {
+    const grid = $('#settings-engine-grid');
+    const pill = $('#settings-engine-pill');
+    const note = $('#settings-engine-note');
+    if (!Array.isArray(keys) || !keys.length) { toast('至少保留一个默认引擎'); return false; }
+    const saveBtn = $('#settings-engine-save');
+    const resetBtn = $('#settings-engine-reset');
+    if (saveBtn) saveBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    if (grid) grid.classList.add('is-busy');
+    if (note) note.textContent = '正在保存并重建扫描引擎…';
+    try {
+      const res = await callApi('engine_settings_save', keys);
+      if (!res || res.ok === false) throw new Error((res && res.error) || '保存失败');
+      engineSettingsState = {
+        items: Array.isArray(res.items) ? res.items : engineSettingsState.items,
+        defaultKeys: Array.isArray(res.default) ? res.default : engineSettingsState.defaultKeys,
+        loaded: true,
+      };
+      state.configuredEngines = Array.isArray(res.enabled) ? res.enabled : keys;
+      renderEngineSettings(res);
+      const saved = Array.isArray(res.enabled) ? res.enabled : keys;
+      // 同步扫描页引擎勾选与本地偏好，下一次扫描立即按新的默认组合执行
+      try { setEngineSelection(saved.filter((key) => ENGINE_KEYS.includes(key))); savePrefs(); } catch { /* ignore */ }
+      if (pill) pill.textContent = `${successText || '已保存'} · 已启用 ${saved.length} / ${engineSettingsState.items.length}`;
+      if (note) note.textContent = (res && res.note) || '默认引擎已保存并生效';
+      toast(successText || `默认引擎已保存（${saved.length} 个）`);
+      // 引擎实例已按新配置重建：刷新一次状态，使引擎药丸与加载状态跟上
+      try {
+        const status = await callApi('get_status');
+        if (status && status.ok) applyStatus(status);
+      } catch { /* 状态刷新失败不影响保存结果 */ }
+      return true;
+    } catch (error) {
+      if (note) note.textContent = `保存失败：${error.message}`;
+      toast(`保存默认引擎失败：${error.message}`);
+      return false;
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+      if (resetBtn) resetBtn.disabled = false;
+      if (grid) grid.classList.remove('is-busy');
+    }
+  }
+
+  function bindEngineSettings() {
+    const saveBtn = $('#settings-engine-save');
+    if (saveBtn && !saveBtn.dataset.bound) {
+      saveBtn.dataset.bound = '1';
+      saveBtn.addEventListener('click', () => { void saveEngineSettings(engineSettingsPicked()); });
+    }
+    const resetBtn = $('#settings-engine-reset');
+    if (resetBtn && !resetBtn.dataset.bound) {
+      resetBtn.dataset.bound = '1';
+      resetBtn.addEventListener('click', () => {
+        const defaults = engineSettingsState.defaultKeys.slice();
+        if (!defaults.length) { toast('尚未读取到内置默认引擎'); return; }
+        void saveEngineSettings(defaults, { successText: '已恢复内置默认' });
+      });
+    }
+  }
+
+  /* 基础设置 → 查杀设置：可移动盘插入后自动快速扫描。 */
+  async function loadSettingsRemovableAuto() {
+    const box = $('#settings-removable-auto');
+    if (!box) return;
+    try {
+      const data = await callApi('removable_drives');
+      if (data && data.ok !== false) box.checked = Boolean(data.auto_scan);
+    } catch { /* 读取失败保持当前显示 */ }
+  }
+
+  function bindSettingsRemovableAuto() {
+    const box = $('#settings-removable-auto');
+    if (!box || box.dataset.bound) return;
+    box.dataset.bound = '1';
+    box.addEventListener('change', async () => {
+      const want = Boolean(box.checked);
+      box.disabled = true;
+      try {
+        const res = await callApi('removable_auto', want);
+        if (!res || res.ok === false) throw new Error((res && res.error) || '设置失败');
+        toast(want ? '已开启插入后自动快速扫描' : '已关闭插入后自动扫描');
+        const mirror = $('#removable-auto');
+        if (mirror && mirror.checked !== want) mirror.checked = want;
+      } catch (error) {
+        box.checked = !want;
+        toast(`设置失败：${error.message}`);
+      } finally {
+        box.disabled = false;
+      }
+    });
   }
 
   function renderEnhancedDefense(status) {
@@ -8956,7 +9733,7 @@
       const sidecar = data.sidecar || {};
       if (text) {
         text.textContent = `管理员：${data.admin ? '是' : '否'} · 测试签名：${data.test_signing ? '是' : '否'}`
-          + ` · ETW-TI 可用：${ti.available ? '是' : '否'}`
+          + ` · ETW-TI 提供程序：${ti.available ? '已检测到' : '未检测到'}（采集已停用）`
           + ` · 实时进程源：${sidecar.available ? (sidecar.admin ? '已就绪' : '需管理员') : '未随包'}`
           + `${data.session && data.session.error ? ` · ${data.session.error}` : ''}`;
       }
@@ -8977,7 +9754,8 @@
 
   async function startEtw() {
     try {
-      const provider = ($('#etw-provider') && $('#etw-provider').value) || 'etw-ti';
+      const provider = $('#etw-provider')?.value;
+      if (!provider) throw new Error('请选择 ETW 提供程序');
       const response = await callApi('etw_start', provider);
       if (!response || response.ok === false) throw new Error((response && response.error) || '启动失败');
       toast('ETW 捕获已开始');
@@ -9074,86 +9852,23 @@
     }
   }
 
-  const GUARD_SECTIONS = {
-    overview: ["#onboarding-card", "#access-card", "#guard-health-card", "#defense-posture-card", "#guard-policy-card", "#guard-pending-card", "#guard-status-card", "#guard-events-card"],
-    defense: ["#amsi-card", "#memory-card", "#enhanced-defense-card"],
-    driver: ["#wesp-card", "#r0-file-panel", "#self-ppl-card", "#guard-decoy-card"],
-    network: ["#network-enh-card", "#etw-card", "#wfp-card"],
-    rules: ["#guard-protected-card", "#guard-rules-card", "#rule-studio-card"],
+  /* 主动防御页只保留「防护体检 + 防护状态」；其余卡片由 clarity.js 搬进
+     设置页的「主动防御配置」分区。旧的子标签调用统一深链到对应分区。 */
+  const GUARD_TAB_TO_SETTINGS = {
+    overview: "policy",
+    defense: "defense",
+    driver: "driver",
+    network: "network",
+    rules: "rules",
   };
 
   function setGuardTab(name) {
-    const selected = GUARD_SECTIONS[name] ? name : "overview";
-    try { localStorage.setItem("dreamav.guardTab.v1", selected); } catch { /* ignore */ }
-    document.querySelectorAll("[data-guard-tab]").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.guardTab === selected);
-      button.setAttribute("aria-selected", String(button.dataset.guardTab === selected));
-    });
-    const cards = new Set(Object.values(GUARD_SECTIONS).flat());
-    cards.forEach((selector) => {
-      const card = document.querySelector(selector);
-      if (card) card.hidden = !GUARD_SECTIONS[selected].includes(selector);
-    });
-    // clarity.js 监听该事件来显示/隐藏“更多状态与访问保护”折叠区。
-    document.dispatchEvent(new CustomEvent("dreamav:guard-tab", { detail: { tab: selected } }));
-    if (state.panel === "guard") {
-      const guardBody = document.querySelector("#side-panel .panel-body");
-      if (guardBody) guardBody.scrollTop = 0;
-    }
-    if (selected === "driver") void refreshSelfProtection();
+    const tab = GUARD_TAB_TO_SETTINGS[name] || "policy";
+    document.dispatchEvent(new CustomEvent("dreamav:guard-tab", { detail: { tab } }));
+      openWorkspace("settings");
   }
 
-  async function refreshSelfProtection() {
-    const badge = $('#self-ppl-badge');
-    const note = $('#self-ppl-note');
-    const enable = $('#self-ppl-enable');
-    const disable = $('#self-ppl-disable');
-    if (!badge) return;
-    try {
-      const status = await callApi('r0_self_protection_status');
-      if (!status || status.ok !== true) throw new Error(status?.error || '内核自保护不可用');
-      const applied = Boolean(status.applied);
-      badge.textContent = applied ? '已启用（实验性）' : '未启用';
-      badge.classList.toggle('is-warn', applied);
-      $('#self-ppl-pid').textContent = status.process_id ? `PID ${status.process_id}` : '—';
-      $('#self-ppl-values').textContent =
-        `${status.protection_hex || '—'} / ${status.signature_level ?? '—'} / ` +
-        `${status.section_signature_level ?? '—'}`;
-      const elevated = Boolean(guardSnapshot?.admin?.elevated);
-      if (enable) enable.disabled = applied || !elevated;
-      if (disable) disable.disabled = !applied || !elevated;
-      if (note) {
-        note.textContent = applied
-          ? '已启用实验性 PPL 近似自保护；不是 Microsoft PPL/ELAM，内核驱动仍可修改。'
-          : '未启用。需要管理员权限和已加载的 DreamAVKernel 0.13.10。';
-      }
-    } catch (error) {
-      badge.textContent = '不可用';
-      badge.classList.remove('is-warn');
-      if (enable) enable.disabled = true;
-      if (disable) disable.disabled = true;
-      if (note) note.textContent = error.message || '内核自保护不可用';
-    }
-  }
 
-  async function setSelfProtection(enabled) {
-    const ok = await secureConfirm(
-      enabled ? '启用实验性 PPL 近似自保护' : '关闭实验性自保护',
-      enabled
-        ? '驱动会直接改写当前 DreamAV 进程的 EPROCESS 保护字节，使其看起来像 PPL。这不是 Microsoft PPL/ELAM 授权；可能影响后续 DLL/动态代码加载，且任何内核驱动都能改回。确认启用？'
-        : '将恢复当前进程原来的 Protection / SignatureLevel 字节。确认关闭？',
-      enabled ? '启用' : '关闭', enabled);
-    if (!ok) return;
-    try {
-      const response = await callApi('r0_self_protection_set', enabled);
-      if (!response || response.ok !== true) throw new Error(response?.error || '设置失败');
-      toast(enabled ? '实验性自保护已启用' : '实验性自保护已关闭');
-      await refreshSelfProtection();
-    } catch (error) {
-      toast(`实验性自保护设置失败：${error.message}`);
-      await refreshSelfProtection();
-    }
-  }
 
   let onboardingPrompted = false;
 
@@ -9172,6 +9887,12 @@
       }
       const status = data.status || {};
       const components = status.components || {};
+      if (data.user_desktop) {
+        badge.textContent = '普通用户模式';
+        text.textContent = '本地扫描可直接使用，无需管理员权限或测试模式。未检查内核组件。';
+        if (declineBtn) declineBtn.hidden = true;
+        return data;
+      }
       if (status.ready) {
         badge.textContent = '已就绪';
         if (declineBtn) declineBtn.hidden = true;
@@ -9213,10 +9934,12 @@
       const result = await callApi('onboarding_apply');
       if (result?.ok) {
         const runtime = result.runtime || {};
-        if (runtime.ok === false) {
-          toast(`驱动已安装，但运行时保护不完整：${(runtime.errors || []).join('；') || '未知原因'}`);
+        if (runtime.ok !== true || runtime.key_process?.enabled !== true ||
+            runtime.protection_status?.object_callbacks_registered !== true ||
+            runtime.protection_status?.enabled !== true || !(runtime.protection_status?.protected_processes > 0)) {
+          toast(`安装流程完成，但尚未确认运行时保护：${(runtime.errors || []).join('；') || '缺少有效状态回读'}`);
         } else {
-          toast('驱动已加载；self-PPL 与关键进程句柄保护已启用');
+          toast('已确认对象回调和进程句柄保护已启用');
         }
       } else if (result?.elevation_requested) {
         toast(result.message || '已请求管理员权限（UAC）；完成安装后请点击刷新');
@@ -9353,9 +10076,9 @@
     if ($('#api-defense-kernel')) {
       const kernelError = kg.last_error || status.error || '';
       $('#api-defense-kernel').textContent = active
-        ? (kg.running || kg.owned
-          ? `运行中 · 模式 ${kg.mode || kp.effective_mode || '—'}`
-          : `未运行${kg.available === false ? '（不可用）' : ''}${kernelError ? ` · ${kernelError}` : ''}`)
+        ? (kg.ready === true && kg.active === true
+          ? `${kg.degraded ? '存在异常记录' : '规则已生效'} · 模式 ${kg.mode || '—'}`
+          : `${kg.ready ? '已就绪，暂无规则' : '未就绪'}${kg.available === false ? '（不可用）' : ''}${kernelError ? ` · ${kernelError}` : ''}`)
         : `待启动 · 驱动模式 ${kp.mode || 'auto'}（生效 ${kp.effective_mode || 'monitor'}）`;
     }
     const fuse = status.fuse || {};
@@ -9691,7 +10414,7 @@
       sensitive_action: ($('#guard-sensitive-action') && $('#guard-sensitive-action').value) || 'alert',
       adaptive_defense: Boolean($('#guard-adaptive') && $('#guard-adaptive').checked),
       adaptive_action: ($('#guard-adaptive-action') && $('#guard-adaptive-action').value) || 'alert',
-      etw_ti: Boolean($('#guard-etw-ti') && $('#guard-etw-ti').checked) ? 'auto' : 'off',
+      etw_ti: 'off',
       vulnerable_driver: Boolean($('#guard-vulnerable-driver') && $('#guard-vulnerable-driver').checked),
       r0_block: Boolean($('#guard-r0-block') && $('#guard-r0-block').checked),
       r0_registry_block: Boolean($('#guard-r0-registry') && $('#guard-r0-registry').checked),
@@ -10354,11 +11077,27 @@
   }
 
   function syncTimelineExportBtn() {
-    const btn = $('#timeline-export-csv');
-    if (!btn) return;
     const count = Array.isArray(state.timelineEvents) ? state.timelineEvents.length : 0;
-    btn.disabled = count <= 0;
-    btn.textContent = count > 0 ? `导出 CSV（${count}）` : '导出 CSV';
+    const btn = $('#timeline-export-btn');
+    if (btn) {
+      btn.disabled = count <= 0;
+      btn.title = count > 0
+        ? `导出当前筛选的时间线事件（${count} 条）到所选目录`
+        : '当前没有可导出的时间线事件';
+    }
+    const csvBtn = $('#timeline-export-csv');
+    if (csvBtn) {
+      csvBtn.disabled = count <= 0;
+      csvBtn.textContent = count > 0 ? `导出 CSV（${count}）` : '导出 CSV';
+    }
+  }
+
+  function setTimelineExportMenuOpen(open) {
+    const menu = $('#timeline-export-menu');
+    const button = $('#timeline-export-btn');
+    if (!menu || !button) return;
+    menu.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
   }
 
   function timelineCsvTime(event) {
@@ -10422,6 +11161,40 @@
       toast(`已导出 ${events.length} 条时间线事件：${filename}`);
     } catch (error) {
       toast(`导出时间线 CSV 失败：${error.message || error}`);
+    }
+  }
+
+  async function exportTimelineData(fmt) {
+    setTimelineExportMenuOpen(false);
+    const events = Array.isArray(state.timelineEvents) ? state.timelineEvents : [];
+    if (!events.length) { toast('当前没有可导出的时间线事件'); return; }
+    let directory = '';
+    const hasHost = Boolean(window.chrome && window.chrome.webview);
+    if (hasHost) {
+      // 桌面宿主有目录选择框：用户取消（返回空）就直接中止
+      let picked = [];
+      try {
+        picked = await callApi('pick_folders');
+      } catch { picked = []; }
+      if (!Array.isArray(picked) || !picked.length) return;
+      directory = picked[0];
+    }
+    // 浏览器/HTTP 模式拿不到原生选择框：退回默认报告目录
+    try {
+      const query = ($('#timeline-filter') && $('#timeline-filter').value.trim()) || '';
+      const kind = ($('#timeline-kind') && $('#timeline-kind').value) || '';
+      const severity = ($('#timeline-severity') && $('#timeline-severity').value) || '';
+      const markedOnly = Boolean($('#timeline-marked-only') && $('#timeline-marked-only').checked);
+      const args = directory
+        ? [fmt, directory, state.timelineLimit || 300, query, kind, severity, markedOnly]
+        : [fmt, '', state.timelineLimit || 300, query, kind, severity, markedOnly];
+      const response = await callApi('timeline_export', ...args);
+      if (!response || response.ok === false) {
+        throw new Error((response && response.error) || '导出失败');
+      }
+      toast(`已导出 ${response.count || 0} 条时间线事件（${String(fmt).toUpperCase()}）：${response.path || ''}`);
+    } catch (error) {
+      toast(`导出失败：${error.message}`);
     }
   }
 
@@ -11849,9 +12622,8 @@
     }
     stopTracePolling();
     stopTracePlayback();
+    // 规则中心在设置页的「主动防御配置」分区；setGuardTab 会打开设置并切到对应分区
     setGuardTab('rules');
-    if (state.panel !== 'guard') openPanel('guard');
-    else setGuardTab('rules');
     const applyFilter = () => {
       const input = $('#guard-rule-filter');
       if (!input) return;
@@ -12705,7 +13477,57 @@
     $('#about-root').textContent = status.root || '—';
     $('#about-log').textContent = status.log_file || '—';
     $('#about-reports').textContent = status.reports_dir || '—';
+    void loadIsolationStatus();
     void loadShellMenu();
+  }
+
+  async function loadIsolationStatus() {
+    const node = $('#about-isolation');
+    if (!node) return;
+    try {
+      const data = await callApi('isolation_status');
+      if (!data || !data.ok) { node.textContent = '未知'; return; }
+      if (data.demoted === true) {
+        node.textContent = '已降权：界面进程以 explorer 普通用户令牌运行';
+      } else if (data.demoted === false) {
+        node.textContent = `未降权：${data.message || data.reason || '按当前权限运行'}`;
+      } else {
+        node.textContent = '无需降权（核心进程未提权）';
+      }
+      node.title = data.message || '';
+    } catch (error) {
+      node.textContent = `读取失败：${error.message}`;
+    }
+  }
+
+  async function checkAppUpdate() {
+    const btn = $('#about-update-check');
+    const badge = $('#about-update-badge');
+    const result = $('#about-update-result');
+    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    if (badge) badge.textContent = '检查中';
+    if (result) result.textContent = '';
+    try {
+      const data = await callApi('app_update_check');
+      if (!data || data.ok === false) {
+        if (badge) badge.textContent = '检查失败';
+        if (result) result.textContent = (data && data.error) || '检查更新失败';
+        return;
+      }
+      if (badge) badge.textContent = data.has_update ? `有新版本 v${data.latest}` : '已是最新';
+      const published = data.published_at ? ` · 发布于 ${String(data.published_at).slice(0, 10)}` : '';
+      if (result) {
+        result.textContent = `${data.message || ''}${published}${data.url ? ` · ${data.url}` : ''}`;
+      }
+      toast(data.has_update
+        ? `发现新版本 v${data.latest}（当前 v${data.current}）`
+        : `当前已是最新版本 v${data.current}`);
+    } catch (error) {
+      if (badge) badge.textContent = '检查失败';
+      if (result) result.textContent = `检查更新失败：${error.message}`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '检查更新'; }
+    }
   }
 
   /* ---------------------------------------------------------------- 扫描选项浮层 */
@@ -12795,6 +13617,23 @@
 
   /* ---------------------------------------------------------------- 初始化 */
   function bindEvents() {
+    const browserExit = $('#browser-exit');
+    if (browserExit && HTTP_MODE && r0Session && !webviewBridge()) {
+      // No native tray in browser fallback. Use the same server-side confirmation
+      // as the tray, never stop protection in response to a tab close or reload.
+      browserExit.hidden = false;
+      browserExit.addEventListener('click', async () => {
+        browserExit.disabled = true;
+        try {
+          const result = await callApi('request_exit');
+          if (!result?.ok) throw new Error(result?.error || '未能确认退出');
+          location.replace('about:blank');
+        } catch (error) {
+          browserExit.disabled = false;
+          toast(error.message || '已取消退出', 'warn');
+        }
+      });
+    }
     $$('.mode').forEach((button) => {
       button.addEventListener('click', () => {
         if (state.scanning) { toast('扫描进行中，请先停止或等待完成'); return; }
@@ -12956,6 +13795,12 @@
 
     $('#start-scan').addEventListener('click', startScan);
     $('#stop-scan').addEventListener('click', stopScan);
+    const scanBoardStop = $('#scan-board-stop');
+    if (scanBoardStop) scanBoardStop.addEventListener('click', stopScan);
+    $('#pause-scan')?.addEventListener('click', togglePauseScan);
+    $('#resume-scan-btn')?.addEventListener('click', () => startScan({ resume: true }));
+    $('#discard-resume-btn')?.addEventListener('click', discardScanCheckpoint);
+    void loadScanCheckpoint();
     $('#toggle-options').addEventListener('click', (event) => {
       event.stopPropagation();
       setOptionsOpen(!state.optionsOpen);
@@ -13016,12 +13861,19 @@
     });
     $('#btn-quarantine').addEventListener('click', quarantineSelected);
     $('#btn-quarantine-all')?.addEventListener('click', quarantineAllMalicious);
-    $('#btn-export-results-csv')?.addEventListener('click', exportResultsCsv);
-    $('#btn-trust').addEventListener('click', trustSelected);
-    $('#btn-report').addEventListener('click', async () => {
-      const ok = await exportReport();
-      if (ok) openPanel('reports');
+    $('#btn-export-results')?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = $('#export-results-menu');
+      setExportMenuOpen(menu ? menu.hidden : true);
     });
+    $('#export-results-menu')?.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-scan]');
+      if (item) exportScanData(item.dataset.exportScan);
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('#export-dropdown')) setExportMenuOpen(false);
+    });
+    $('#btn-trust').addEventListener('click', trustSelected);
 
     $('#detail-close').addEventListener('click', closeDetail);
     $('#detail-scrim').addEventListener('click', closeDetail);
@@ -13052,10 +13904,7 @@
       if (back) { openWorkspace(back.dataset.workspaceBack || 'toolbox'); }
     });
     $$('[data-overview]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const target = button.dataset.overview;
-        openPanel(target === 'history' ? 'schedule' : target);
-      });
+      button.addEventListener('click', () => openPanel(button.dataset.overview));
     });
     $('#panel-close').addEventListener('click', closePanel);
 
@@ -13127,14 +13976,12 @@
         const response = await callApi('removable_auto', event.target.checked);
         if (!response || response.ok === false) throw new Error((response && response.error) || '设置失败');
         toast(event.target.checked ? '已开启插入后自动快速扫描' : '已关闭插入后自动扫描');
+        const settingsMirror = $('#settings-removable-auto');
+        if (settingsMirror && settingsMirror.checked !== event.target.checked) settingsMirror.checked = event.target.checked;
       } catch (error) {
         event.target.checked = !event.target.checked;
         toast(`设置失败：${error.message}`);
       }
-    });
-    $('#exclusion-add')?.addEventListener('click', addExclusion);
-    $('#exclusion-input')?.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') { event.preventDefault(); addExclusion(); }
     });
     $('#history-clear')?.addEventListener('click', clearHistory);
     $('#history-list')?.addEventListener('click', (event) => {
@@ -13161,25 +14008,24 @@
       }
     });
     $('#schedule-mode')?.addEventListener('change', updateScheduleModeFields);
-    $('#opt-show-clean')?.addEventListener('change', async (event) => {
-      savePrefs();
-      applyResultFilter();
-      try {
-        const data = await callApi('scan_set_show_clean', event.target.checked);
-        if (data && data.ok && Array.isArray(data.results)) {
-          for (const row of data.results) queueResult(row, false);
-        }
-      } catch (error) {
-        toast(`安全文件显示切换失败：${error.message}`);
-      }
-      applyResultFilter();
-    });
     $('#opt-show-all')?.addEventListener('change', () => {
       savePrefs();
       applyResultFilter();
     });
     $('#guard-start').addEventListener('click', startGuard);
     $('#guard-stop').addEventListener('click', stopGuard);
+    // 主动防御页总开关：复用启动/停止流程（含确认），结束后按真实状态回显
+    $('#guard-master-toggle')?.addEventListener('change', async (event) => {
+      const on = Boolean(event.target && event.target.checked);
+      if (on) await startGuard(); else await stopGuard();
+      renderGuardStatus();
+    });
+    bindAdvRealtime();
+    bindSettingsQuarantineAuto();
+    bindSettingsAutostart();
+    bindSettingsScan();
+    bindEngineSettings();
+    bindSettingsRemovableAuto();
     bindFileProtectEvents();
     $('#r0-file-start').addEventListener('click', () => changeR0FilePolicy('r0_file_start', '启动失败'));
     $('#r0-file-stop').addEventListener('click', () => changeR0FilePolicy('r0_file_stop', '停止失败'));
@@ -13194,9 +14040,6 @@
       changeR0FilePolicy('r0_protect_self', 'DreamAV 自保护启用失败', 'enable'));
     $('#r0-unprotect-self').addEventListener('click', () =>
       changeR0FilePolicy('r0_protect_self', 'DreamAV 自保护解除失败', 'disable'));
-    $('#self-ppl-refresh')?.addEventListener('click', refreshSelfProtection);
-    $('#self-ppl-enable')?.addEventListener('click', () => setSelfProtection(true));
-    $('#self-ppl-disable')?.addEventListener('click', () => setSelfProtection(false));
     $('#guard-refresh').addEventListener('click', () => {
       loadApiDefenseStatus();
       loadApiPromptDecisions(true);
@@ -13512,6 +14355,24 @@
 
     $('#timeline-refresh')?.addEventListener('click', () => loadTimeline());
     $('#timeline-export-csv')?.addEventListener('click', exportTimelineCsv);
+    $('#timeline-export-btn')?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const menu = $('#timeline-export-menu');
+      const button = $('#timeline-export-btn');
+      if (!menu || !button) return;
+      const open = menu.hidden;
+      menu.hidden = !open;
+      button.setAttribute('aria-expanded', String(open));
+    });
+    $('#timeline-export-menu')?.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-export-timeline]');
+      if (!item) return;
+      setTimelineExportMenuOpen(false);
+      exportTimelineData(item.dataset.exportTimeline);
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('#timeline-export-dropdown')) setTimelineExportMenuOpen(false);
+    });
     $('#timeline-filter')?.addEventListener('input', () => scheduleTimelineLoad(false));
     $('#timeline-filter')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') { event.preventDefault(); scheduleTimelineLoad(true); }
@@ -13572,6 +14433,7 @@
     });
     $('#shell-menu-enable')?.addEventListener('click', () => changeShellMenu('enable'));
     $('#shell-menu-disable')?.addEventListener('click', () => changeShellMenu('disable'));
+    $('#about-update-check')?.addEventListener('click', checkAppUpdate);
     $('#btn-open-report-dir').addEventListener('click', async () => {
       const dir = (state.status && state.status.reports_dir) || $('#report-dir').textContent;
       if (!dir) return;
@@ -13911,6 +14773,7 @@
         state.scanState = 'scanning';
         document.body.dataset.scanState = 'scanning';
         const progress = data.progress || {};
+        updateProgress(progress, 0);
         sendScanStatus('running', {
           percent: progress.total ? progress.done / progress.total : -1,
           scanned: progress.done || 0,
@@ -15037,7 +15900,7 @@
       summary: '高强度对抗：自动回滚系统加固项并阻断敏感动作，适合测试机 / 高价值主机。',
       bullets: ['系统加固自动回滚，敏感动作命中即终止发起进程',
         '行为链挂起子进程，内存高置信线索自动处理',
-        '启用漏洞驱动拦截、ETW-TI、横向渗透与暴破关联分析'],
+        '启用漏洞驱动拦截、横向渗透与暴破关联分析'],
       caution: '会真实阻止、回滚或结束进程，可能影响系统更新、安装器或运维脚本。' },
     { id: 'monitor', label: '仅监控', tag: '观察', icon: 'i-eye',
       summary: '先看后动：只记录和告警，不隔离文件、不回滚注册表、不结束进程。',
@@ -15054,7 +15917,7 @@
     { id: 'r0', label: '自研驱动（DreamAVKernel R0）', tag: '可阻断', icon: 'i-engines',
       summary: '由 DreamAV 自研内核驱动联动 R3 主动防御，规则命中后可直接阻断。',
       points: ['进程阻止名单、注册表写前阻断、漏洞驱动拦截（BYOVD）',
-        '关键进程句柄保护与 self-PPL 近似自保护', '规则中心全部规则直接落地'] },
+        '关键进程与守护进程的句柄保护（非 PPL）', '规则中心全部规则直接落地'] },
   ];
 
   function defensePresets() {
@@ -15084,10 +15947,12 @@
     const wesp = data.wesp || {};
     const r0 = data.r0 || {};
     if (id === 'r0') {
-      if (r0.available) {
-        return { ok: true, label: r0.read_only ? '只读可用' : '已就绪',
+      if (r0.available && r0.ready === true && r0.read_only === false && !r0.error) {
+        return { ok: true, label: '已就绪',
           detail: `DreamAVKernel ${r0.driver_version_text || ''} 已加载${r0.mode ? `（${r0.mode === 'block' ? '阻止模式' : '监测模式'}）` : ''}`.trim() };
       }
+      if (r0.available) return { ok: false, label: r0.read_only ? '仅可读取' : '未就绪',
+        detail: r0.error || '未能确认驱动版本、权限或回调注册状态' };
       const option = (data.options || []).find((item) => item.id === 'r0') || {};
       const installed = Boolean(r0.driver_version_text || r0.driver_version || option.installed);
       return { ok: false, label: installed ? '未加载' : '未安装',
@@ -15132,7 +15997,7 @@
     if (!options) return false;
     const setVal = (selector, value) => { const el = $(selector); if (el && value !== undefined && value !== null) el.value = String(value); };
     const setChk = (selector, value) => { const el = $(selector); if (el) el.checked = Boolean(value); };
-    const r0Bonus = backendId === 'r0' && preset.id !== 'monitor' && Boolean(state.backendInfo?.r0?.available);
+    const r0Bonus = backendId === 'r0' && preset.id !== 'monitor' && defenseBackendStatus('r0').ok;
     setVal('#guard-mode', options.mode);
     setChk('#guard-ask', options.ask);
     setChk('#guard-api-defense', options.api_defense !== false);
@@ -15146,7 +16011,7 @@
     setChk('#guard-system', options.include_system_processes);
     setChk('#guard-behavior', options.behavior_rules);
     setChk('#guard-self-ppl', options.self_ppl !== false);
-    setChk('#guard-etw-ti', Boolean(options.etw_ti && options.etw_ti !== 'off'));
+    setChk('#guard-etw-ti', false);
     setChk('#guard-vulnerable-driver', options.vulnerable_driver);
     setChk('#guard-r0-block', Boolean(options.r0_block || r0Bonus));
     setChk('#guard-r0-registry', Boolean(options.r0_registry_block || r0Bonus));
@@ -15527,11 +16392,14 @@
   }
 
   function wizardDriversBody() {
+    if (state.status?.user_desktop) {
+      return '<p class="wizard-note">普通用户模式不安装或加载驱动。可直接继续使用本地扫描，无需开启测试模式。</p>';
+    }
     const status = state.onboardingStatus?.status || {};
     const components = status.components || {};
     const comps = [
       { key: 'kernel', icon: 'i-engines', name: 'DreamAVKernel', role: '内核控制驱动',
-        desc: '进程 / 注册表阻断、BYOVD 哈希拦截、self-PPL 自保护与关键进程句柄保护。' },
+        desc: '进程 / 注册表阻断、BYOVD 哈希拦截与关键进程句柄保护。' },
       { key: 'wfp', icon: 'i-network', name: 'DreamAVWfp', role: '网络过滤驱动',
         desc: 'WFP ALE callout，默认拒绝网络策略；需要 1.2.0+（ABI 2，默认拒绝能力）。' },
       { key: 'filter', icon: 'i-file', name: 'DreamAVFilter', role: '文件微过滤器',
@@ -16618,7 +17486,7 @@
   const UI_TOUR_STEPS = [
     { target: '.rail', placement: 'right', icon: 'i-compass',
       title: '左侧导航：五个一级入口',
-      body: '「安全扫描」是主页；「主动防御」管实时防护，「工具箱」收拢隔离区、启动项、网络控制、高级防护与深度分析，「日志与报告」放日志、时间线、报告与计划，「设置与关于」放界面模式、主题与驱动组件。Alt+1 到 Alt+5 可直接切换。' },
+      body: '「安全扫描」是主页；「主动防御」管实时防护，「工具箱」收拢隔离区、启动项、网络控制、安全加固与深度分析，「日志与报告」放日志与时间线，「设置与关于」放界面模式、主题、驱动组件以及报告与 AI 配置助手。Alt+1 到 Alt+5 可直接切换。' },
     { target: '#engine-pills', placement: 'bottom', icon: 'i-engines',
       title: '顶部：引擎状态一览',
       body: '这里显示当前可用引擎数量。点一下可以打开工具箱里的引擎详情，查看每个引擎的加载状态和模型文件。' },
@@ -16847,8 +17715,14 @@
     setOptionsOpen(false);
     bindResultTable();
 
+    let engineError = '';
+    const loadingHint = setTimeout(() => {
+      $('#backend-status-text').textContent = '正在加载本地模型和规则…';
+      $('#foot-status').textContent = '首次加载可能较慢，请稍候，无需重复启动。';
+    }, 2500);
     try {
       const status = await callApi('get_status');
+      engineError = status?.engine_error || '';
       if (!status || !status.ok) throw new Error((status && status.error) || '本地引擎未就绪');
       applyStatus(status);
     } catch (error) {
@@ -16857,10 +17731,15 @@
       renderEngineSummary();
       $('#foot-meta').textContent = '';
       $('#engine-detail-btn').disabled = true;
-      $('#empty-state h3').textContent = '本地服务未连接';
-      $('#empty-state p').textContent = `无法连接 DreamAV 本地服务：${error.message}`;
+      const reason = engineError ? '本地引擎加载失败' : '本地服务未连接';
+      $('#backend-status-text').textContent = reason;
+      $('#foot-status').textContent = reason;
+      $('#empty-state h3').textContent = reason;
+      $('#empty-state p').textContent = error.message || reason;
       if (retryConnect) retryConnect.hidden = false;
-      toast('无法连接本地服务，请通过 DreamAV 启动界面');
+      toast(engineError ? '请检查程序是否完整解压，然后重试' : '无法连接本地服务，请通过 DreamAV 启动界面');
+    } finally {
+      clearTimeout(loadingHint);
     }
 
     if (state.connected) {
@@ -16873,15 +17752,16 @@
       await loadScanPlans();
       await probeRunningScan();
       updateReportCount();
-      await refreshOverview();
-      await maybeShowSetupWizard();
+      // Show the working scan page before any optional component or guard audit.
+      refreshOverview().catch(() => {});
+      if (!state.status?.user_desktop) maybeShowSetupWizard().catch(() => {});
       setEmptyIdle();
       startGuardAlertMonitor();
       // 后台自动扫描（U 盘插入等）没有经过 startScan，仍要接入界面。
       setInterval(probeRunningScan, 2000);
     } else {
-      $('#target-title').textContent = '本地服务未连接';
-      $('#target-sub').textContent = '启动 DreamAV 后刷新界面';
+      $('#target-title').textContent = engineError ? '本地引擎加载失败' : '本地服务未连接';
+      $('#target-sub').textContent = engineError || '启动 DreamAV 后刷新界面';
       $('#target-chips').innerHTML = '<span class="chips-empty">没有可用目标</span>';
       updateStartButton();
     }
@@ -16930,7 +17810,7 @@
     state, callApi, toast, uiConfirm, secureConfirm, escapeHtml, copyText, hostDropPaths, basename, dirname, humanSize, humanMs, ICON,
     openPanel, closePanel, openWorkspace, openDetail, closeDetail, openTraceDetail, showTraceList, loadTraceList,
     setGuardTab, refreshGuardRules, loadTimeline, loadQuarantine, loadTrust, loadStartup, loadNetwork,
-    exportQuarantineCsv, exportTrustCsv, exportNetwork, exportResultsCsv, scanAllStartup,
+    exportQuarantineCsv, exportTrustCsv, exportNetwork, exportScanData, scanAllStartup,
     addCustomTargets, selectedHashes, updateSelectionUI, updateSummary, applyResultFilter,
     renderReportOutput,
     loadScanPlans, applyScanSpec, applyPlanById, saveCurrentScanPlan, loadSchedule,
@@ -16939,5 +17819,11 @@
   window.__dreamavOpenPanel = (name) => openPanel(name);
   window.__dreamavOpenGuardTab = (tab) => { openPanel('guard'); setGuardTab(tab); };
   window.__dreamavCurrentPanel = () => state.panel;
-  boot();
+  boot().catch(() => {
+    document.documentElement.dataset.bootError = 'initialization';
+    const retry = $('#retry-connection');
+    if (retry) { retry.hidden = false; retry.onclick = () => location.reload(); }
+    const status = $('#foot-status');
+    if (status) status.textContent = '界面初始化失败，请重试或重新完整解压程序。';
+  });
 })();

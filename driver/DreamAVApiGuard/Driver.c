@@ -19,6 +19,15 @@
 
 #pragma warning(disable: 4996) /* ExAllocatePoolWithTag for older Win10 support */
 
+DRIVER_INITIALIZE DriverEntry;
+static DRIVER_UNLOAD ApigUnload;
+_Dispatch_type_(IRP_MJ_CREATE)
+_Dispatch_type_(IRP_MJ_CLEANUP)
+_Dispatch_type_(IRP_MJ_CLOSE)
+static DRIVER_DISPATCH ApigCreateClose;
+_Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
+static DRIVER_DISPATCH ApigDeviceControl;
+
 DECLARE_CONST_UNICODE_STRING(ApigDeviceSddl,
     L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)");
 
@@ -270,8 +279,8 @@ BOOLEAN ApigDosPathToNative(_In_ PCWSTR DosPath, _Out_writes_(Cch) PWCHAR Out, _
     UNICODE_STRING linkName;
     OBJECT_ATTRIBUTES attributes;
     HANDLE handle = NULL;
-    WCHAR targetBuffer[DREAMAV_APIG_MAX_PATTERN];
     UNICODE_STRING target;
+    const ULONG capacity = Cch < DREAMAV_APIG_MAX_PATTERN ? Cch : DREAMAV_APIG_MAX_PATTERN;
     NTSTATUS status;
     ULONG chars;
 
@@ -285,7 +294,7 @@ BOOLEAN ApigDosPathToNative(_In_ PCWSTR DosPath, _Out_writes_(Cch) PWCHAR Out, _
     if (DosPath[0] == L'\\' || DosPath[0] == L'?') {
         return FALSE;
     }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
         return FALSE;
     }
     linkBuffer[0] = L'\\';
@@ -302,9 +311,11 @@ BOOLEAN ApigDosPathToNative(_In_ PCWSTR DosPath, _Out_writes_(Cch) PWCHAR Out, _
     if (!NT_SUCCESS(status)) {
         return FALSE;
     }
-    target.Buffer = targetBuffer;
+    /* The caller already supplies a separate conversion buffer. Avoid another
+     * full-size path on the nested callback stack. */
+    target.Buffer = Out;
     target.Length = 0;
-    target.MaximumLength = (USHORT)((DREAMAV_APIG_MAX_PATTERN - 1) * sizeof(WCHAR));
+    target.MaximumLength = (USHORT)((capacity - 1) * sizeof(WCHAR));
     status = ZwQuerySymbolicLinkObject(handle, &target, NULL);
     ZwClose(handle);
     if (!NT_SUCCESS(status) || target.Length == 0) {
@@ -314,7 +325,6 @@ BOOLEAN ApigDosPathToNative(_In_ PCWSTR DosPath, _Out_writes_(Cch) PWCHAR Out, _
     if (chars + 2 >= Cch) {
         chars = Cch - 3;
     }
-    RtlCopyMemory(Out, targetBuffer, chars * sizeof(WCHAR));
     Out[chars] = L'\0';
     {
         ULONG restChars = ApigWideLength(DosPath + 2, DREAMAV_APIG_MAX_PATTERN);
@@ -337,7 +347,9 @@ VOID ApigNormalizeImagePath(_Inout_updates_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
     if (Cch >= 4 && Buffer[0] == L'\\' && Buffer[1] == L'?' &&
         Buffer[2] == L'?' && Buffer[3] == L'\\') {
         length = ApigWideLength(Buffer + 4, Cch - 4);
-        ApigCopyChars(Buffer, Cch, Buffer + 4, length);
+        /* Prefix removal is an in-place shift, not a disjoint copy. */
+        RtlMoveMemory(Buffer, Buffer + 4, length * sizeof(WCHAR));
+        Buffer[length] = L'\0';
     }
     if (Cch >= 3 && Buffer[0] != L'\0' && Buffer[1] == L':' && Buffer[2] == L'\\') {
         if (ApigDosPathToNative(Buffer, converted, DREAMAV_APIG_MAX_PATTERN)) {
@@ -354,30 +366,21 @@ VOID ApigGetProcessImagePath(_In_opt_ PEPROCESS Process,
                              _Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
 {
     PUNICODE_STRING imageName = NULL;
-    ULONG chars;
     NTSTATUS status;
     if (Buffer == NULL || Cch == 0) {
         return;
     }
     Buffer[0] = L'\0';
-    if (Process == NULL) {
+    if (Process == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
         return;
     }
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        status = SeLocateProcessImageName(Process, &imageName);
-        if (NT_SUCCESS(status) && imageName != NULL && imageName->Buffer != NULL) {
-            chars = imageName->Length / sizeof(WCHAR);
-            ApigCopyChars(Buffer, Cch, imageName->Buffer, chars);
-            ExFreePool(imageName);
-            ApigNormalizeImagePath(Buffer, Cch);
-            if (Buffer[0] != L'\0') {
-                return;
-            }
-        } else if (imageName != NULL) {
-            ExFreePool(imageName);
-        }
+    status = SeLocateProcessImageName(Process, &imageName);
+    if (NT_SUCCESS(status) && imageName != NULL) {
+        ApigCopyUnicode(Buffer, Cch, imageName);
+        ExFreePool(imageName);
+        ApigNormalizeImagePath(Buffer, Cch);
     }
-    }
+}
 
 /* 1.5.0: resolve a registry hive file handle (RegSaveKey / RegRestoreKey) to a
  * normalized path so rules can match source/destination hive files with the
@@ -386,81 +389,35 @@ VOID ApigGetFileHandlePath(_In_ HANDLE FileHandle,
                            _Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cch)
 {
     PFILE_OBJECT fileObject = NULL;
-    PDEVICE_OBJECT device = NULL;
-    UNICODE_STRING dosName;
-    WCHAR ch = L'\0';
-    ULONG pos = 0;
-    ULONG i;
-    ULONG chars;
-    ULONG start;
-    ULONG nameChars;
+    POBJECT_NAME_INFORMATION dosName = NULL;
+    KPROCESSOR_MODE accessMode;
     NTSTATUS status;
 
     if (Buffer == NULL || Cch == 0) {
         return;
     }
     Buffer[0] = L'\0';
-    if (FileHandle == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    /* A name query can send synchronous file I/O. Do not nest it inside a
+     * filesystem operation or when special kernel APCs cannot run. */
+    if (FileHandle == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        KeAreAllApcsDisabled() || IoGetTopLevelIrp() != NULL) {
         return;
     }
-    status = ObReferenceObjectByHandle(FileHandle, 0, *IoFileObjectType, KernelMode,
+    /* A registry notification may carry the original caller's user handle. */
+    accessMode = (ExGetPreviousMode() == KernelMode && ObIsKernelHandle(FileHandle))
+                     ? KernelMode : UserMode;
+    status = ObReferenceObjectByHandle(FileHandle, 0, *IoFileObjectType, accessMode,
                                        (PVOID *)&fileObject, NULL);
     if (!NT_SUCCESS(status) || fileObject == NULL) {
         return;
     }
-    RtlZeroMemory(&dosName, sizeof(dosName));
-    device = fileObject->DeviceObject;
-    if (fileObject->Vpb != NULL && fileObject->Vpb->DeviceObject != NULL) {
-        device = fileObject->Vpb->DeviceObject;
-    }
-    if (device != NULL &&
-        NT_SUCCESS(IoVolumeDeviceToDosName(device, &dosName)) &&
-        dosName.Buffer != NULL && dosName.Length > 0) {
-        ULONG maxChars = dosName.MaximumLength / sizeof(WCHAR);
-        ULONG lenChars = dosName.Length / sizeof(WCHAR);
-        if (lenChars > maxChars) {
-            lenChars = maxChars;
-        }
-        _Analysis_assume_(dosName.MaximumLength >= lenChars * sizeof(WCHAR));
-        start = 0;
-        if (lenChars >= 4 && dosName.Buffer[0] == L'\\' && dosName.Buffer[1] == L'?' &&
-            dosName.Buffer[2] == L'?' && dosName.Buffer[3] == L'\\') {
-            start = 4;
-        }
-        /* PREfast 将 IoVolumeDeviceToDosName 返回的 MaximumLength 误判为 0；
-         * 上面已把 lenChars 夹到 MaximumLength / sizeof(WCHAR) 以内。 */
-#pragma warning(push)
-#pragma warning(disable: 6385)
-        for (i = start; i < lenChars && pos + 1 < Cch; i++) {
-            Buffer[pos++] = dosName.Buffer[i];
-        }
-#pragma warning(pop)
-        if (dosName.Buffer != NULL) {
-            ExFreePool(dosName.Buffer);
-            dosName.Buffer = NULL;
-        }
-        nameChars = fileObject->FileName.Length / sizeof(WCHAR);
-        if (pos > 0 && fileObject->FileName.Buffer != NULL && nameChars > 0) {
-            if (Buffer[pos - 1] != L'\\' && fileObject->FileName.Buffer[0] != L'\\' &&
-                pos + 1 < Cch) {
-                Buffer[pos++] = L'\\';
-            }
-            for (i = 0; i < nameChars && pos + 1 < Cch; i++) {
-                ch = fileObject->FileName.Buffer[i];
-                if (ch != L'\0') {
-                    Buffer[pos++] = ch;
-                }
-            }
-        }
-        Buffer[pos] = L'\0';
-    } else if (fileObject->FileName.Buffer != NULL && fileObject->FileName.Length > 0) {
-        ApigCopyUnicode(Buffer, Cch, &fileObject->FileName);
-    }
-    if (dosName.Buffer != NULL) {
-        ExFreePool(dosName.Buffer);
-    }
+    /* The create-time name in FILE_OBJECT is not valid for later inspection.
+     * Use the I/O manager's owned snapshot, not filesystem-private fields. */
+    status = IoQueryFileDosDeviceName(fileObject, &dosName);
     ObDereferenceObject(fileObject);
-    if (Buffer[0] != L'\0') {
+    if (NT_SUCCESS(status) && dosName != NULL) {
+        ApigCopyUnicode(Buffer, Cch, &dosName->Name);
+        ExFreePool(dosName);
         ApigNormalizeImagePath(Buffer, Cch);
     }
 }
@@ -504,6 +461,22 @@ BOOLEAN ApigFindProcessRule(_In_ ULONG Owner, _In_ ULONG OperationBit,
         }
         effectiveMask = (rule->AccessMask != 0 ? rule->AccessMask
                                                : (ULONG)allowedMask) & allowedMask;
+        /* A process_access mask uses process access bit positions.  On a
+         * thread object, numeric intersection drops THREAD_SET_CONTEXT
+         * (0x10) from target/caller injection masks that intentionally omit
+         * PROCESS_VM_READ, leaving NtOpenThread + APC injection uncovered.
+         * Map injection intent onto the corresponding thread rights and map
+         * DUP_HANDLE onto thread token/impersonation rights.  Very narrow
+         * non-injection masks remain exact. */
+        if (ThreadTarget && rule->AccessMask != 0) {
+            if ((rule->AccessMask & DREAMAV_APIG_PROC_INJECTION_MASK) != 0) {
+                effectiveMask |= DREAMAV_APIG_THREAD_SET_CONTEXT;
+            }
+            if ((rule->AccessMask & DREAMAV_APIG_PROC_DUP_HANDLE) != 0) {
+                effectiveMask |= DREAMAV_APIG_THREAD_TOKEN_RIGHTS;
+            }
+            effectiveMask &= allowedMask;
+        }
         /* 1.7.1: a matching path/operation rule whose mask has no intersection
          * with the requested access must not shadow a later intersecting rule
          * in the same tenant (e.g. a narrow caller rule followed by a monitor
@@ -765,8 +738,9 @@ static ULONG ApigPopEvents(_In_ ULONG Owner, _In_ ULONG Limit,
     } else {
         capacity = Limit;
     }
-    Output->Count = 0;
-    Output->Dropped = 0;
+    /* GET_EVENTS returns the entire fixed-size batch, including unused slots.
+     * The request has already been copied out of the shared system buffer. */
+    RtlZeroMemory(Output, sizeof(*Output));
     base = Owner * DREAMAV_APIG_EVENTS_PER_OWNER;
     KeAcquireSpinLock(&g_ApigEventLock, &oldIrql);
     while (count < capacity && g_ApigEvents != NULL && g_ApigEventCount[Owner] > 0) {
@@ -821,13 +795,9 @@ static ULONG ApigBlockOwnerMask(VOID)
 
 static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, _In_ BOOLEAN Scoped)
 {
-    ULONG totalCount = ApigRead32(&g_ApigRuleCount);
     ULONG totalDropped = 0;
     ULONG totalEvents = 0;
     ULONG owner;
-    if (totalCount > DREAMAV_APIG_MAX_RULES) {
-        totalCount = DREAMAV_APIG_MAX_RULES;
-    }
     for (owner = 0; owner < DREAMAV_APIG_MAX_OWNERS; owner++) {
         totalDropped += ApigRead32(&g_ApigEventDropped[owner]);
         totalEvents += ApigRead32(&g_ApigEventCount[owner]);
@@ -836,7 +806,6 @@ static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, 
     Status->AbiVersion = DREAMAV_APIG_ABI_VERSION;
     Status->DriverVersion = DREAMAV_APIG_DRIVER_VERSION;
     Status->Enabled = 1;
-    Status->RuleGeneration = ApigRead32(&g_ApigRuleGeneration);
     Status->ProcessAccessChecks = ApigRead32(&g_ApigProcessAccessChecks);
     Status->ProcessAccessBlocked = ApigRead32(&g_ApigProcessAccessBlocked);
     Status->RegistryChecks = ApigRead32(&g_ApigRegistryChecks);
@@ -847,22 +816,23 @@ static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, 
     Status->LastError = ApigRead32(&g_ApigLastError);
     Status->BlockOwnerMask = ApigBlockOwnerMask();
 
+    /* Publish the generation and counts from the same committed rule set. */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_ApigRuleLock);
+    Status->RuleGeneration = ApigRead32(&g_ApigRuleGeneration);
     if (Scoped && ApigOwnerValid(Owner)) {
         ULONG processCount;
         ULONG registryCount;
         ULONG createCount;
         ULONG imageCount;
         ULONG threadCount;
-        KeEnterCriticalRegion();
-        ExAcquirePushLockShared(&g_ApigRuleLock);
         processCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_ACCESS - 1u];
         registryCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_REGISTRY - 1u];
         createCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_PROCESS_CREATE - 1u];
         imageCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_KERNEL_IMAGE - 1u];
         threadCount = g_ApigTypeRuleCount[Owner][DREAMAV_APIG_RULE_THREAD_CREATE - 1u];
-        ExReleasePushLockShared(&g_ApigRuleLock);
-        KeLeaveCriticalRegion();
-        Status->Mode = ApigRead32(&g_ApigOwnerModes[Owner]);
+        Status->Mode = (Status->BlockOwnerMask & (1u << Owner)) != 0
+                           ? DREAMAV_APIG_MODE_BLOCK : DREAMAV_APIG_MODE_MONITOR;
         Status->RuleCount = processCount + registryCount + createCount +
                             imageCount + threadCount;
         Status->ProcessRuleCount = processCount;
@@ -873,6 +843,10 @@ static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, 
         Status->EventDropped = ApigRead32(&g_ApigEventDropped[Owner]);
         Status->AnchorPid = ApigRead32(&g_ApigAnchorPid[Owner]);
     } else {
+        ULONG totalCount = ApigRead32(&g_ApigRuleCount);
+        if (totalCount > DREAMAV_APIG_MAX_RULES) {
+            totalCount = DREAMAV_APIG_MAX_RULES;
+        }
         Status->Mode = Status->BlockOwnerMask != 0
                            ? DREAMAV_APIG_MODE_BLOCK : DREAMAV_APIG_MODE_MONITOR;
         Status->RuleCount = totalCount;
@@ -884,6 +858,8 @@ static VOID ApigFillStatus(_Out_ PDREAMAV_APIG_STATUS Status, _In_ ULONG Owner, 
         Status->EventDropped = totalDropped;
         Status->AnchorPid = ApigRead32(&g_ApigAnchorPid[DREAMAV_APIG_OWNER_SYSTEM]);
     }
+    ExReleasePushLockShared(&g_ApigRuleLock);
+    KeLeaveCriticalRegion();
 }
 
 static NTSTATUS ApigRequireOwnerAllowed(_In_ ULONG Owner)
@@ -1217,11 +1193,15 @@ static NTSTATUS ApigSetAnchor(_In_ const DREAMAV_APIG_ANCHOR_INPUT *Input)
     if ((Input->Flags & ~DREAMAV_APIG_OWNER_MASK) != 0 || !ApigOwnerValid(owner)) {
         return STATUS_INVALID_PARAMETER;
     }
-    anchor = ApigRead32(&g_ApigAnchorPid[owner]);
-    if (anchor != 0 && anchor != current) {
-        return STATUS_ACCESS_DENIED;
-    }
-    InterlockedExchange(&g_ApigAnchorPid[owner], (LONG)Input->ProcessId);
+    /* Concurrent clients can both observe an empty slot. Recheck the current
+     * owner if another update committed after our read. */
+    do {
+        anchor = ApigRead32(&g_ApigAnchorPid[owner]);
+        if (anchor != 0 && anchor != current) {
+            return STATUS_ACCESS_DENIED;
+        }
+    } while ((ULONG)InterlockedCompareExchange(&g_ApigAnchorPid[owner],
+                                               (LONG)Input->ProcessId, (LONG)anchor) != anchor);
     return STATUS_SUCCESS;
 }
 
@@ -1244,7 +1224,8 @@ static NTSTATUS ApigParseOwnerInput(_In_opt_ const VOID *Buffer, _In_ ULONG Inpu
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ApigCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+_Use_decl_annotations_
+static NTSTATUS ApigCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -1253,16 +1234,8 @@ static NTSTATUS ApigCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ApigUnsupported(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
-{
-    UNREFERENCED_PARAMETER(DeviceObject);
-    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
-static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+_Use_decl_annotations_
+static NTSTATUS ApigDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION stack;
     ULONG code;
@@ -1275,6 +1248,10 @@ static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
     DREAMAV_APIG_STATUS snapshot;
 
     UNREFERENCED_PARAMETER(DeviceObject);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Complete;
+    }
     stack = IoGetCurrentIrpStackLocation(Irp);
     code = stack->Parameters.DeviceIoControl.IoControlCode;
     inputLength = stack->Parameters.DeviceIoControl.InputBufferLength;
@@ -1460,6 +1437,7 @@ static NTSTATUS ApigDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
         break;
     }
 
+Complete:
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = information;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -1484,7 +1462,6 @@ static VOID ApigUnload(_In_ PDRIVER_OBJECT DriverObject)
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
-    ULONG majorFunction;
     ULONG owner;
 
     UNREFERENCED_PARAMETER(RegistryPath);
@@ -1515,9 +1492,6 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     RtlInitUnicodeString(&g_ApigDeviceName, DREAMAV_APIG_DEVICE_NAME);
     RtlInitUnicodeString(&g_ApigSymbolicLinkName, DREAMAV_APIG_SYMLINK_NAME);
 
-    for (majorFunction = 0; majorFunction <= IRP_MJ_MAXIMUM_FUNCTION; majorFunction++) {
-        DriverObject->MajorFunction[majorFunction] = ApigUnsupported;
-    }
     DriverObject->MajorFunction[IRP_MJ_CREATE] = ApigCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = ApigCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLEANUP] = ApigCreateClose;
@@ -1545,5 +1519,6 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         g_ApigEvents = NULL;
         return status;
     }
+    g_ApiGuardDevice->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }

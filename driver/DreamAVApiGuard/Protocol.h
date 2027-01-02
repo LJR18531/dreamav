@@ -28,8 +28,8 @@
  *     另一租户规则；
  *   - 1.8.0 将共享规则池从 256 扩展到 512：单租户上限 480 条，至少为另一租户
  *     保留 32 条规则槽位（MAX_RULES - MAX_OWNER_RULES = 32）；DreamAV 系统
- *     租户当前内置 319 条（233 block / 86 monitor），合作租户在系统规则常驻时
- *     仍可使用剩余槽位且最多 480 条；驱动按租户/类型索引规则，避免逐条扫描无关规则；
+ *     租户规则由主程序 apiguard_rulepack.py 维护并上传，合作租户可使用剩余
+ *     槽位且最多个 480 条；驱动按租户/类型索引规则，避免逐条扫描无关规则；
  *   - Flags 低 8 位 = OwnerId（0..MAX_OWNERS-1），高位必须为 0；
  *   - 规则 OwnerId 由驱动按输入 Flags 强制写入，调用方传入 0 或同租户值均可；
  *   - 事件 Flags 高 8 位（>>8）编码所属 OwnerId；
@@ -43,7 +43,9 @@
 #define DREAMAV_APIG_SYMLINK_NAME L"\\DosDevices\\DreamAVApiGuard"
 #define DREAMAV_APIG_ABI_VERSION 1u
 /* 0x00MMmmpp：1.8.1（ABI 1；1.8.1 将租户规则压缩时的重叠拷贝改为
- * RtlMoveMemory（kernel-safe overlap），wire layout 与 1.8.0 完全一致；
+ * RtlMoveMemory（kernel-safe overlap），并修复 RegNtPreCreateKeyEx 相对路径
+ * RootObject 补全与线程对象访问掩码语义映射（APC/令牌句柄防护），wire layout
+ * 与 1.8.0 完全一致；
  * 1.8.0 将规则池从 256 扩展到 512、单租户上限 480、每租户保留 32 槽，wire
  * layout 中 SET_RULES/GET_RULES 随 MAX_RULES 扩大为 675848 字节。1.7.2 起
  * process_create 规则按完整 CommandLine UNICODE_STRING 长度匹配；1.7.3 起
@@ -123,6 +125,18 @@
 /* process_access 默认剥离的访问位（与 DreamAVKernel 的 Ob 允许集合一致） */
 #define DREAMAV_APIG_PROC_STRIP_MASK 0x00001FFBu
 #define DREAMAV_APIG_THREAD_STRIP_MASK 0x000007B3u
+
+/* 线程对象语义映射：process_access 规则掩码按进程访问位定义。注入掩码
+ * （0x2A/0x6A/0x7A）为避免放行 PROCESS_VM_READ 而通常不含 0x10，但线程
+ * 访问位 0x10 是 THREAD_SET_CONTEXT，正好是 NtOpenThread + APC 注入所需；
+ * 0x40 在进程上是 DUP_HANDLE，在线程上也不存在同一数值语义，映射为线程
+ * 令牌/模拟权限，避免仅凭线程句柄绕过核心进程保护。 */
+#define DREAMAV_APIG_PROC_DUP_HANDLE 0x00000040u
+#define DREAMAV_APIG_PROC_INJECTION_MASK \
+    (0x00000002u | 0x00000008u | 0x00000020u | DREAMAV_APIG_PROC_DUP_HANDLE)
+#define DREAMAV_APIG_THREAD_SET_CONTEXT 0x00000010u
+#define DREAMAV_APIG_THREAD_TOKEN_RIGHTS \
+    (0x00000080u | 0x00000100u | 0x00000200u)
 
 /* kernel_image operations */
 #define DREAMAV_APIG_IMAGE_OP_LOAD 0x1u

@@ -6,6 +6,7 @@ import os
 
 from dreamav.guard.core import Guard
 from dreamav.guard.vulnerable_driver import VulnerableDriverGuard
+from tests.test_guard_ppl_retired import READY, isolated_r0  # noqa: F401 - autouse fixture
 
 
 class FakeR0:
@@ -13,7 +14,7 @@ class FakeR0:
 
     def __init__(self) -> None:
         self.mode = "monitor"
-        self.self_applied = False
+        self.legacy_calls = []
         self.protection_mode = False
         self.protected: list[int] = []
         self.policy_enabled = False
@@ -28,6 +29,9 @@ class FakeR0:
         self.opened = True
         return self
 
+    def version(self) -> dict:
+        return {**READY, "kernel_self_protection": False}
+
     def close(self) -> None:
         self.closed = True
 
@@ -38,17 +42,12 @@ class FakeR0:
         return {"mode": self.mode, "protected_keys": 0, "process_rules": 0}
 
     def set_self_protection(self, enable: bool) -> dict:
-        self.self_applied = bool(enable)
-        return {"ok": True, "applied": self.self_applied}
+        self.legacy_calls.append(("set", enable))
+        raise AssertionError("旧接口已停用")
 
     def self_protection_status(self) -> dict:
-        return {
-            "ok": True, "process_id": os.getpid(),
-            "applied": self.self_applied,
-            "protection_hex": "0x31" if self.self_applied else "0x00",
-            "signature_level": 7 if self.self_applied else 0,
-            "section_signature_level": 7 if self.self_applied else 0,
-        }
+        self.legacy_calls.append(("query",))
+        raise AssertionError("不应再查询旧接口")
 
     def add_protected_process(self, pid: int) -> None:
         if int(pid) not in self.protected:
@@ -105,7 +104,7 @@ def _fake_targets(pid: int = 600):
     return find
 
 
-def test_r0_self_guard_reasserts_self_ppl_key_process_and_mode(tmp_path, monkeypatch) -> None:
+def test_r0_self_guard_rechecks_handle_key_process_and_mode(tmp_path, monkeypatch) -> None:
     from dreamav.r0 import client as r0_client
     from dreamav.r0 import system_protection
 
@@ -121,40 +120,41 @@ def test_r0_self_guard_reasserts_self_ppl_key_process_and_mode(tmp_path, monkeyp
         guard._start_r0()
         r0 = FakeR0.instances[-1]
         assert r0.mode == "block"
-        assert r0.self_applied is True and r0.protection_mode is True
+        assert not r0.legacy_calls and r0.protection_mode is True
         assert set(r0.protected) == {600, os.getpid()}
 
-        # 模拟外部清除 self-PPL、关闭句柄保护、清空名单并把驱动切回 monitor。
-        r0.self_applied = False
+        # 假客户端模拟关闭句柄保护、清空名单、切回 monitor。
         r0.protection_mode = False
         r0.protected.clear()
         r0.mode = "monitor"
         result = guard._verify_r0_self_protection()
         assert result["ok"] is True, result
-        assert set(result["reapplied"]) == {"self_ppl", "key_process", "r0_mode"}
-        assert r0.self_applied is True
+        assert set(result["reapplied"]) == {"self_handle", "key_process", "r0_mode"}
+        assert not r0.legacy_calls
         assert r0.protection_mode is True
         assert set(r0.protected) == {600, os.getpid()}
         assert r0.mode == "block"
 
-        status = guard.status()["r0_self_guard"]
+        status = guard.r0_self_guard_status()
         assert status["enabled"] is True
         assert status["checks"] >= 1
         assert status["reapplied"] == 1
-        assert set(status["last_reapplied"]) == {"self_ppl", "key_process", "r0_mode"}
-        assert status["components"]["self_ppl"]["reapplied"] == 1
+        assert set(status["last_reapplied"]) == {"self_handle", "key_process", "r0_mode"}
+        assert status["components"]["self_handle"]["reapplied"] == 1
+        assert status["components"]["self_ppl"]["checks"] == 0
         assert status["components"]["key_process"]["reapplied"] == 1
         assert status["components"]["r0_mode"]["reapplied"] == 1
         events = guard.events(100)
-        assert any(item.get("action") == "self_ppl" and item.get("reapplied") is True
+        assert not any(item.get("action") == "self_ppl" for item in events)
+        assert any(item.get("action") == "self_handle" and item.get("reapplied") is True
                    and item.get("verdict") == "high" for item in events)
         assert any(item.get("action") == "key_process_protection"
                    and item.get("reapplied") is True for item in events)
         assert any(item.get("action") == "r0_block" and item.get("reapplied") is True
                    for item in events)
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
+    assert not r0.legacy_calls
 
 
 def test_r0_self_guard_reregisters_restarted_lsass(tmp_path, monkeypatch) -> None:
@@ -178,10 +178,9 @@ def test_r0_self_guard_reregisters_restarted_lsass(tmp_path, monkeypatch) -> Non
         assert result["ok"] is True, result
         assert result["reapplied"] == ["key_process"]
         assert 700 in r0.protected
-        assert 700 in {item["pid"] for item in guard.status()["key_process_protection"]["registered"]}
+        assert 700 in {item["pid"] for item in guard.key_process_status()["registered"]}
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 def test_r0_self_guard_reasserts_driver_policy(tmp_path) -> None:
@@ -208,7 +207,7 @@ def test_r0_self_guard_reasserts_driver_policy(tmp_path) -> None:
         assert result["reapplied"] == ["driver_policy"]
         assert fake.policy_enabled is True
         assert len(fake.hashes) == 2 and fake.block_names == ["evil.sys"]
-        status = guard.status()["r0_self_guard"]
+        status = guard.r0_self_guard_status()
         assert status["components"]["driver_policy"]["reapplied"] == 1
         assert status["last_reapplied"] == ["driver_policy"]
         event = next(item for item in guard.events(20)
@@ -216,17 +215,17 @@ def test_r0_self_guard_reasserts_driver_policy(tmp_path) -> None:
         assert event["verdict"] == "high"
         assert "2 条 SHA-256" in event["detail"]
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
-def test_r0_self_guard_failure_is_deduplicated(tmp_path) -> None:
-    class BrokenR0:
-        def self_protection_status(self) -> dict:
-            raise OSError("driver gone")
+def test_r0_self_guard_failure_is_deduplicated(tmp_path, monkeypatch) -> None:
+    from dreamav.r0 import client as r0_client
 
-        def set_self_protection(self, enable: bool) -> dict:
-            raise OSError("driver gone")
+    fake = FakeR0()
+    monkeypatch.setattr(r0_client, "R0Client", lambda: fake)
+
+    def broken_status():
+        raise OSError("driver gone")
 
     guard = Guard({
         "self_ppl": True, "key_process_protection": False, "r0_block": False,
@@ -234,32 +233,33 @@ def test_r0_self_guard_failure_is_deduplicated(tmp_path) -> None:
         "services": False, "tasks": False, "browser": False,
     }, data_dir=tmp_path)
     try:
-        guard._r0_client = BrokenR0()
+        guard._start_r0()
+        assert guard.self_handle_status()["active"]
+        monkeypatch.setattr(fake, "protection_status", broken_status)
         first = guard._verify_r0_self_protection()
         second = guard._verify_r0_self_protection()
         assert first["ok"] is False and first["errors"]
         assert second["ok"] is False and second["errors"]
-        status = guard.status()["r0_self_guard"]
-        assert "self-PPL 自检失败" in status["error"]
-        assert status["components"]["self_ppl"]["last_error"]
+        status = guard.r0_self_guard_status()
+        assert "driver gone" in status["error"]
+        assert status["components"]["self_handle"]["last_error"]
+        assert status["components"]["self_ppl"]["checks"] == 0
+        assert not guard.self_handle_status()["active"]
+        assert not guard._module_flags()["self_handle"]
         failures = [item for item in guard.events(100)
                     if item.get("action") == "failed"
                     and "R0 自保护状态复核/恢复失败" in str(item.get("detail"))]
         assert len(failures) == 1, failures
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
+    assert not fake.legacy_calls
 
 
 class _UnsupportedSelfPplR0(FakeR0):
-    """0.13.15 驱动：保留 IOCTL 但 self-PPL/线程终止返回 NOT_SUPPORTED。"""
+    """兼容字段不能用来判定旧 PPL 能力。"""
 
     def version(self) -> dict:
-        return {"self_protection": False, "thread_terminate": False,
-                "self_protection_ioctl": True, "driver_version_text": "0.13.15"}
-
-    def set_self_protection(self, enable: bool) -> dict:
-        raise AssertionError("0.13.15 驱动不应再调用 set_self_protection")
+        return {**super().version(), "self_protection": False, "self_protection_ioctl": True}
 
 
 def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypatch) -> None:
@@ -277,26 +277,25 @@ def test_r0_self_guard_skips_self_ppl_when_driver_unsupported(tmp_path, monkeypa
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
-        assert r0.self_applied is False
+        assert not r0.legacy_calls
         status = guard.self_ppl_status()
         assert status["requested"] is True
         assert status["supported"] is False
         assert status["applied"] is False and status["active"] is False
-        assert "0.13.15" in status["error"]
-        assert any("self-PPL 未启用" in item for item in guard.status()["warnings"])
-        before = guard.status()["r0_self_guard"]["components"]["self_ppl"]["checks"]
+        assert "停用" in status["error"]
+        before = guard.r0_self_guard_status()["components"]["self_ppl"]["checks"]
         result = guard._verify_r0_self_protection()
         assert result["ok"] is True, result
-        after = guard.status()["r0_self_guard"]
+        after = guard.r0_self_guard_status()
         assert after["components"]["self_ppl"]["checks"] == before
         assert "self_ppl" not in after["last_reapplied"]
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
+    assert not r0.legacy_calls
 
 
 def test_self_ppl_unsupported_falls_back_to_r0_handle_protection(tmp_path, monkeypatch) -> None:
-    """0.13.15 起 self-PPL 禁用：默认档改由 R0 对象回调保护 Guard 自身进程。"""
+    """当前版本明确声明普通句柄回调，不能将此回调计为 PPL。"""
     from dreamav.r0 import client as r0_client
     from dreamav.r0 import system_protection
 
@@ -311,7 +310,7 @@ def test_self_ppl_unsupported_falls_back_to_r0_handle_protection(tmp_path, monke
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
-        assert r0.self_applied is False
+        assert not r0.legacy_calls
         assert os.getpid() in r0.protected and r0.protection_mode is True
         status = guard.self_ppl_status()
         assert status["applied"] is False
@@ -331,15 +330,15 @@ def test_self_ppl_unsupported_falls_back_to_r0_handle_protection(tmp_path, monke
                    and item.get("verdict") == "high" for item in events)
 
         # 正常清理 Guard 时关闭句柄保护模式。
-        guard._shutdown()
+        guard._stop_r0()
         assert r0.protection_mode is False
+        assert not r0.legacy_calls
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 class FakeKernelSelfR0(FakeR0):
-    """0.13.16 内核级自保护驱动状态机（锚定调用进程、粘性控制面）。"""
+    """内存中的回调状态；当前驱动不要求卸载锁。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -351,16 +350,7 @@ class FakeKernelSelfR0(FakeR0):
         self.kernel_unload_locked = False
 
     def version(self) -> dict:
-        return {
-            "self_protection": False,
-            "thread_terminate": False,
-            "self_protection_ioctl": True,
-            "kernel_self_protection": True,
-            "driver_version_text": "0.13.16",
-        }
-
-    def set_self_protection(self, enable: bool) -> dict:
-        raise AssertionError("0.13.16 内核级自保护不应调用旧 self-PPL IOCTL")
+        return {**READY, "self_protection": False, "kernel_self_protection": True}
 
     def kernel_self_protection_status(self) -> dict:
         active = bool(self.kernel_active)
@@ -392,7 +382,6 @@ class FakeKernelSelfR0(FakeR0):
                 raise RuntimeError("内核级自保护已被其他进程锚定")
             self.kernel_active = True
             self.kernel_pid = os.getpid()
-            self.kernel_unload_locked = True
             self.protection_mode = True
             if os.getpid() not in self.protected:
                 self.protected.append(os.getpid())
@@ -432,43 +421,51 @@ def test_kernel_self_protection_preferred_and_watchdog_reanchors(tmp_path, monke
         r0 = FakeR0.instances[-1]
         assert isinstance(r0, FakeKernelSelfR0)
         assert r0.kernel_active is True and r0.kernel_pid == os.getpid()
-        assert r0.kernel_unload_locked is True
-        assert r0.self_applied is False
+        assert r0.kernel_unload_locked is False
+        assert not r0.legacy_calls
         assert guard._self_kernel_active is True
         assert guard._self_handle_active is False
 
         status = guard.self_ppl_status()
-        assert status["applied"] is True and status["active"] is True
+        assert status["applied"] is False and status["active"] is False
+        assert not status["supported"] and not status["status"]
         assert status["mode"] == "kernel_r0" and status["kernel_self"] is True
         assert status["handle_protected"] is False and status["fallback"] == ""
-        assert status["status"]["control_locked"] is True
-        assert status["status"]["unload_locked"] is True
-        assert any(item.get("action") == "self_ppl" and "内核级" in str(item.get("detail"))
+        assert guard.self_handle_status()["status"]["control_locked"] is True
+        assert guard.self_handle_status()["status"]["unload_locked"] is False
+        assert not guard._module_flags()["self_ppl"]
+        assert guard._module_flags()["self_handle"]
+        assert not guard._collect_self_attestation()["kernel"]["ppl_applied"]
+        assert any(item.get("action") == "kernel_self" and "内核级" in str(item.get("detail"))
                    for item in guard.events(100))
 
         healthy = guard._verify_r0_self_protection()
         assert healthy["ok"] is True and healthy["reapplied"] == [] and not healthy["errors"]
         assert r0.kernel_active is True and guard._self_handle_active is False
 
-        # 模拟外部清除锚定/卸载锁/名单/保护模式：watchdog 重新锚定当前进程。
+        # 模拟状态变化，确认仅记录实际的内核回调组件。
         r0.simulate_external_clear()
         result = guard._verify_r0_self_protection()
         assert result["ok"] is True, result
-        assert result["reapplied"] == ["self_ppl"]
+        assert result["reapplied"] == ["kernel_self"]
+        components = guard.r0_self_guard_status()["components"]
+        assert components["kernel_self"]["reapplied"] == 1
+        assert components["self_ppl"]["checks"] == 0
         assert r0.kernel_active is True and r0.kernel_pid == os.getpid()
-        assert r0.kernel_unload_locked is True
+        assert r0.kernel_unload_locked is False
         assert guard._self_kernel_active is True and guard._self_handle_active is False
-        assert any(item.get("action") == "self_ppl" and item.get("reapplied") is True
+        assert not any(item.get("action") == "self_ppl" for item in guard.events())
+        assert any(item.get("action") == "kernel_self" and item.get("reapplied") is True
                    and item.get("verdict") == "high"
                    and "重新锚定" in str(item.get("detail"))
                    for item in guard.events(100))
 
-        guard._shutdown()
+        guard._stop_r0()
         assert r0.kernel_active is False and r0.kernel_pid == 0
         assert guard._self_kernel_active is False
+        assert not r0.legacy_calls
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 def test_kernel_self_protection_falls_back_to_handle_when_enable_fails(tmp_path, monkeypatch) -> None:
@@ -491,44 +488,41 @@ def test_kernel_self_protection_falls_back_to_handle_when_enable_fails(tmp_path,
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
-        assert r0.self_applied is False
+        assert not r0.legacy_calls
         assert os.getpid() in r0.protected and r0.protection_mode is True
         status = guard.self_ppl_status()
         assert status["mode"] == "r0_handle"
         assert status["kernel_self"] is False and status["handle_protected"] is True
         assert status["fallback"] == "r0_handle"
-        assert any("内核级自保护未启用" in item for item in guard.status()["warnings"])
+        assert any("内核级自保护未启用" in item for item in guard._startup_warnings)
 
-        guard._shutdown()
+        guard._stop_r0()
         assert r0.protection_mode is False
+        assert not r0.legacy_calls
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
-def test_r0_self_guard_treats_not_supported_as_disabled(tmp_path) -> None:
-    class StubR0(FakeR0):
-        def set_self_protection(self, enable: bool) -> dict:
-            return {"ok": False, "applied": False, "ntstatus": 0xC00000BB,
-                    "error": "自保护设置失败: NTSTATUS 0xC00000BB"}
+def test_kernel_status_query_failure_never_uses_legacy_or_reports_active(tmp_path, monkeypatch) -> None:
+    from dreamav.r0 import client as r0_client
 
-        def self_protection_status(self) -> dict:
-            raise AssertionError("STATUS_NOT_SUPPORTED 后不应再查询")
+    fake = FakeKernelSelfR0()
+    monkeypatch.setattr(r0_client, "R0Client", lambda: fake)
 
-    fake = StubR0()
-    guard = Guard({
-        "self_ppl": True, "key_process_protection": False, "r0_block": False,
-        "file": False, "autostart": False, "process": False, "registry": False,
-        "services": False, "tasks": False, "browser": False,
-    }, data_dir=tmp_path)
-    try:
-        guard._r0_client = fake
-        guard._start_self_ppl(fake)
-        status = guard.self_ppl_status()
-        assert status["supported"] is False and status["applied"] is False
-        assert "STATUS_NOT_SUPPORTED" in status["error"]
+    def broken_status():
+        raise OSError("query failed")
+
+    guard = Guard({"self_ppl": True}, data_dir=tmp_path)
+    guard._start_r0()
+    assert guard.self_handle_status()["kernel_self"]
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "kernel_self_protection_status", broken_status)
         result = guard._verify_r0_self_protection()
-        assert result["ok"] is True and not result["errors"]
-    finally:
-        guard._r0_client = None
-        guard.stop()
+        assert not result["ok"] and not result["reapplied"]
+        assert not guard._module_flags()["self_handle"]
+        assert not guard.self_handle_status()["status"]
+        assert not guard.self_ppl_status()["active"]
+        assert not guard._collect_self_attestation()["kernel"]["kernel_active"]
+    guard._stop_r0()
+    assert fake.closed and not fake.kernel_active
+    assert not fake.legacy_calls

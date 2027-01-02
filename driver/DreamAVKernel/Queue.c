@@ -1,4 +1,4 @@
-﻿/* Bounded, non-blocking event queue used by registry and process callbacks. */
+/* Bounded, non-blocking event queue used by registry and process callbacks. */
 #include "Driver.h"
 /* ExAllocatePoolWithTag 仍在用：ExAllocatePool2 只在 Windows 10 2004+ 导出，
  * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
@@ -106,12 +106,17 @@ static VOID DreamAVQueueDrainInternal(_In_ BOOLEAN ResetCounters)
     InitializeListHead(&removed);
 
     KeAcquireSpinLock(&g_EventLock, &oldIrql);
-    while (!IsListEmpty(&g_EventList)) {
-        InsertTailList(&removed, RemoveHeadList(&g_EventList));
+    /* Transfer ownership in constant time at DISPATCH_LEVEL. Re-anchor both
+     * ends (including a single-node queue) before publishing the empty list. */
+    if (!IsListEmpty(&g_EventList)) {
+        removed = g_EventList;
+        removed.Flink->Blink = &removed;
+        removed.Blink->Flink = &removed;
+        InitializeListHead(&g_EventList);
     }
     g_EventCount = 0;
     if (ResetCounters) {
-        g_DroppedEvents = 0;
+        InterlockedExchange(&g_DroppedEvents, 0);
     }
     KeReleaseSpinLock(&g_EventLock, oldIrql);
 
@@ -143,17 +148,16 @@ static BOOLEAN g_ImageCallbackRegistered;
 /* -------------------------------------------------------------------------
  * 0.17.0 process command-line callback telemetry.
  *
- * Unlike the general registry/process event list (which allocates an entry
- * per event), this ring is statically allocated and written in place under a
- * spin lock, so it is safe in the process notify callback without pool
- * allocation and preserves PS_CREATE_NOTIFY_INFO.CommandLine for R3.
+ * Capture potentially pageable strings into a nonpaged event first. Only
+ * the fixed-size copy to the static ring runs under the spin lock.
  * ------------------------------------------------------------------------- */
 static DREAMAV_PROCESS_EVENT g_ProcessEvents[DREAMAV_MAX_PROCESS_EVENTS];
 static ULONG g_ProcessEventHead;
 static ULONG g_ProcessEventCount;
+/* Publish the counters and ring occupancy together under g_ProcessEventLock. */
 static ULONG g_ProcessEventDropped;
-static volatile LONG g_ProcessAuditObserved;
-static volatile LONG g_ProcessAuditBlocked;
+static ULONG g_ProcessAuditObserved;
+static ULONG g_ProcessAuditBlocked;
 
 static ULONG DreamAVCopyFixedUnicode(_Out_writes_(Cch) PWCHAR Destination,
                                      _In_ ULONG Cch,
@@ -194,51 +198,54 @@ VOID DreamAVProcessQueuePush(_In_ ULONG Action, _In_ ULONG ProcessId,
 
     event = (PDREAMAV_PROCESS_EVENT)ExAllocatePoolWithTag(
         NonPagedPoolNx, sizeof(DREAMAV_PROCESS_EVENT), DREAMAV_TAG);
-    if (event == NULL) {
-        InterlockedIncrement(&g_ProcessEventDropped);
-        return;
-    }
     /* 进程回调运行在 PASSIVE_LEVEL；先在锁外完成可能访问分页内存的字符串
      * 拷贝与时间查询，避免自旋锁抬高 IRQL 后读取可分页缓冲区导致蓝屏。
      * 大事件结构走池分配，避免在进程创建回调里占用约 4KB 内核栈。 */
-    RtlZeroMemory(event, sizeof(*event));
-    event->Size = sizeof(*event);
-    event->Action = Action;
-    event->ProcessId = ProcessId;
-    event->ParentProcessId = ParentProcessId;
-    event->Flags = ExtraFlags;
-    KeQuerySystemTimePrecise(&event->Time);
-    event->ImageChars = DreamAVCopyFixedUnicode(
-        event->ProcessPath, RTL_NUMBER_OF(event->ProcessPath), ProcessPath, &truncated);
-    if (truncated) {
-        event->Flags |= DREAMAV_PROCESS_FLAG_PATH_TRUNCATED;
-    }
-    event->CommandChars = DreamAVCopyFixedUnicode(
-        event->CommandLine, RTL_NUMBER_OF(event->CommandLine), CommandLine, &truncated);
-    if (truncated) {
-        event->Flags |= DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED;
+    if (event != NULL) {
+        RtlZeroMemory(event, sizeof(*event));
+        event->Size = sizeof(*event);
+        event->Action = Action;
+        event->ProcessId = ProcessId;
+        event->ParentProcessId = ParentProcessId;
+        event->Flags = ExtraFlags;
+        KeQuerySystemTimePrecise(&event->Time);
+        event->ImageChars = DreamAVCopyFixedUnicode(
+            event->ProcessPath, RTL_NUMBER_OF(event->ProcessPath), ProcessPath, &truncated);
+        if (truncated) {
+            event->Flags |= DREAMAV_PROCESS_FLAG_PATH_TRUNCATED;
+        }
+        event->CommandChars = DreamAVCopyFixedUnicode(
+            event->CommandLine, RTL_NUMBER_OF(event->CommandLine), CommandLine, &truncated);
+        if (truncated) {
+            event->Flags |= DREAMAV_PROCESS_FLAG_COMMAND_TRUNCATED;
+        }
     }
 
     KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    /* The callback already observed the creation even if its record was lost. */
+    if ((ExtraFlags & DREAMAV_PROCESS_FLAG_EXIT) == 0) {
+        g_ProcessAuditObserved++;
+        if (Action == DREAMAV_ACTION_BLOCKED) {
+            g_ProcessAuditBlocked++;
+        }
+    }
+    if (event == NULL) {
+        g_ProcessEventDropped++;
+        KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
+        return;
+    }
     /* 队列满时覆盖最旧事件而不是丢弃新事件：恶意进程爆发创建时保留最新
      * 遥测，避免攻击者用空进程刷满队列把后续真实行为挤出窗口。 */
     if (g_ProcessEventCount >= DREAMAV_MAX_PROCESS_EVENTS) {
         g_ProcessEventHead = (g_ProcessEventHead + 1) % DREAMAV_MAX_PROCESS_EVENTS;
         g_ProcessEventCount--;
-        InterlockedIncrement((volatile LONG *)&g_ProcessEventDropped);
+        g_ProcessEventDropped++;
     }
     tail = (g_ProcessEventHead + g_ProcessEventCount) % DREAMAV_MAX_PROCESS_EVENTS;
     RtlCopyMemory(&g_ProcessEvents[tail], event, sizeof(*event));
     g_ProcessEventCount++;
     KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
     ExFreePoolWithTag(event, DREAMAV_TAG);
-
-    if ((ExtraFlags & DREAMAV_PROCESS_FLAG_EXIT) == 0) {
-        InterlockedIncrement(&g_ProcessAuditObserved);
-        if (Action == DREAMAV_ACTION_BLOCKED) {
-            InterlockedIncrement(&g_ProcessAuditBlocked);
-        }
-    }
 }
 
 VOID DreamAVGetProcessAuditStatus(_Out_ PDREAMAV_PROCESS_AUDIT_STATUS Status)
@@ -249,9 +256,9 @@ VOID DreamAVGetProcessAuditStatus(_Out_ PDREAMAV_PROCESS_AUDIT_STATUS Status)
     Status->CallbackStatus = g_ProcessRegistered ? (ULONG)STATUS_SUCCESS
                                                  : (ULONG)STATUS_DEVICE_NOT_READY;
     Status->MaxEvents = DREAMAV_MAX_PROCESS_EVENTS;
-    Status->TotalObserved = (ULONG)InterlockedCompareExchange(&g_ProcessAuditObserved, 0, 0);
-    Status->TotalBlocked = (ULONG)InterlockedCompareExchange(&g_ProcessAuditBlocked, 0, 0);
     KeAcquireSpinLock(&g_ProcessEventLock, &oldIrql);
+    Status->TotalObserved = g_ProcessAuditObserved;
+    Status->TotalBlocked = g_ProcessAuditBlocked;
     Status->QueuedEvents = g_ProcessEventCount;
     Status->DroppedEvents = g_ProcessEventDropped;
     KeReleaseSpinLock(&g_ProcessEventLock, oldIrql);
@@ -297,20 +304,19 @@ static VOID DreamAVImageNotify(_In_opt_ PUNICODE_STRING FullImageName,
 
     event = (PDREAMAV_IMAGE_EVENT)ExAllocatePoolWithTag(
         NonPagedPoolNx, sizeof(DREAMAV_IMAGE_EVENT), DREAMAV_TAG);
-    if (event == NULL) {
-        return;
+    if (event != NULL) {
+        RtlZeroMemory(event, sizeof(*event));
+        event->PathChars = DreamAVCopyUnicode(event->ImagePath, RTL_NUMBER_OF(event->ImagePath),
+                                              FullImageName);
+        if (FullImageName != NULL && FullImageName->Buffer != NULL &&
+            FullImageName->Length / sizeof(WCHAR) > event->PathChars) {
+            event->Flags = DREAMAV_IMAGE_PATH_TRUNCATED;
+        }
+        KeQuerySystemTimePrecise(&event->Time);
     }
-    RtlZeroMemory(event, sizeof(*event));
-    event->PathChars = DreamAVCopyUnicode(event->ImagePath, RTL_NUMBER_OF(event->ImagePath),
-                                          FullImageName);
-    if (FullImageName != NULL && FullImageName->Buffer != NULL &&
-        FullImageName->Length / sizeof(WCHAR) > event->PathChars) {
-        event->Flags = DREAMAV_IMAGE_PATH_TRUNCATED;
-    }
-    KeQuerySystemTimePrecise(&event->Time);
 
     KeAcquireSpinLock(&g_ImageLock, &oldIrql);
-    if (g_ImageCount == DREAMAV_MAX_IMAGE_EVENTS) {
+    if (event == NULL || g_ImageCount == DREAMAV_MAX_IMAGE_EVENTS) {
         g_ImageDropped++;
     } else {
         ULONG tail = (g_ImageHead + g_ImageCount) % DREAMAV_MAX_IMAGE_EVENTS;
@@ -318,7 +324,9 @@ static VOID DreamAVImageNotify(_In_opt_ PUNICODE_STRING FullImageName,
         g_ImageCount++;
     }
     KeReleaseSpinLock(&g_ImageLock, oldIrql);
-    ExFreePoolWithTag(event, DREAMAV_TAG);
+    if (event != NULL) {
+        ExFreePoolWithTag(event, DREAMAV_TAG);
+    }
 }
 
 VOID DreamAVImageAuditInitialize(VOID)
@@ -523,4 +531,3 @@ VOID DreamAVGetThreadGuardStatus(_Out_ PDREAMAV_THREAD_GUARD_STATUS Status)
      * size: cross-process thread-handle control bits stripped by the guard. */
     Status->Reserved[0] = (ULONG)InterlockedCompareExchange(&g_ThreadHandlesReduced, 0, 0);
 }
-

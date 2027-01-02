@@ -17,6 +17,8 @@ import subprocess
 import time
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_DISKS = 200
 _MAX_VOLUMES = 300
 _MAX_FINDINGS = 200
@@ -257,6 +259,23 @@ def _operational_finding(parts: list[str]) -> tuple[str, str, str] | None:
 
 def analyze_disk_health(disks: Any, volumes: Any, *,
                         errors: list[str] | None = None) -> dict[str, Any]:
+    """Normalize disk/volume facts and build low-noise health findings (Rust-first)."""
+    snapshot = {
+        "disks": disks,
+        "volumes": volumes,
+        "errors": [str(e) for e in (errors or [])],
+    }
+    try:
+        rust_result = rust_core.tool_analyze("disk_health", snapshot)
+        if isinstance(rust_result, dict) and rust_result.get("ok") is True:
+            return rust_result
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退 Python 同语义实现
+        pass
+    return _analyze_disk_health_python(disks, volumes, errors=errors)
+
+
+def _analyze_disk_health_python(disks: Any, volumes: Any, *,
+                                errors: list[str] | None = None) -> dict[str, Any]:
     """Normalize disk/volume facts and build low-noise health findings (pure)."""
     raw_disks = _as_dict_list(disks)
     raw_volumes = _as_dict_list(volumes)

@@ -84,6 +84,8 @@ typedef struct _URL_TABLE {
     UINT64 Generation;
     UINT32 Count;
     UINT32 Reserved;
+    /* In-flight readers may finish after a replacement is published. */
+    volatile LONG64 Inspected, DnsBlocked, TlsBlocked, HttpBlocked;
     DREAMAV_WFP_URL_ENTRY Entries[ANYSIZE_ARRAY];
 } URL_TABLE;
 
@@ -363,7 +365,6 @@ static RULE_TABLE *g_Table;
 static KSPIN_LOCK g_UrlLock;
 static URL_TABLE *g_UrlTable;
 static volatile LONG g_UrlActive;
-static volatile LONG64 g_UrlInspected, g_UrlDnsBlocked, g_UrlTlsBlocked, g_UrlHttpBlocked;
 static volatile LONG g_UrlLastSetStatus;
 static NPAGED_LOOKASIDE_LIST g_UrlLookaside;
 static BOOLEAN g_UrlLookasideReady;
@@ -961,26 +962,29 @@ static BOOLEAN LeaseSpecMatches(const LEASE_MATCH_SPEC *spec, const FLOW_CONTEXT
     return TRUE;
 }
 
+/* The list owns one reference and one rundown hold from publication through
+ * the WFP delete notification (or rollback if association failed). */
+static VOID RetireFlow(_Inout_ FLOW_CONTEXT *flow)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_FlowLock, &irql);
+    if (flow->Deleted) {
+        KeReleaseSpinLock(&g_FlowLock, irql);
+        return;
+    }
+    flow->Deleted = 1;
+    RemoveEntryList(&flow->List);
+    g_FlowCount -= 1;
+    KeReleaseSpinLock(&g_FlowLock, irql);
+    ReleaseFlow(flow);
+    ExReleaseRundownProtection(&g_FlowRundown);
+}
+
 static VOID NTAPI FlowDelete(UINT16 layerId, UINT32 calloutId, UINT64 flowContext)
 {
-    FLOW_CONTEXT *flow;
-    KIRQL irql;
     UNREFERENCED_PARAMETER(layerId);
     UNREFERENCED_PARAMETER(calloutId);
-    if (flowContext == 0) return;
-    if (!ExAcquireRundownProtection(&g_FlowRundown)) return;
-    flow = (FLOW_CONTEXT *)(ULONG_PTR)flowContext;
-    KeAcquireSpinLock(&g_FlowLock, &irql);
-    if (!flow->Deleted) {
-        flow->Deleted = 1;
-        RemoveEntryList(&flow->List);
-        if (g_FlowCount > 0) g_FlowCount -= 1;
-        KeReleaseSpinLock(&g_FlowLock, irql);
-        ReleaseFlow(flow);
-    } else {
-        KeReleaseSpinLock(&g_FlowLock, irql);
-    }
-    ExReleaseRundownProtection(&g_FlowRundown);
+    if (flowContext != 0) RetireFlow((FLOW_CONTEXT *)(ULONG_PTR)flowContext);
 }
 
 static VOID EvictFlowsForLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request, UINT32 leaseId)
@@ -2676,7 +2680,7 @@ static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 proto
     RtlCopyMemory(flow->LocalAddress, localAddress, 16);
     RtlCopyMemory(flow->RemoteAddress, remoteAddress, 16);
     if (appBytes != 0) RtlCopyMemory(flow->AppId, appId, appBytes);
-    flow->Refs = 1;
+    flow->Refs = 1; /* TrackFlow keeps its own reference across association. */
     flow->Deleted = 0;
 
     KeAcquireSpinLock(&g_FlowLock, &irql);
@@ -2687,7 +2691,9 @@ static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 proto
             break;
         }
     }
-    if (!duplicate && g_FlowCount < (LONG)DREAMAV_WFP_MAX_TRACKED_FLOWS) {
+    if (!duplicate && g_FlowCount < (LONG)DREAMAV_WFP_MAX_TRACKED_FLOWS &&
+        ExAcquireRundownProtection(&g_FlowRundown)) {
+        InterlockedIncrement(&flow->Refs);
         InsertTailList(&g_FlowList, &flow->List);
         g_FlowCount += 1;
     } else {
@@ -2695,6 +2701,7 @@ static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 proto
     }
     KeReleaseSpinLock(&g_FlowLock, irql);
     if (dropped) {
+        /* Never inserted or associated: the creator is the sole owner. */
         ExFreePoolWithTag(flow, WFP_TAG);
         if (!duplicate) InterlockedIncrement64(&g_FlowsDropped);
         return;
@@ -2702,19 +2709,14 @@ static VOID TrackFlow(UINT16 layerId, UINT8 family, UINT8 direction, UINT8 proto
 
     status = FwpsFlowAssociateContext0(flowId, layerId, calloutId,
                                        (UINT64)(ULONG_PTR)flow);
-    if (!NT_SUCCESS(status)) {
-        KeAcquireSpinLock(&g_FlowLock, &irql);
-        if (!flow->Deleted) {
-            flow->Deleted = 1;
-            RemoveEntryList(&flow->List);
-            if (g_FlowCount > 0) g_FlowCount -= 1;
-        }
-        KeReleaseSpinLock(&g_FlowLock, irql);
-        ExFreePoolWithTag(flow, WFP_TAG);
+    if (status != STATUS_SUCCESS) {
+        /* Eviction batches may already hold references to this entry. */
+        RetireFlow(flow);
         InterlockedIncrement64(&g_FlowsDropped);
-        return;
+    } else {
+        InterlockedIncrement64(&g_FlowsTracked);
     }
-    InterlockedIncrement64(&g_FlowsTracked);
+    ReleaseFlow(flow);
 }
 
 static NTSTATUS CreateLease(_In_ const DREAMAV_WFP_LEASE_CREATE *request,
@@ -3384,10 +3386,6 @@ static NTSTATUS ReplaceUrlFilter(_In_ const DREAMAV_WFP_URL_FILTER_HEADER *heade
     KeAcquireSpinLock(&g_UrlLock, &irql);
     old = g_UrlTable;
     g_UrlTable = table;
-    InterlockedExchange64(&g_UrlInspected, 0);
-    InterlockedExchange64(&g_UrlDnsBlocked, 0);
-    InterlockedExchange64(&g_UrlTlsBlocked, 0);
-    InterlockedExchange64(&g_UrlHttpBlocked, 0);
     InterlockedExchange(&g_UrlActive, table->Count != 0);
     KeReleaseSpinLock(&g_UrlLock, irql);
     FreeUrlTable(old);
@@ -3421,10 +3419,10 @@ static NTSTATUS QueryUrlFilterToBuffer(_Out_writes_bytes_(out) PVOID buffer, ULO
     status->Count = table->Count;
     status->Capacity = DREAMAV_WFP_MAX_URL_DOMAINS;
     status->Generation = table->Generation;
-    status->Inspected = (UINT64)InterlockedCompareExchange64(&g_UrlInspected, 0, 0);
-    status->DnsBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlDnsBlocked, 0, 0);
-    status->TlsBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlTlsBlocked, 0, 0);
-    status->HttpBlocked = (UINT64)InterlockedCompareExchange64(&g_UrlHttpBlocked, 0, 0);
+    status->Inspected = (UINT64)InterlockedCompareExchange64(&table->Inspected, 0, 0);
+    status->DnsBlocked = (UINT64)InterlockedCompareExchange64(&table->DnsBlocked, 0, 0);
+    status->TlsBlocked = (UINT64)InterlockedCompareExchange64(&table->TlsBlocked, 0, 0);
+    status->HttpBlocked = (UINT64)InterlockedCompareExchange64(&table->HttpBlocked, 0, 0);
     status->LastSetStatus = g_UrlLastSetStatus;
     ExReleaseRundownProtection(&table->References);
     *written = sizeof(*status);
@@ -3501,26 +3499,21 @@ static UINT32 CopyPacketData(_In_opt_ VOID *layerData, _Out_writes_bytes_(capaci
 {
     PNET_BUFFER_LIST list = (PNET_BUFFER_LIST)layerData;
     PNET_BUFFER buffer;
-    PMDL mdl;
-    UINT32 total, copied = 0;
+    const VOID *data;
+    UINT32 total;
     RtlZeroMemory(output, capacity);
     if (list == NULL) return 0;
     buffer = NET_BUFFER_LIST_FIRST_NB(list);
     if (buffer == NULL) return 0;
     total = NET_BUFFER_DATA_LENGTH(buffer);
     if (total > capacity) total = capacity;
-    for (mdl = NET_BUFFER_FIRST_MDL(buffer); mdl != NULL && copied < total; mdl = mdl->Next) {
-        UINT32 bytes = MmGetMdlByteCount(mdl);
-        PUCHAR base;
-        if (bytes == 0) continue;
-        base = MmGetSystemAddressForMdlSafe(mdl, LowPagePriority | MdlMappingNoExecute);
-        if (base == NULL) break;
-        base += MmGetMdlByteOffset(mdl);
-        if (bytes > total - copied) bytes = total - copied;
-        RtlCopyMemory(output + copied, base, bytes);
-        copied += bytes;
-    }
-    return copied;
+    if (total == 0) return 0;
+    /* NDIS honors the NET_BUFFER data start and spans MDLs as needed. It
+     * returns either a direct view or the caller's storage, never both. */
+    data = NdisGetDataBuffer(buffer, total, output, 1, 0);
+    if (data == NULL) return 0;
+    if (data != output) RtlCopyMemory(output, data, total);
+    return total;
 }
 
 static UINT8 PacketByteAt(_In_reads_(length) const UINT8 *packet, UINT32 length, UINT32 index)
@@ -3731,7 +3724,7 @@ static VOID RecordUrlBlockEvent(const PACKET_LAYER *layer, const FWPS_INCOMING_V
     PushEvent(&event);
 }
 
-static BOOLEAN UrlInspectPacket(const URL_TABLE *table, const PACKET_LAYER *layer,
+static BOOLEAN UrlInspectPacket(URL_TABLE *table, const PACKET_LAYER *layer,
                                 _In_opt_ VOID *layerData, const FWPS_INCOMING_VALUES0 *fixed,
                                 UINT8 protocol, UINT16 remotePort, BOOLEAN loopback, BOOLEAN mapped)
 {
@@ -3770,13 +3763,13 @@ static BOOLEAN UrlInspectPacket(const URL_TABLE *table, const PACKET_LAYER *laye
         parsed = ParseHttpHost(buffer->Payload, length, buffer->Host, &hostLength);
     }
     if (parsed && hostLength != 0) {
-        InterlockedIncrement64(&g_UrlInspected);
+        InterlockedIncrement64(&table->Inspected);
         if (UrlHostBlocked(table, buffer->Host, hostLength, &ruleId)) {
             LARGE_INTEGER now;
             KeQuerySystemTime(&now);
-            if (kind == 1) InterlockedIncrement64(&g_UrlDnsBlocked);
-            else if (kind == 2) InterlockedIncrement64(&g_UrlTlsBlocked);
-            else InterlockedIncrement64(&g_UrlHttpBlocked);
+            if (kind == 1) InterlockedIncrement64(&table->DnsBlocked);
+            else if (kind == 2) InterlockedIncrement64(&table->TlsBlocked);
+            else InterlockedIncrement64(&table->HttpBlocked);
             RecordUrlBlockEvent(layer, fixed, protocol, loopback, mapped, (UINT64)now.QuadPart,
                                 kind, ruleId, buffer->Host, hostLength);
             blocked = TRUE;
@@ -4147,8 +4140,12 @@ static VOID NTAPI StreamClassify(const FWPS_INCOMING_VALUES0 *fixed,
             if (HttpExploitParse(buffer->Data, (UINT32)copied, buffer, &view)) {
                 InterlockedIncrement64(&g_HttpStreamInspected);
                 if (HttpExploitFindRule(buffer, &view, &ruleIndex, &rule)) {
+                    URL_TABLE *urlTable = ReferenceUrlTable();
                     InterlockedIncrement64(&g_HttpStreamBlocked);
-                    InterlockedIncrement64(&g_UrlHttpBlocked);
+                    if (urlTable != NULL) {
+                        InterlockedIncrement64(&urlTable->HttpBlocked);
+                        ExReleaseRundownProtection(&urlTable->References);
+                    }
                     RecordStreamExploitEvent(layer, fixed, ruleIndex, rule);
                     out->actionType = FWP_ACTION_BLOCK;
                     out->rights &= ~FWPS_RIGHT_ACTION_WRITE;
@@ -4261,13 +4258,15 @@ static NTSTATUS RegisterLayerCallout(_In_ const GUID *layerKey, _In_ const GUID 
     FWPS_CALLOUT0 runtime = {0};
     FWPM_CALLOUT0 callout = {0};
     FWPM_FILTER0 filter = {0};
+    UINT32 registeredId = 0;
     NTSTATUS status;
     runtime.calloutKey = *calloutKey;
     runtime.classifyFn = classifyFn;
     runtime.notifyFn = Notify;
     runtime.flowDeleteFn = flowDeleteFn;
-    status = FwpsCalloutRegister0(g_Device, &runtime, calloutId);
+    status = FwpsCalloutRegister0(g_Device, &runtime, &registeredId);
     if (!NT_SUCCESS(status)) return status;
+    *calloutId = registeredId; /* Retain only successful registrations for rollback. */
     callout.calloutKey = runtime.calloutKey;
     callout.applicableLayer = *layerKey;
     callout.providerKey = &g_Provider;
@@ -4562,8 +4561,14 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         } else if (out < sizeof(DREAMAV_WFP_LEASE_RESPONSE)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
-            status = CreateLease(create, irp->AssociatedIrp.SystemBuffer);
-            if (NT_SUCCESS(status)) bytes = sizeof(DREAMAV_WFP_LEASE_RESPONSE);
+            /* METHOD_BUFFERED aliases the input and output. Keep the validated
+             * request intact until its last reader has returned. */
+            DREAMAV_WFP_LEASE_RESPONSE reply = { 0 };
+            status = CreateLease(create, &reply);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &reply, sizeof(reply));
+                bytes = sizeof(reply);
+            }
         }
     } else if (code == DREAMAV_WFP_RELEASE_LEASE) {
         const DREAMAV_WFP_LEASE_CONTROL *control = (const DREAMAV_WFP_LEASE_CONTROL *)request;
@@ -4776,14 +4781,13 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
 
 static VOID RemoveAllFlowContexts(VOID)
 {
-    FLOW_CONTEXT **batch;
+    /* Only Unload calls this, after I/O and classify have drained. Avoid both
+     * pool allocation during teardown and a 2 KiB array on the kernel stack. */
+    static FLOW_CONTEXT *batch[DREAMAV_WFP_MAX_TRACKED_FLOWS];
     UINT32 count = 0, i;
     KIRQL irql;
     LIST_ENTRY *cursor;
 
-    batch = ExAllocatePoolWithTag(NonPagedPoolNx,
-                                  DREAMAV_WFP_MAX_TRACKED_FLOWS * sizeof(*batch), WFP_TAG);
-    if (batch == NULL) return;
     KeAcquireSpinLock(&g_FlowLock, &irql);
     for (cursor = g_FlowList.Flink; cursor != &g_FlowList; cursor = cursor->Flink) {
         FLOW_CONTEXT *flow = CONTAINING_RECORD(cursor, FLOW_CONTEXT, List);
@@ -4796,28 +4800,43 @@ static VOID RemoveAllFlowContexts(VOID)
     for (i = 0; i < count; ++i) {
         FLOW_CONTEXT *flow = batch[i];
         UINT32 calloutId = FlowCalloutIdForLayer(flow->LayerId);
-        if (calloutId != 0) {
-            (VOID)FwpsFlowRemoveContext0(flow->FlowId, flow->LayerId, calloutId);
+        if (InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+            NTSTATUS status = FwpsFlowRemoveContext0(flow->FlowId, flow->LayerId, calloutId);
+            /* SUCCESS invokes FlowDelete synchronously, PENDING defers it.
+             * Natural flow teardown can also win the race. Never free the
+             * association on behalf of a callback that may still be queued. */
+            if (status != STATUS_SUCCESS && status != STATUS_PENDING &&
+                InterlockedCompareExchange(&flow->Deleted, 0, 0) == 0) {
+                DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                           "DreamAVWfp: waiting for flow deletion after remove: 0x%08X\n", (ULONG)status);
+            }
         }
+        ReleaseFlow(flow);
     }
-    for (i = 0; i < count; ++i) ReleaseFlow(batch[i]);
-    ExFreePoolWithTag(batch, WFP_TAG);
+    ExWaitForRundownProtectionRelease(&g_FlowRundown);
 }
 
-static VOID FlushRemainingFlows(VOID)
+static VOID UnregisterCallout(UINT32 calloutId, _In_ const GUID *calloutKey)
 {
+    UINT32 attempt = 0;
+    if (calloutId == 0) return;
+    /* DriverUnload cannot veto unloading. Never return with a callback into
+     * this image. Back off to one second and rate-limit persistent errors. */
     for (;;) {
-        FLOW_CONTEXT *flow = NULL;
-        KIRQL irql;
-        KeAcquireSpinLock(&g_FlowLock, &irql);
-        if (!IsListEmpty(&g_FlowList)) {
-            flow = CONTAINING_RECORD(RemoveHeadList(&g_FlowList), FLOW_CONTEXT, List);
-            flow->Deleted = 1;
-            if (g_FlowCount > 0) g_FlowCount -= 1;
+        LARGE_INTEGER delay;
+        NTSTATUS status = FwpsCalloutUnregisterById0(calloutId);
+        NTSTATUS keyStatus;
+        if (status == STATUS_SUCCESS || status == STATUS_FWP_CALLOUT_NOT_FOUND) return;
+        keyStatus = FwpsCalloutUnregisterByKey0(calloutKey);
+        if (keyStatus == STATUS_SUCCESS || keyStatus == STATUS_FWP_CALLOUT_NOT_FOUND) return;
+        if (attempt % 60 == 0) {
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
+                       "DreamAVWfp: waiting for callout %u: id=0x%08X key=0x%08X\n",
+                       calloutId, (ULONG)status, (ULONG)keyStatus);
         }
-        KeReleaseSpinLock(&g_FlowLock, irql);
-        if (flow == NULL) break;
-        ReleaseFlow(flow);
+        delay.QuadPart = attempt < 7 ? -(100000LL << attempt) : -10000000LL;
+        ++attempt;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
 }
 
@@ -4840,6 +4859,19 @@ static VOID Unload(PDRIVER_OBJECT driver)
     /* Closing the dynamic engine removed every filter. Block new classify
      * entries and drain in-flight ones before touching flow contexts. */
     ExWaitForRundownProtectionRelease(&g_ClassifyRundown);
+    RemoveAllFlowContexts();
+    for (i = 0; i < RTL_NUMBER_OF(g_CalloutIds); ++i) {
+        UnregisterCallout(g_CalloutIds[i], &g_Layers[i].CalloutKey);
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_FlowCalloutIds); ++i) {
+        UnregisterCallout(g_FlowCalloutIds[i], &g_FlowLayers[i].CalloutKey);
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_PacketCalloutIds); ++i) {
+        UnregisterCallout(g_PacketCalloutIds[i], &g_PacketLayers[i].CalloutKey);
+    }
+    for (i = 0; i < RTL_NUMBER_OF(g_StreamCalloutIds); ++i) {
+        UnregisterCallout(g_StreamCalloutIds[i], &g_StreamLayers[i].CalloutKey);
+    }
     FreeUrlTable(g_UrlTable);
     g_UrlTable = NULL;
     InterlockedExchange(&g_UrlActive, 0);
@@ -4850,60 +4882,6 @@ static VOID Unload(PDRIVER_OBJECT driver)
     if (g_StreamLookasideReady) {
         ExDeleteNPagedLookasideList(&g_StreamLookaside);
         g_StreamLookasideReady = FALSE;
-    }
-    RemoveAllFlowContexts();
-    /* FlowDelete callbacks take g_FlowRundown; drain them (later callbacks
-     * fail the acquisition and leave cleanup to FlushRemainingFlows). */
-    ExWaitForRundownProtectionRelease(&g_FlowRundown);
-    FlushRemainingFlows();
-    for (i = 0; i < RTL_NUMBER_OF(g_CalloutIds); ++i) {
-        if (g_CalloutIds[i] != 0) {
-            NTSTATUS status;
-            do {
-                LARGE_INTEGER retry;
-                status = FwpsCalloutUnregisterById0(g_CalloutIds[i]);
-                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
-                // Returning with a registered callback would leave a dangling code pointer.
-                retry.QuadPart = -1000000;
-                KeDelayExecutionThread(KernelMode, FALSE, &retry);
-            } while (TRUE);
-        }
-    }
-    for (i = 0; i < RTL_NUMBER_OF(g_FlowCalloutIds); ++i) {
-        if (g_FlowCalloutIds[i] != 0) {
-            NTSTATUS status;
-            do {
-                LARGE_INTEGER retry;
-                status = FwpsCalloutUnregisterById0(g_FlowCalloutIds[i]);
-                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
-                retry.QuadPart = -1000000;
-                KeDelayExecutionThread(KernelMode, FALSE, &retry);
-            } while (TRUE);
-        }
-    }
-    for (i = 0; i < RTL_NUMBER_OF(g_PacketCalloutIds); ++i) {
-        if (g_PacketCalloutIds[i] != 0) {
-            NTSTATUS status;
-            do {
-                LARGE_INTEGER retry;
-                status = FwpsCalloutUnregisterById0(g_PacketCalloutIds[i]);
-                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
-                retry.QuadPart = -1000000;
-                KeDelayExecutionThread(KernelMode, FALSE, &retry);
-            } while (TRUE);
-        }
-    }
-    for (i = 0; i < RTL_NUMBER_OF(g_StreamCalloutIds); ++i) {
-        if (g_StreamCalloutIds[i] != 0) {
-            NTSTATUS status;
-            do {
-                LARGE_INTEGER retry;
-                status = FwpsCalloutUnregisterById0(g_StreamCalloutIds[i]);
-                if (NT_SUCCESS(status) || status == STATUS_FWP_CALLOUT_NOT_FOUND) break;
-                retry.QuadPart = -1000000;
-                KeDelayExecutionThread(KernelMode, FALSE, &retry);
-            } while (TRUE);
-        }
     }
     FreeTable(g_Table);
     g_Table = NULL;
@@ -4977,10 +4955,10 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT driver, _In_ PUNICODE_STRING registryPa
     ExInitializeRundownProtection(&g_UrlTable->References);
     InterlockedExchange(&g_UrlActive, 0);
     ExInitializeNPagedLookasideList(&g_UrlLookaside, NULL, NULL, POOL_NX_ALLOCATION,
-                                    sizeof(URL_PACKET_BUFFER), WFP_TAG, 16);
+                                    sizeof(URL_PACKET_BUFFER), WFP_TAG, 0);
     g_UrlLookasideReady = TRUE;
     ExInitializeNPagedLookasideList(&g_StreamLookaside, NULL, NULL, POOL_NX_ALLOCATION,
-                                    sizeof(HTTP_STREAM_BUFFER), WFP_TAG, 8);
+                                    sizeof(HTTP_STREAM_BUFFER), WFP_TAG, 0);
     g_StreamLookasideReady = TRUE;
     driver->MajorFunction[IRP_MJ_CREATE] = Dispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = Dispatch;

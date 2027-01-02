@@ -27,6 +27,7 @@ from .protection_policies import detect_installer
 
 _INSTALLER_TRACK_TTL_S = 30 * 60.0
 _MAX_SEEN_IMAGES = 2048
+_IMAGE_DEDUPE_S = 30.0
 _MAX_RECENT_ROWS = 80
 
 
@@ -146,7 +147,7 @@ class KernelTelemetryBridge:
             if self._dos_map is None:
                 self._dos_map = self._build_dos_map()
             for device, drive in self._dos_map:
-                if lower.startswith(device):
+                if lower == device or lower.startswith(device + "\\"):
                     text = drive + text[len(device):]
                     break
         return text
@@ -192,6 +193,9 @@ class KernelTelemetryBridge:
             self._installers.pop(pid, None)
             return
         stats["process_created"] += 1
+        # A new creation invalidates a stale identity even if the exit event
+        # was lost or this particular creation was vetoed.
+        self._installers.pop(pid, None)
         raw_path = str(raw.get("process_path") or "")
         path = self.normalize_path(raw_path)
         command_line = str(raw.get("command_line") or "")
@@ -211,7 +215,10 @@ class KernelTelemetryBridge:
         base = os.path.basename(path.replace("/", "\\")) or path
 
         # 1) 父进程为已识别安装程序：记录真实内核回调拓扑（进程创建边）。
-        parent = self._installers.get(parent_pid)
+        parent = self._installers.get(parent_pid) if pid > 0 and parent_pid > 0 else None
+        if parent is not None and now >= float(parent.get("expires") or 0):
+            self._installers.pop(parent_pid, None)
+            parent = None
         if parent is not None and parent_pid != pid:
             try:
                 self.center.install.record_install_action(
@@ -238,20 +245,22 @@ class KernelTelemetryBridge:
                 decision = str(result.get("decision") or "ignore")
                 if decision != "ignore":
                     stats["installer_events"] += 1
-                    self._installers[pid] = {
-                        "root": result.get("name") or base,
-                        "root_path": path,
-                        "pid": pid,
-                        "expires": now + _INSTALLER_TRACK_TTL_S,
-                    }
+                    if pid > 0:
+                        self._installers[pid] = {
+                            "root": result.get("name") or base,
+                            "root_path": path,
+                            "pid": pid,
+                            "expires": now + _INSTALLER_TRACK_TTL_S,
+                        }
                     verdict = "high" if decision in ("block", "ask") else (
                         "medium" if decision == "notify" else "info")
-                    action_name = "install_blocked" if decision == "block" else (
+                    action_name = "install_policy_match" if decision == "block" else (
                         "install_pending" if decision == "ask" else "install_detected")
                     self._publish(
                         "install", action_name, path, verdict,
                         f"内核进程回调检测到软件安装：{result.get('name') or base}"
-                        f"（{result.get('kind') or 'installer'}，裁决 {decision}）",
+                        f"（{result.get('kind') or 'installer'}，策略 {decision}，创建后审计，未执行拦截）",
+                        enforced=False, phase="post_create",
                         pid=pid, parent_pid=parent_pid, command_line=command_line[:2048],
                         decision=decision, install_kind=result.get("kind") or "",
                         silent=bool(result.get("silent")),
@@ -272,7 +281,8 @@ class KernelTelemetryBridge:
         stats["driver_images_seen"] += 1
         key = os.path.normcase(path)
         with self._lock:
-            if key in self._seen_images:
+            last = self._seen_images.get(key)
+            if last is not None and 0 <= now - last < _IMAGE_DEDUPE_S:
                 self._seen_images.move_to_end(key)
                 return
             self._seen_images[key] = now
@@ -289,6 +299,9 @@ class KernelTelemetryBridge:
         except Exception as exc:  # noqa: BLE001
             self._last_error = f"驱动评估: {type(exc).__name__}: {exc}"
             stats["errors"] += 1
+            with self._lock:
+                if self._seen_images.get(key) == now:
+                    self._seen_images.pop(key, None)
             return
         decision = str(result.get("decision") or "")
         if decision in ("allow", "ignore") and not result.get("first_load"):
@@ -297,14 +310,16 @@ class KernelTelemetryBridge:
         verdict = "high" if decision == "block" else (
             "medium" if decision in ("ask", "notify") else "info")
         action_name = {
-            "block": "driver_load_blocked",
+            "block": "driver_load_policy_match",
             "ask": "driver_load_ask",
             "notify": "driver_load_notify",
             "audit": "driver_first_load",
         }.get(decision, "driver_load_event")
         self._publish(
             "driver", action_name, path, verdict,
-            str(result.get("detail") or result.get("reason") or "内核映像加载回调"),
+            ("已加载的映像命中阻断策略；此回调仅审计，不代表已拦截。" if decision == "block"
+             else str(result.get("detail") or result.get("reason") or "内核映像加载回调")),
+            enforced=False, phase="post_load",
             decision=decision, reason=str(result.get("reason") or ""),
             first_load=bool(result.get("first_load")),
             version=str(result.get("version") or version),

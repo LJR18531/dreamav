@@ -24,7 +24,7 @@ def test_clarity_five_primary_entries_and_pages() -> None:
     for view in ("toolbox", "settings", "settings-ai"):
         assert f'data-view="{view}"' in html
     for marker in (
-        'id="workspace-bar"', 'id="panel-eyebrow"', 'id="suite-tabs"', 'id="adv-tabs"',
+        'id="workspace-bar"', 'id="panel-eyebrow"', 'id="suite-tabs"', 'id="settings-adv-wrap"',
         'id="toolbox-search"', 'id="toolbox-search-clear"', 'id="toolbox-empty"',
         'data-ui-mode-set="standard"', 'data-ui-mode-set="expert"',
         'data-theme-set="light"', 'data-theme-set="dark"', 'data-theme-set="system"',
@@ -34,11 +34,11 @@ def test_clarity_five_primary_entries_and_pages() -> None:
         if marker == 'id="guard-more"':
             continue  # clarity.js 运行时注入
         assert marker in html, f"缺少界面标记: {marker}"
-    # 工具箱必须把全部 13 个子工具（0.54 新增文件指纹校验）纳入 data-toolbox-target
+    # 工具箱把全部 12 个子工具（高级防护中心已迁入设置页，不再作为工具入口）纳入 data-toolbox-target
     targets = re.findall(r'data-toolbox-target="([a-z-]+)"', html)
     assert set(targets) == {
         "quarantine", "startup", "network", "trust", "fingerprint",
-        "fileprotect", "suite", "advanced", "urls",
+        "fileprotect", "suite", "urls",
         "trace", "engines", "cobra", "sandbox",
     }, targets
 
@@ -72,7 +72,7 @@ def test_clarity_workspace_routing_and_polling_cleanup() -> None:
 def test_clarity_runtime_script_contract() -> None:
     js = _read("clarity.js")
     for symbol in (
-        "dreamav.uiMode.v1", "dreamav.suiteTab.v1", "dreamav.advTab.v1",
+        "dreamav.uiMode.v1", "dreamav.suiteTab.v1",
         "guard-more", "guard-advanced-options", "adv-overview-toggle",
         "setupToolboxClarity", "setupSuiteClarity", "setupAdvancedClarity",
         "setupSettingsClarity", "bindShortcuts", "DreamAVClarity",
@@ -81,8 +81,10 @@ def test_clarity_runtime_script_contract() -> None:
         assert symbol in js, symbol
     for key in ("suite-scenario-card", "suite-vault-card", "suite-mail-card", "suite-rightclick-card"):
         assert key in js
+    # 高级防护卡片分组已迁到 advanced_suite.js（由它注入设置页折叠组）
+    adv = _read("advanced_suite.js")
     for key in ("install", "exec", "zerotrust", "pwdguard", "traffic", "i18n"):
-        assert key in js
+        assert key in adv, key
     assert "'1': 'scan'" in js and "'5': 'settings'" in js
     assert "DreamAVBridge" in js
     css = _read("clarity.css")
@@ -96,7 +98,7 @@ def test_command_palette_exposes_new_entries_and_mode_toggle() -> None:
     assert "title: '工具箱'" in enh and "Bridge.openWorkspace('toolbox')" in enh
     assert "title: '设置与关于'" in enh and "Bridge.openWorkspace('settings')" in enh
     assert "title: '切换标准 / 专家模式'" in enh and "DreamAVClarity" in enh
-    assert "title: '高级防护中心'" in enh and "title: '安全体验中心'" in enh
+    assert "title: '高级防护 · 程序与安装控制'" in enh and "title: '安全体验中心'" in enh
 
 
 def test_i18n_updates_toolbox_links_instead_of_removed_rail_buttons() -> None:
@@ -104,4 +106,5 @@ def test_i18n_updates_toolbox_links_instead_of_removed_rail_buttons() -> None:
     assert ".rail-btn[data-panel=\"suite\"]" not in adv
     assert ".rail-btn[data-panel=\"advanced\"]" not in adv
     assert '.tool-link[data-toolbox-target="suite"]' in adv
-    assert '.tool-link[data-toolbox-target="advanced"]' in adv
+    # 高级防护中心页面与工具箱入口已移除，i18n 不再同步该入口
+    assert '.tool-link[data-toolbox-target="advanced"]' not in adv

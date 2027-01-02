@@ -143,10 +143,24 @@ def test_run_key_then_payload_is_persist_rule() -> None:
 def test_download_url_then_exec_detected() -> None:
     net = {"type": "network", "api": "WinHttpConnect", "action": "http_request",
            "url": "http://evil.example/p.gif", "detail": "http://evil.example/p.gif"}
-    events = [net, _exec(r"C:\Users\analyst\AppData\Local\Temp\a.exe")]
+    events = [
+        net,
+        _file_write(r"C:\Users\Lenovo\AppData\Local\Temp\a.exe", pe=True),
+        _exec(r"C:\Users\Lenovo\AppData\Local\Temp\a.exe"),
+    ]
     res = hvm_behavior.analyze(events)
     assert res["detection"] == "HVM:TrojanDownloader/Generic.gen"
     assert res["verdict"] == "malicious"
+
+
+def test_url_followed_by_local_launcher_is_not_download_exec() -> None:
+    net = {"type": "network", "api": "connect", "action": "http_request",
+           "url": "https://cloud.example/setup", "detail": "http_request https://cloud.example/setup"}
+    launch = {"type": "process", "api": "Process.Start", "action": "create",
+              "detail": 'SetupHelper.exe "setup.exe"'}
+    res = hvm_behavior.analyze([net, launch])
+    assert res["verdict"] == "clean"
+    assert "HVM:TrojanDownloader/Generic.gen" not in (res.get("detections") or [])
 
 
 def test_shadow_delete_and_defender_disable() -> None:
@@ -188,6 +202,71 @@ def test_result_is_json_serializable() -> None:
         _exec(r"C:\Windows\b.exe"),
     ])
     json.dumps(res, ensure_ascii=False)
+
+
+def test_process_hollow_unmap_write_exec_ordered() -> None:
+    unmap = {"type": "injection", "api": "NtUnmapViewOfSection", "action": "unmap", "detail": "unmap"}
+    write = {"type": "injection", "api": "NtWriteVirtualMemory", "action": "write", "detail": "write"}
+    execute = {"type": "injection", "api": "NtCreateThreadEx", "action": "execute", "detail": "thread"}
+    res = hvm_behavior.analyze([unmap, write, execute])
+    assert res["verdict"] == "malicious"
+    assert res["detection"] == "HVM:Trojan/Injector.gen!Hollow"
+    # 顺序颠倒不能把普通 remote inject 误归为镂空
+    rev = hvm_behavior.analyze([write, unmap, execute])
+    assert all(d["rule_id"] != "hvm_process_hollow" for d in rev["detections"])
+
+
+def test_cleaned_temp_unpack_dir_is_not_dropper() -> None:
+    base = r"C:\Users\analyst\AppData\Local\Temp\pkg_1"
+    exe = base + r"\setup.exe"
+    events = [
+        _file_write(exe, pe=True),
+        _exec(exe),
+        {"type": "file", "api": "DeleteFileA", "action": "delete", "path": exe, "detail": exe},
+        {"type": "file", "api": "RemoveDirectoryA", "action": "rmdir", "path": base, "detail": base},
+    ]
+    res = hvm_behavior.analyze(events)
+    assert res["verdict"] == "clean", res["detections"]
+
+
+def test_ui_edit_probe_then_payload_detected_and_probe_alone_suspicious() -> None:
+    probe = {"type": "ui", "api": "SendMessageW", "action": "send_message",
+             "msg": 0xBA, "class_name": "edit", "detail": "EM_GETLINECOUNT"}
+    notify = {"type": "ui", "api": "SendMessageW", "action": "send_message",
+              "msg": 0x210, "class_name": "edit", "detail": "WM_PARENTNOTIFY"}
+    alone = hvm_behavior.analyze([probe])
+    # 仅一项 UI 探测不构成完整探测链；探测后发送父通知才命中 suspicious 规则。
+    assert alone["verdict"] == "clean"
+    chain = hvm_behavior.analyze([probe, notify])
+    assert chain["verdict"] == "suspicious"
+    assert chain["detection"] == "HVM:Trojan/AntiSandbox.gen!UI"
+    payload = hvm_behavior.analyze([
+        probe,
+        _file_write(r"C:\Users\analyst\AppData\Local\Temp\drop.exe", pe=True),
+        _exec(r"C:\Users\analyst\AppData\Local\Temp\drop.exe"),
+    ])
+    assert payload["verdict"] == "malicious"
+    assert any(d["rule_id"] == "hvm_ui_probe_payload" for d in payload["detections"])
+
+
+def test_service_persist_with_payload_is_suspicious_chain() -> None:
+    svc = {"type": "service", "api": "CreateServiceA", "action": "create", "detail": "svc"}
+    res = hvm_behavior.analyze([svc, _file_write(r"C:\ProgramData\svc.exe", pe=True)])
+    assert res["verdict"] == "suspicious"
+    assert any(d["rule_id"] == "hvm_service_persist_exec" for d in res["detections"])
+
+
+def test_registry_service_markers_tokenize_service_and_persist_any() -> None:
+    reg = {"type": "registry", "api": "RegSetValueExA", "action": "set",
+           "key": r"HKLM\SYSTEM\CurrentControlSet\Services\EvilSvc",
+           "value": "ImagePath", "detail": "svc"}
+    tokens = {t["token"] for t in hvm_behavior.tokenize([reg])}
+    assert {"reg.service", "reg.persist.any"} <= tokens
+    browse = {"type": "registry", "api": "RegSetValueExA", "action": "set",
+              "key": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders\Startup",
+              "value": "x", "detail": "browser"}
+    btokens = {t["token"] for t in hvm_behavior.tokenize([browse])}
+    assert "reg.browser" in btokens and "reg.persist.any" in btokens
 
 
 # ---------------------------------------------------------------- Receptor 集成

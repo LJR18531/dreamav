@@ -45,6 +45,31 @@ const STRONG_TOKENS: &[&str] = &[
     "rundll32 javascript",
 ];
 
+// High-specificity boot-chain / partition-table destruction phrases.  A single
+// phrase is enough to request a deep scan; none of them should appear in a
+// benign executable's compact string sample.  Application-layer detection only
+// escalates to the full engine and never marks a file malicious by itself.
+const BOOT_DISK_DESTRUCTION_PHRASES: &[&str] = &[
+    "bcdedit /delete",
+    "bcdedit /deletevalue",
+    "bcdedit.exe /delete",
+    "bcdedit.exe /deletevalue",
+    "bootrec /fixmbr",
+    "bootrec /fixboot",
+    "bootrec /rebuildbcd",
+    "bootrec.exe /fixmbr",
+    "bootrec.exe /fixboot",
+    "bootrec.exe /rebuildbcd",
+    "vssadmin delete shadows",
+    "vssadmin.exe delete shadows",
+    "delete shadows /all",
+    "wbadmin delete backup",
+    "wbadmin.exe delete backup",
+    "wbadmin delete systemstatebackup",
+    "wbadmin delete catalog",
+    "delete partition override",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileIdentity {
     pub volume: u64,
@@ -214,9 +239,9 @@ fn read_file_identity(file: &File, metadata: &std::fs::Metadata) -> Option<FileI
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DataDir {
-    rva: u32,
-    size: u32,
+pub(crate) struct DataDir {
+    pub(crate) rva: u32,
+    pub(crate) size: u32,
 }
 
 fn read_u16(data: &[u8], off: usize) -> Option<u16> {
@@ -277,16 +302,16 @@ fn rsrc_section_index(pe: &PeInfo) -> Option<usize> {
 }
 
 #[derive(Debug, Default)]
-struct ResourceMetrics {
-    leaves: usize,
-    max_end: u64,
+pub(crate) struct ResourceMetrics {
+    pub(crate) leaves: usize,
+    pub(crate) max_end: u64,
 }
 
 /// Walk the resource directory tree inside a `.rsrc` raw buffer.  Returns the
 /// maximum section-relative end of all data leaves and the resource directory
 /// itself, matching the conservative calculation used by the Python repair
 /// inspector.  Any malformed/out-of-bounds entry aborts the quick check.
-fn resource_metrics(
+pub(crate) fn resource_metrics(
     section: &[u8],
     section_va: u32,
     section_raw_size: u32,
@@ -512,7 +537,36 @@ fn merge_risk_flags(features: &FeatureResult, infection: &PeInfectionQuick) -> V
     if token_hits >= 2 {
         flags.push("suspicious_command_strings".to_string());
     }
+    if boot_disk_destruction_strings(&lower_samples) {
+        flags.push("boot_chain_destruction_strings".to_string());
+    }
     flags
+}
+
+fn boot_disk_destruction_strings(lower_samples: &[String]) -> bool {
+    if lower_samples.iter().any(|sample| {
+        BOOT_DISK_DESTRUCTION_PHRASES
+            .iter()
+            .any(|phrase| sample.contains(phrase))
+    }) {
+        return true;
+    }
+    let any_contains = |needle: &str| lower_samples.iter().any(|s| s.contains(needle));
+    // EFI System Partition mount followed by /S, or diskpart scripted
+    // partition/disk destruction commands without a fixed script filename.
+    let mountvol_esp = any_contains("mountvol") && any_contains(" /s");
+    let diskpart_wipe = any_contains("diskpart")
+        && (any_contains("select disk")
+            || any_contains("delete partition")
+            || any_contains("clean all"));
+    // Raw physical-disk access is only escalated when combined with a boot or
+    // write primitive in the same sample, keeping disk-management tools quiet.
+    let raw_disk_boot = any_contains("physicaldrive")
+        && (any_contains("bootmgfw.efi")
+            || any_contains("bootx64.efi")
+            || any_contains("writefile")
+            || any_contains("deviceiocontrol"));
+    mountvol_esp || diskpart_wipe || raw_disk_boot
 }
 
 fn needs_deep_scan(flags: &[String]) -> bool {
@@ -523,6 +577,7 @@ fn needs_deep_scan(flags: &[String]) -> bool {
                 | "writable_exec_high_entropy_section"
                 | "entrypoint_outside_sections"
                 | "suspicious_command_strings"
+                | "boot_chain_destruction_strings"
         )
     })
 }
@@ -814,6 +869,46 @@ mod tests {
         assert_eq!(result.size, data.len() as u64);
         assert!(result.identity.is_some());
         assert_eq!(result.recommended, "fast_clean");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn boot_disk_destruction_tokens_escalate_deep_scan() {
+        let phrases = vec!["bcdedit /delete {current} /f".to_string()];
+        assert!(boot_disk_destruction_strings(&phrases));
+        assert!(boot_disk_destruction_strings(&[
+            "mountvol".to_string(),
+            "x: /s".to_string(),
+        ]));
+        assert!(boot_disk_destruction_strings(&[
+            "diskpart".to_string(),
+            "select disk 0".to_string(),
+        ]));
+        assert!(boot_disk_destruction_strings(&[
+            r"\\.\physicaldrive0".to_string(),
+            "bootmgfw.efi".to_string(),
+        ]));
+        assert!(!boot_disk_destruction_strings(&[
+            "mountvol".to_string(),
+            "x: /d".to_string(),
+        ]));
+        assert!(!boot_disk_destruction_strings(&[
+            "diskpart".to_string(),
+            "list disk".to_string(),
+        ]));
+        assert!(!boot_disk_destruction_strings(&["hello world".to_string()]));
+
+        let path = temp_path("boot-destruction");
+        let data = b"mountvol X: /S\nbcdedit /delete {current} /f\n";
+        std::fs::write(&path, data).unwrap();
+        let result = scan_path(path.to_str().unwrap(), None).unwrap();
+        assert!(
+            result.risk_flags.iter().any(|f| f == "boot_chain_destruction_strings"),
+            "risk flags: {:?}",
+            result.risk_flags
+        );
+        assert!(result.needs_deep_scan);
+        assert_eq!(result.recommended, "deep_scan");
         let _ = std::fs::remove_file(&path);
     }
 

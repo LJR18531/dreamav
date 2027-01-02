@@ -22,11 +22,53 @@ internal static class AuxWindowHost
         ["quarantine"] = ("DreamAV · 隔离区", 1040, 780),
     };
 
-    private static Task<CoreWebView2Environment> GetEnvironmentAsync()
+    internal static Task<CoreWebView2Environment> GetEnvironmentAsync()
     {
-        return _environment ??= CoreWebView2Environment.CreateAsync(
-            null, null,
-            new CoreWebView2EnvironmentOptions("--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI"));
+        if (_environment is null || _environment.IsFaulted)
+        {
+            _environment = CoreWebView2Environment.CreateAsync(
+                null, ResolveProfileDirectory(),
+                new CoreWebView2EnvironmentOptions("--no-proxy-server --disable-gpu --disable-features=msWebOOUI,msPdfOOUI"));
+        }
+        return _environment;
+    }
+
+    private static string ResolveProfileDirectory()
+    {
+        // The executable may be in a read-only folder. WebView2 otherwise
+        // creates its profile next to the executable, failing before navigation.
+        // Honor the explicit override first so diagnostics/tests stay isolated.
+        var candidates = new List<string>();
+        var configured = Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            candidates.Add(configured);
+        }
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(local))
+        {
+            candidates.Add(Path.Combine(local, "DreamAV", "WebView2"));
+        }
+        candidates.Add(Path.Combine(Path.GetTempPath(), "DreamAV", "WebView2"));
+        foreach (var raw in candidates)
+        {
+            try
+            {
+                var directory = Path.GetFullPath(raw);
+                Directory.CreateDirectory(directory);
+                var probe = Path.Combine(directory, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
+                using (File.Create(probe))
+                {
+                }
+                File.Delete(probe);
+                return directory;
+            }
+            catch
+            {
+                // Try the next writable location.
+            }
+        }
+        throw new IOException("无法创建可写的 WebView2 用户数据目录。");
     }
 
     public static void Configure(Uri baseUrl, Form owner, bool dark)

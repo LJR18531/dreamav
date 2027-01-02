@@ -212,12 +212,19 @@
       bindFingerprintEvents();
       return true;
     }
+    if (name === 'settings') {
+      // 主动防御配置卡片在设置页：联网/规则增强数据在这里预取
+      setupGuardEnh();
+      void loadNetworkEnh();
+      void loadRuleStatsEnh(7);
+      return false;
+    }
     return false;
   }
 
   function onPanelShown(name) {
     enh.panel = name;
-    if (name === 'guard') {
+    if (name === 'guard' || name === 'settings') {
       setupGuardEnh();
       syncNetAutoTimer();
       void loadNetworkEnh();
@@ -550,6 +557,23 @@
         await markScanFalsePositive(unique, true, note || '');
       });
     }
+    const fpFbBtn = $('#enh-result-fp-feedback');
+    if (fpFbBtn) {
+      fpFbBtn.addEventListener('click', async () => {
+        const st = Bridge.state || {};
+        const picked = Array.from(st.selected || [])
+          .map((idx) => (st.results || [])[idx])
+          .filter(Boolean);
+        if (!picked.length) { toast('请先勾选要反馈的结果'); return; }
+        try {
+          const res = await callApi('scan_fp_feedback_export', picked);
+          if (!res || res.ok === false) throw new Error((res && res.error) || '导出失败');
+          toast(`已导出误报反馈包（${res.count} 条）：${res.path}`);
+        } catch (error) {
+          toast(`导出误报反馈包失败：${error.message}`);
+        }
+      });
+    }
     const tbody = $('#result-table tbody');
     if (tbody && typeof MutationObserver !== 'undefined') {
       const observer = new MutationObserver(() => scheduleDecorateResults());
@@ -574,7 +598,7 @@
       }
     }, 1200);
     document.addEventListener('change', (event) => {
-      if (event.target && event.target.id === 'opt-show-clean') scheduleDecorateResults();
+      if (event.target && (event.target.id === 'settings-show-clean' || event.target.id === 'opt-show-all')) scheduleDecorateResults();
     });
   }
 
@@ -601,26 +625,20 @@
     if (del) del.disabled = checked.length === 0;
   }
 
-  function renderQAutoCard(cfg, { fillInputs = false } = {}) {
+  function renderQAutoCard(cfg) {
     if (!cfg) return;
     enh.q.cfg = cfg;
     const enabled = Boolean(cfg.enabled);
     const days = Number(cfg.days) || 30;
     enh.q.days = days;
-    if (fillInputs) {
-      const toggle = $('#enh-q-auto-enabled');
-      const daysInput = $('#enh-q-auto-days');
-      if (toggle) toggle.checked = enabled;
-      if (daysInput) daysInput.value = String(days);
-    }
+    const info = $('#enh-q-expire-info');
+    if (info) info.textContent = `当前保留天数 ${days} 天（在「设置 → 隔离设置」中修改）`;
     const pill = $('#enh-q-auto-state');
     if (pill) {
-      pill.textContent = enabled ? '已开启' : '未开启（默认）';
+      pill.textContent = enabled ? `自动清理已开启 · ${days} 天` : '自动清理未开启';
       pill.classList.toggle('is-on', enabled);
       pill.classList.toggle('is-off', !enabled);
     }
-    const runBtn = $('#enh-q-auto-run');
-    if (runBtn) runBtn.disabled = !enabled;
     const note = $('#enh-q-auto-note');
     if (note) {
       const last = cfg.last_result || {};
@@ -628,8 +646,8 @@
         ? `上次清理：${cfg.last_run_text || fmtTime(cfg.last_run_at)} · 删除 ${Number(last.deleted) || 0} 条${Number(last.failed && last.failed.length) ? ` · 失败 ${last.failed.length} 条` : ''}`
         : '尚无自动清理记录';
       note.innerHTML = enabled
-        ? `自动清理已开启（阈值 ${days} 天，开启于 ${esc(cfg.enabled_at_text || fmtTime(cfg.enabled_at))}）。后台每小时最多检查一次，<b>只会清理开启之后新隔离且超过 ${days} 天的条目</b>；开启前已存在的旧条目受保护，必须手动确认清理。<span class="enh-muted">${esc(lastText)}</span>`
-        : `自动清理未开启；请手动勾选开关并保存。<b>开启前已隔离的旧条目不会被自动删除</b>，即使以后打开开关。保存开关或天数不会删除任何文件。<span class="enh-muted">${esc(lastText)}</span>`;
+        ? `自动清理已开启（阈值 ${days} 天，在「设置 → 隔离设置」中配置）。后台每小时最多检查一次，<b>只会清理开启之后新隔离且超过 ${days} 天的条目</b>；开启前已存在的旧条目受保护，需手动确认清理。<span class="enh-muted">${esc(lastText)}</span>`
+        : `自动清理未开启（开关在「设置 → 隔离设置」）。<b>开启前已隔离的旧条目不会被自动删除</b>；下方「预览过期项 / 清理过期项」为手动操作，确认后才会删除。<span class="enh-muted">${esc(lastText)}</span>`;
     }
   }
 
@@ -697,13 +715,9 @@
     updateQSelectionUI();
   }
 
-  function parseQDaysInput() {
-    const input = $('#enh-q-auto-days');
-    const raw = input ? String(input.value || '').trim() : '30';
-    if (!/^\d+$/.test(raw)) { toast('保留天数必须是 1–3650 的整数', 'warn'); return null; }
-    const days = Number(raw);
-    if (days < 1 || days > 3650) { toast('保留天数范围应为 1–3650 天', 'warn'); return null; }
-    return days;
+  function qExpireDays() {
+    const raw = Number(enh.q.days);
+    return Number.isFinite(raw) && raw >= 1 && raw <= 365 ? Math.floor(raw) : 30;
   }
 
   function renderQuarantinePreview(preview, { title = '' } = {}) {
@@ -751,7 +765,7 @@
       enh.q.selected = new Set([...enh.q.selected].filter((sha) => valid.has(sha)));
       enh.q.days = Number(data.days) || (data.auto_clean && data.auto_clean.days) || 30;
       renderQuarantineStats(data);
-      if (data.auto_clean) renderQAutoCard(data.auto_clean, { fillInputs: syncAuto || !enh.q.cfg });
+      if (data.auto_clean) renderQAutoCard(data.auto_clean);
       renderQuarantineList();
     } catch (error) {
       if (seq !== enh.q.seq) return;
@@ -859,25 +873,8 @@
     $('#enh-q-restore')?.addEventListener('click', () => void runQuarantineBatch('restore'));
     $('#enh-q-delete')?.addEventListener('click', () => void runQuarantineBatch('delete'));
 
-    $('#enh-q-auto-save')?.addEventListener('click', async () => {
-      const days = parseQDaysInput();
-      if (days === null) return;
-      const enabled = Boolean($('#enh-q-auto-enabled')?.checked);
-      try {
-        const res = await callApi('quarantine_auto_clean_set', enabled, days);
-        if (!res || !res.ok) { toast((res && res.error) || '保存失败', 'error'); return; }
-        renderQAutoCard(res, { fillInputs: true });
-        // 重要：保存设置绝不清空预览、更不删除文件；仅刷新列表统计。
-        await loadQuarantineEnh({ syncAuto: true, silent: true });
-        toast(enabled ? `已开启自动清理（保留 ${res.days} 天）；未删除任何文件，开启前旧条目需手动确认清理` : `已关闭自动清理（保留 ${res.days} 天）；未删除任何文件`);
-      } catch (error) {
-        toast(`保存自动清理设置失败：${errorText(error)}`, 'error');
-      }
-    });
-
     $('#enh-q-preview-btn')?.addEventListener('click', async () => {
-      const days = parseQDaysInput();
-      if (days === null) return;
+      const days = qExpireDays();
       try {
         const res = await callApi('quarantine_auto_clean_preview', days, true);
         if (!res || !res.ok) { toast((res && res.error) || '预览失败', 'error'); return; }
@@ -887,34 +884,8 @@
       } catch (error) { toast(`预览失败：${errorText(error)}`, 'error'); }
     });
 
-    $('#enh-q-auto-run')?.addEventListener('click', async () => {
-      if (!enh.q.cfg || !enh.q.cfg.enabled) { toast('自动清理未开启，请先手动打开开关并保存', 'warn'); return; }
-      try {
-        const preview = await callApi('quarantine_auto_clean_run', true, false, null, 'auto');
-        if (!preview || !preview.ok) { toast((preview && preview.error) || '预览失败', 'error'); return; }
-        if (!preview.count) {
-          renderQuarantinePreview({ ...preview, candidates: [] }, { title: '自动清理候选预览' });
-          toast('没有符合条件的自动清理候选（开启前旧条目不会自动清理）');
-          return;
-        }
-        renderQuarantinePreview(preview, { title: '自动清理候选预览' });
-        const ok = await secureConfirm('执行自动清理',
-          `将永久删除 ${preview.count} 条自动清理候选（开启自动清理之后新隔离且超过 ${preview.days} 天的条目）。\n开启前已存在的旧条目不在本次范围内，仍需手动确认清理。删除后无法恢复。`,
-          '永久删除', true);
-        if (!ok) return;
-        const res = await callApi('quarantine_auto_clean_run', false, true, null, 'auto');
-        if (!res || !res.ok) {
-          toast(`清理完成但存在失败：删除 ${res?.deleted || 0} 条，失败 ${(res?.failed || []).length} 条`, 'warn');
-        } else {
-          toast(`已清理 ${res.deleted || 0} 条自动候选；开启前旧条目保持不变`);
-        }
-        await loadQuarantineEnh({ syncAuto: true });
-      } catch (error) { toast(`自动清理失败：${errorText(error)}`, 'error'); }
-    });
-
     $('#enh-q-manual-run')?.addEventListener('click', async () => {
-      const days = parseQDaysInput();
-      if (days === null) return;
+      const days = qExpireDays();
       try {
         const preview = await callApi('quarantine_auto_clean_run', true, false, days, 'manual');
         if (!preview || !preview.ok) { toast((preview && preview.error) || '预览失败', 'error'); return; }
@@ -1336,13 +1307,18 @@
   }
 
   /* ============================================================ 信任区 */
+  function trustKey(item) {
+    if (!item) return '';
+    return String(item.key || item.sha256 || (item.exclusion_id ? `path:${item.exclusion_id}` : '') || '');
+  }
+
   function trustSelectedHashes() {
     return [...enh.t.selected];
   }
 
   function updateTrustSelectionUI() {
-    const shown = new Set(enh.t.items.map((item) => item.sha256));
-    const selected = [...enh.t.selected].filter((sha) => shown.has(sha));
+    const shown = new Set(enh.t.items.map((item) => trustKey(item)));
+    const selected = [...enh.t.selected].filter((key) => shown.has(key));
     const all = $('#enh-t-select-all');
     if (all) {
       all.checked = enh.t.items.length > 0 && selected.length >= enh.t.items.length;
@@ -1359,6 +1335,7 @@
     const cards = [
       ['信任总数', `${s.total || 0}`, `当前显示 ${s.shown || 0} 条`, 'is-strong'],
       ['文件信任', `${s.file || 0}`, '记录来源路径，可检测失效/变化', ''],
+      ['目录豁免', `${s.dir || 0}`, '整个目录跳过手动 / 定时扫描', ''],
       ['仅哈希', `${s.hash || 0}`, '历史导入或只按内容哈希匹配', ''],
       ['临时信任', `${s.temporary || 0}`, '到期后自动撤销并写审计', s.temporary ? 'is-warn' : ''],
       ['路径失效 / 变化', `${s.invalid || 0}`, '可一键清理失效条目', s.invalid ? 'is-danger' : ''],
@@ -1381,32 +1358,42 @@
       return;
     }
     box.innerHTML = items.map((item) => {
+      const key = trustKey(item);
+      const isPath = Boolean(item.is_path);
       const sha = String(item.sha256 || '').toLowerCase();
-      const checked = enh.t.selected.has(sha) ? 'checked' : '';
-      const statusTone = item.status === 'missing' || item.status === 'changed' ? 'is-danger'
+      const checked = enh.t.selected.has(key) ? 'checked' : '';
+      const invalid = item.status === 'missing' || item.status === 'changed';
+      const statusTone = invalid ? 'is-danger'
         : item.status === 'expired' ? 'is-warn'
           : item.status === 'hash_only' ? '' : 'is-ok';
       const path = item.path || '仅哈希（无路径记录）';
+      const titleText = isPath ? path : sha;
+      const subText = isPath
+        ? (item.kind === 'dir' ? '目录信任 · 整个目录跳过手动 / 定时扫描' : '文件路径豁免 · 该文件跳过手动 / 定时扫描')
+        : path;
       const badges = [
         `<span class="enh-verdict is-kind">${esc(item.kind_label || item.kind || '信任')}</span>`,
         `<span class="enh-chip ${statusTone}">${esc(item.status_label || item.status || '有效')}</span>`,
         item.temporary ? `<span class="enh-chip is-warn">临时信任${item.expires_at_text ? ` · 至 ${esc(item.expires_at_text)}` : ''}</span>` : '<span class="enh-chip">永久</span>',
         item.note ? `<span class="enh-chip">备注：${esc(item.note)}</span>` : '',
       ].filter(Boolean).join('');
-      return `<label class="enh-row enh-trust-row ${item.status === 'missing' || item.status === 'changed' ? 'is-invalid' : ''}">
-        <input type="checkbox" class="enh-t-check" data-sha="${esc(sha)}" ${checked} />
+      const foot = isPath
+        ? `来源 ${esc(item.source || 'trust')} · 加入 ${esc(fmtTime(item.created))}${item.reason ? ` · ${esc(item.reason)}` : ''}`
+        : `来源 ${esc(item.source || '未知')} · 最近使用 ${esc(fmtTime(item.last_seen || item.created))}${item.reason ? ` · ${esc(item.reason)}` : ''} · 大小 ${esc(fmtSize(item.size))}`;
+      return `<label class="enh-row enh-trust-row ${invalid ? 'is-invalid' : ''}">
+        <input type="checkbox" class="enh-t-check" data-key="${esc(key)}" data-sha="${esc(isPath ? '' : sha)}" ${checked} />
         <div class="enh-row-main">
-          <div class="enh-row-title mono" title="${esc(sha)}">${esc(sha)}</div>
-          <div class="enh-row-sub ${item.path ? 'mono' : ''}" title="${esc(path)}">${esc(path)}</div>
+          <div class="enh-row-title mono" title="${esc(titleText)}">${esc(titleText)}</div>
+          <div class="enh-row-sub ${item.path ? 'mono' : ''}" title="${esc(path)}">${esc(subText)}</div>
           <div class="enh-row-meta">${badges}</div>
-          <div class="enh-row-foot">来源 ${esc(item.source || '未知')} · 最近使用 ${esc(fmtTime(item.last_seen || item.created))}${item.reason ? ` · ${esc(item.reason)}` : ''} · 大小 ${esc(fmtSize(item.size))}</div>
+          <div class="enh-row-foot">${foot}</div>
         </div>
       </label>`;
     }).join('');
     box.querySelectorAll('.enh-t-check').forEach((checkbox) => {
       checkbox.addEventListener('change', () => {
-        const sha = checkbox.dataset.sha;
-        if (checkbox.checked) enh.t.selected.add(sha); else enh.t.selected.delete(sha);
+        const key = checkbox.dataset.key || checkbox.dataset.sha;
+        if (checkbox.checked) enh.t.selected.add(key); else enh.t.selected.delete(key);
         updateTrustSelectionUI();
       });
     });
@@ -1430,8 +1417,8 @@
       if (!data || !data.ok) throw new Error((data && data.error) || '读取信任区失败');
       enh.t.items = Array.isArray(data.items) ? data.items : [];
       enh.t.stats = data.stats || {};
-      const valid = new Set(enh.t.items.map((x) => x.sha256));
-      enh.t.selected = new Set([...enh.t.selected].filter((sha) => valid.has(sha)));
+      const valid = new Set(enh.t.items.map((x) => trustKey(x)));
+      enh.t.selected = new Set([...enh.t.selected].filter((key) => valid.has(key)));
       renderTrustStats(data.stats);
       renderTrustList();
       if (note) {
@@ -1452,12 +1439,13 @@
     const wrap = document.createElement('div');
     wrap.className = 'enh-form-modal';
     wrap.innerHTML = `<div class="enh-field">
-        <label class="enh-label">文件路径</label>
+        <label class="enh-label">文件或目录路径</label>
         <div class="enh-input-row">
-          <input class="enh-input mono" id="enh-ta-path" type="text" placeholder="例如：C:\\Tools\\tool.exe" spellcheck="false" />
-          <button class="btn btn-sm btn-secondary" type="button" id="enh-ta-browse">浏览…</button>
+          <input class="enh-input mono" id="enh-ta-path" type="text" placeholder="例如：C:\\Tools\\tool.exe 或 D:\\VM\\vms" spellcheck="false" />
+          <button class="btn btn-sm btn-secondary" type="button" id="enh-ta-browse">选择文件…</button>
+          <button class="btn btn-sm btn-secondary" type="button" id="enh-ta-browse-dir">选择目录…</button>
         </div>
-        <div class="enh-hint">对文件做 SHA256 校验后加入信任；文件仍会被引擎扫描，但命中信任库时快速返回。</div>
+        <div class="enh-hint">单个文件：按 SHA256 校验后加入信任，文件仍交给引擎扫描、命中后快速返回。整个目录：该目录下所有文件不参与手动 / 定时扫描（R3 主动防御不受影响）。</div>
       </div>
       <div class="enh-field">
         <label class="enh-label">有效期</label>
@@ -1469,7 +1457,7 @@
           <option value="custom">自定义小时数…</option>
         </select>
         <input class="enh-input" id="enh-ta-custom" type="number" min="1" max="8760" step="1" placeholder="自定义小时数（1–8760）" hidden />
-        <div class="enh-hint">临时信任到期后自动从信任库移除并写入操作审计；填 0 表示永久。</div>
+        <div class="enh-hint">仅对单个文件生效：临时信任到期后自动从信任库移除并写入操作审计；填 0 表示永久。目录信任始终永久生效。</div>
       </div>
       <div class="enh-field">
         <label class="enh-label">备注（可选）</label>
@@ -1481,7 +1469,7 @@
         <button class="btn btn-sm btn-ghost" type="button" data-enh-modal-cancel>取消</button>
         <button class="btn btn-sm btn-primary" id="enh-ta-submit" type="button">加入信任</button>
       </div>`;
-    const modal = openModal({ title: '添加信任', subtitle: '支持永久信任与临时信任；只影响内容哈希匹配', size: 'md', body: wrap });
+    const modal = openModal({ title: '添加信任', subtitle: '单个文件按内容哈希信任；整个目录加入后跳过手动 / 定时扫描', size: 'md', body: wrap });
     const pathInput = $('#enh-ta-path', wrap);
     const ttlSelect = $('#enh-ta-ttl', wrap);
     const custom = $('#enh-ta-custom', wrap);
@@ -1497,9 +1485,17 @@
         else if (picked && picked.ok === false && picked.error) toast(picked.error, 'warn');
       } catch (error) { toast(`打开文件选择框失败：${errorText(error)}`, 'error'); }
     });
+    wrap.querySelector('#enh-ta-browse-dir').addEventListener('click', async () => {
+      try {
+        const picked = await callApi('pick_folders');
+        const list = Array.isArray(picked) ? picked : [];
+        if (list.length) pathInput.value = list[0];
+        else if (picked && picked.ok === false && picked.error) toast(picked.error, 'warn');
+      } catch (error) { toast(`打开目录选择框失败：${errorText(error)}`, 'error'); }
+    });
     wrap.querySelector('#enh-ta-submit').addEventListener('click', async () => {
       const path = pathInput.value.trim().replace(/^"|"$/g, '');
-      if (!path) { status.textContent = '请填写或选择文件路径'; pathInput.focus(); return; }
+      if (!path) { status.textContent = '请填写或选择文件 / 目录路径'; pathInput.focus(); return; }
       let ttl = 0;
       if (ttlSelect.value === 'custom') {
         const raw = String(custom.value || '').trim();
@@ -1511,12 +1507,16 @@
         ttl = Number(ttlSelect.value) || 0;
       }
       const btn = wrap.querySelector('#enh-ta-submit');
-      btn.disabled = true; status.textContent = '正在校验文件并加入信任…';
+      btn.disabled = true; status.textContent = '正在校验路径并加入信任…';
       try {
-        const res = await callApi('trust_add_file', path, ttl, noteInput.value.trim());
+        const res = await callApi('trust_add_path', path, ttl, noteInput.value.trim());
         if (!res || !res.ok) throw new Error((res && res.error) || '添加失败');
         modal.close();
-        toast(ttl > 0 ? `已加入临时信任（${ttl} 小时后自动撤销）` : '已加入永久信任');
+        if (res.kind === 'dir') {
+          toast('已加入目录信任：该目录不参与手动 / 定时扫描');
+        } else {
+          toast(ttl > 0 ? `已加入临时信任（${ttl} 小时后自动撤销）` : '已加入永久信任');
+        }
         await loadTrustEnh();
       } catch (error) {
         status.textContent = `添加失败：${errorText(error)}`;
@@ -1563,7 +1563,7 @@
         const items = Array.isArray(preview.items) ? preview.items : [];
         previewBox.innerHTML = `<div class="enh-preview-head"><b>${esc(preview.note || '仅预览')}</b> · 将清理 <b>${preview.count || 0}</b> 条</div>`
           + (items.length ? `<div class="enh-preview-list">${items.slice(0, 60).map((item) => `<div class="enh-preview-row">
-              <span class="enh-preview-name mono" title="${esc(item.sha256 || '')}">${esc(String(item.sha256 || '').slice(0, 16))}…</span>
+              <span class="enh-preview-name mono" title="${esc(item.is_path ? (item.path || '') : (item.sha256 || ''))}">${item.is_path ? esc(item.kind_label || '路径') : `${esc(String(item.sha256 || '').slice(0, 16))}…`}</span>
               <span class="enh-chip ${item.status === 'expired' ? 'is-warn' : 'is-danger'}">${esc(item.status_label || item.status)}</span>
               <span class="enh-preview-path" title="${esc(item.path || '')}">${esc(item.path || '仅哈希')}</span>
             </div>`).join('')}</div>${items.length > 60 ? `<div class="enh-muted">仅显示前 60 条，共 ${items.length} 条。</div>` : ''}`
@@ -1616,21 +1616,32 @@
     const selectAll = $('#enh-t-select-all');
     if (selectAll) {
       selectAll.addEventListener('change', () => {
-        if (selectAll.checked) enh.t.items.forEach((item) => enh.t.selected.add(item.sha256));
+        if (selectAll.checked) enh.t.items.forEach((item) => enh.t.selected.add(trustKey(item)));
         else enh.t.selected.clear();
         $$('.enh-t-check', $('#enh-t-list') || document).forEach((box) => { box.checked = selectAll.checked; });
         updateTrustSelectionUI();
       });
     }
     $('#enh-t-remove')?.addEventListener('click', async () => {
-      const hashes = trustSelectedHashes().filter((sha) => enh.t.items.some((x) => x.sha256 === sha));
-      if (!hashes.length) { toast('请先勾选要移除的信任条目'); return; }
-      const ok = await secureConfirm('移除信任条目', `将移除 ${hashes.length} 条信任记录；只移除信任记录，不删除文件。`, '移除所选', true);
+      const keys = trustSelectedHashes().filter((key) => enh.t.items.some((item) => trustKey(item) === key));
+      const pathIds = keys.filter((key) => key.startsWith('path:')).map((key) => key.slice(5));
+      const hashes = keys.filter((key) => /^[0-9a-f]{64}$/i.test(key));
+      if (!keys.length) { toast('请先勾选要移除的信任条目'); return; }
+      const parts = [];
+      if (hashes.length) parts.push(`${hashes.length} 条哈希信任`);
+      if (pathIds.length) parts.push(`${pathIds.length} 条目录 / 文件路径豁免`);
+      const ok = await secureConfirm('移除信任条目', `将移除 ${parts.join(' 与 ')}；只移除信任记录，不删除文件。`, '移除所选', true);
       if (!ok) return;
       try {
-        const res = await callApi('trust_remove', hashes);
-        if (!res || !res.ok) throw new Error((res && res.error) || '移除失败');
-        toast(`已移除 ${hashes.length} 条信任记录`);
+        if (hashes.length) {
+          const res = await callApi('trust_remove', hashes);
+          if (!res || !res.ok) throw new Error((res && res.error) || '移除失败');
+        }
+        if (pathIds.length) {
+          const res = await callApi('trust_remove_paths', pathIds);
+          if (!res || !res.ok) throw new Error((res && res.error) || (res && res.errors && res.errors[0]) || '移除失败');
+        }
+        toast(`已移除 ${keys.length} 条信任记录`);
         enh.t.selected.clear();
         await loadTrustEnh();
       } catch (error) { toast(`移除失败：${errorText(error)}`, 'error'); }
@@ -1941,13 +1952,14 @@
     const auto = $('#enh-net-auto');
     if (auto && auto.checked) {
       enh.net.timer = setInterval(() => {
-        if (enh.panel === 'guard' && !document.hidden && !enh.net.loading) void loadNetworkEnh({ silent: true });
+        if (enh.panel === 'guard' || enh.panel === 'settings') {
+          if (!document.hidden && !enh.net.loading) void loadNetworkEnh({ silent: true });
+        }
       }, 5000);
     }
   }
 
   async function gotoGuardRule(ruleId, { clear = false } = {}) {
-    if (state.panel !== 'guard') Bridge.openPanel('guard');
     Bridge.setGuardTab('rules');
     const input = $('#guard-rule-filter');
     if (input && (ruleId || clear)) {
@@ -1959,7 +1971,6 @@
   }
 
   async function gotoGuardNetwork() {
-    if (state.panel !== 'guard') Bridge.openPanel('guard');
     Bridge.setGuardTab('network');
     await waitFor(() => Boolean($('#network-enh-card') && !$('#network-enh-card').hidden), 1200);
     void loadNetworkEnh();
@@ -1976,10 +1987,10 @@
     });
     const search = $('#enh-net-search');
     if (search) {
-      search.addEventListener('input', debounce(() => { if (enh.panel === 'guard') void loadNetworkEnh({ silent: true }); }, 260));
+      search.addEventListener('input', debounce(() => { if (enh.panel === 'guard' || enh.panel === 'settings') void loadNetworkEnh({ silent: true }); }, 260));
     }
     ['#enh-net-risk', '#enh-net-sort'].forEach((selector) => {
-      $(selector)?.addEventListener('change', () => { if (enh.panel === 'guard') void loadNetworkEnh({ silent: true }); });
+      $(selector)?.addEventListener('change', () => { if (enh.panel === 'guard' || enh.panel === 'settings') void loadNetworkEnh({ silent: true }); });
     });
     const auto = $('#enh-net-auto');
     if (auto) {
@@ -2038,12 +2049,12 @@
         }
       });
     }
-    // 切换子标签到网络时确保有数据
+    // 切换设置页的主动防御子标签到网络/规则时确保有数据
     document.addEventListener('click', (event) => {
-      const tab = event.target.closest('[data-guard-tab]');
+      const tab = event.target.closest('[data-settings-guard-tab]');
       if (!tab) return;
-      if (tab.dataset.guardTab === 'network' && enh.panel === 'guard' && !enh.net.loaded) void loadNetworkEnh();
-      if (tab.dataset.guardTab === 'rules' && enh.panel === 'guard' && !enh.rules.loaded) void loadRuleStatsEnh(7);
+      if (tab.dataset.settingsGuardTab === 'network' && !enh.net.loaded) void loadNetworkEnh();
+      if (tab.dataset.settingsGuardTab === 'rules' && !enh.rules.loaded) void loadRuleStatsEnh(7);
     });
   }
 
@@ -2512,10 +2523,93 @@
     Bridge.openPanel(name);
   }
 
+  /* 原「高级防护中心」已迁入「设置 → 高级设置」折叠分组：跳到设置页并展开对应分组 */
+  function openSettingsAdvGroup(detailsId, focusId) {
+    Bridge.openWorkspace('settings');
+    const reveal = () => {
+      const group = document.getElementById(detailsId);
+      if (!group) return;
+      group.open = true;
+      const target = (focusId && document.getElementById(focusId)) || group;
+      if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    };
+    setTimeout(reveal, 260);
+  }
+
+  /* 命令面板里的「设置」分组条目不再手写：按设置页实际 DOM 的折叠分组与卡片生成，
+     分组标题、卡片归属或顺序调整后会自动跟随，不需要再同步维护静态文案。 */
+  const SETTINGS_GROUP_KEYWORDS = {
+    heuristic: '高启发 扫描范围', zeroday: '0日 自动化 攻击链', accel: 'NPU 推理加速',
+    memory: '内存 自适应 优化', oem: 'OEM 外部引擎', install: '软件安装 拦截',
+    driver: '驱动控制 驱动例外', exec: '程序执行控制', sensitive: '敏感数据 权限',
+    zerotrust: '零信任 勒索防护', logs: '智能安全日志 系统事件', pwdguard: '密码保护',
+    brute: '爆破防护', traffic: '流量内容 抓取', capture: '抓包工具', encrypted: '加密流量 后量子 证书',
+    web: 'Web 扫描 排除项', passwords: '密码管理器', identity: '身份泄漏监控',
+    cleaner: '隐私清理', extensions: '浏览器插件', i18n: '界面语言 多语言 language locale',
+  };
+
+  /* 例如设置页「程序与安装控制」折叠组生成的条目：title: '高级防护 · 程序与安装控制' */
+  function collectSettingsGroupCommands() {
+    const suite = window.DreamAVAdvancedSuite;
+    if (suite && typeof suite.build === 'function') {
+      try { suite.build(); } catch { /* 骨架构建失败时退回现有 DOM */ }
+    }
+    const view = document.querySelector('.panel-view[data-view="settings"]') || document;
+    const out = [];
+    view.querySelectorAll('details.settings-group').forEach((group) => {
+      if (!group.id) return;
+      const titleEl = group.querySelector('.settings-group-title-text');
+      const title = ((titleEl && titleEl.textContent) || '').trim();
+      if (!title) return;
+      const inAdv = Boolean(group.closest('#settings-adv-wrap'));
+      const cards = [];
+      const extra = [];
+      const own = (el) => {
+        const host = el.closest('details.settings-group');
+        return !host || host === group;
+      };
+      group.querySelectorAll('.enh-card-title, .card-title').forEach((el) => {
+        if (!own(el) || el.closest('.settings-guard-group')) return;
+        const label = (el.textContent || '').trim();
+        if (label && !cards.includes(label)) cards.push(label);
+      });
+      group.querySelectorAll('.enh-card-sub, .panel-note').forEach((el) => {
+        if (!own(el) || el.closest('.settings-guard-group')) return;
+        const sub = (el.textContent || '').trim();
+        if (sub) extra.push(sub);
+      });
+      group.querySelectorAll('.adv-card[data-domain]').forEach((el) => {
+        if (!own(el)) return;
+        const domain = el.dataset.domain || '';
+        const kw = SETTINGS_GROUP_KEYWORDS[domain] || domain;
+        if (kw) extra.push(kw);
+      });
+      if (title.includes('界面语言') || cards.some((c) => c.includes('界面语言'))) extra.push('language i18n locale 多语言');
+      const subtitle = cards.length ? `包含：${cards.join('、')}` : '展开查看相关设置';
+      const search = [title, ...cards, ...extra, inAdv ? '高级设置 高级防护中心' : '设置'].join(' ');
+      out.push({
+        group: '设置',
+        title: inAdv ? `高级防护 · ${title}` : title,
+        subtitle,
+        hint: inAdv ? `advanced 高级防护中心 ${title}` : `settings 设置 ${title}`,
+        search,
+        command: true,
+        run: () => openSettingsAdvGroup(group.id),
+      });
+    });
+    return out;
+  }
+
+  /* 命令列表顺序：入口 → （设置页实际分组）→ 页面 → 动作 */
+  function paletteCommands() {
+    const head = LOCAL_COMMANDS.filter((item) => item.group === '入口');
+    const tail = LOCAL_COMMANDS.filter((item) => item.group !== '入口');
+    return [...head, ...collectSettingsGroupCommands(), ...tail];
+  }
+
   const LOCAL_COMMANDS = [
     { group: '入口', title: '工具箱', subtitle: '常用工具、防护与隐私、深度分析', hint: 'toolbox 工具', run: () => Bridge.openWorkspace('toolbox') },
     { group: '入口', title: '设置与关于', subtitle: '界面模式、主题、AI 配置助手与关于', hint: 'settings 设置', run: () => Bridge.openWorkspace('settings') },
-    { group: '页面', title: '高级防护中心', subtitle: '安装拦截、系统控制、网络隐私与界面语言', hint: 'advanced 高级防护', run: () => gotoPanel('advanced') },
     { group: '页面', title: '安全体验中心', subtitle: '场景与效率、数据与隐私', hint: 'suite 安全体验', run: () => gotoPanel('suite') },
     { group: '页面', title: '威胁溯源', subtitle: '攻击链还原、案件处置状态与证据包', hint: 'trace', run: () => gotoPanel('trace') },
     { group: '页面', title: '主动防御 · 规则中心', subtitle: '规则管理、近 7 天命中统计与误报反馈', hint: 'rules', run: () => gotoGuardRule('', { clear: true }) },
@@ -2525,7 +2619,7 @@
     { group: '页面', title: '启动项 · 风险标签与批量启停', subtitle: '启动项风险评分、批量启用 / 禁用与扫描', hint: 'startup', run: () => gotoPanel('startup') },
     { group: '页面', title: '安全时间线 · 关键标记', subtitle: '事件摘要、仅看关键标记与备注', hint: 'timeline', run: () => gotoPanel('timeline') },
     { group: '页面', title: '报告 · 定时报告与配置备份', subtitle: '定时安全体检报告、周期对比、配置备份恢复', hint: 'reports', run: () => gotoPanel('reports') },
-    { group: '页面', title: '计划与历史', subtitle: '扫描计划、排除项与最近扫描历史', hint: 'schedule', run: () => gotoPanel('schedule') },
+    { group: '页面', title: '安全加固', subtitle: '只读巡检服务、Hosts、计划任务、启动项与系统加固面', hint: 'hardening 安全加固 加固 hosts', run: () => gotoPanel('hardening') },
     { group: '页面', title: '恶意网址库', subtitle: '本地网址库导入与公开源更新', hint: 'urls', run: () => gotoPanel('urls') },
     { group: '页面', title: '沙箱与 AI 助手', subtitle: '云镜 Pro、本地深入分析与 MCP', hint: 'sandbox', run: () => gotoPanel('sandbox') },
     { group: '页面', title: '日志中心 · 多源检索与导出', subtitle: '运行日志、安全日志、主动防御、扫描与操作审计的统一检索', hint: 'log', run: () => gotoPanel('log') },
@@ -2690,7 +2784,7 @@
   function runPaletteActive() {
     const item = palette.items[palette.active];
     if (!item) return;
-    if (LOCAL_COMMANDS.some((command) => command.title === item.title)) {
+    if (item.command || LOCAL_COMMANDS.some((command) => command.title === item.title)) {
       rememberPaletteCommand(item.title);
     }
     closePalette();
@@ -2701,7 +2795,8 @@
     const query = String(rawQuery || '').trim();
     const lower = query.toLowerCase();
     const seq = ++palette.seq;
-    const local = LOCAL_COMMANDS.filter((item) => !lower || `${item.title} ${item.subtitle} ${item.hint || ''}`.toLowerCase().includes(lower))
+    const local = paletteCommands()
+      .filter((item) => !lower || `${item.title} ${item.subtitle} ${item.hint || ''} ${item.search || ''}`.toLowerCase().includes(lower))
       .map((item) => ({ ...item, badge: item.group === '动作' ? '执行' : '跳转' }));
     if (!query) {
       const recent = readPaletteRecent();

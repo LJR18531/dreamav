@@ -721,6 +721,7 @@ mod imp {
                 window_ms: None,
                 cooldown_ms: None,
                 reason: None,
+                stabilized: None,
             };
             let single_bytes = encode_events(std::slice::from_ref(&change));
             let single: Value = serde_json::from_slice(&single_bytes).expect("single event json");
@@ -748,6 +749,7 @@ mod imp {
                 window_ms: Some(10_000),
                 cooldown_ms: Some(60_000),
                 reason: Some("ransomware_write_burst".to_string()),
+                stabilized: None,
             };
             let burst_json: Value =
                 serde_json::from_slice(&encode_events(std::slice::from_ref(&burst))).unwrap();

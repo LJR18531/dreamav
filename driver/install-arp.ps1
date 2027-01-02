@@ -6,7 +6,7 @@
   Development / test-only installer. Registers DreamAVArp.inf as an NDIS 6.30
   lightweight filter via netcfg (requires an elevated PowerShell, test signing
   enabled and a signed driver package under bin\x64\<Configuration>\DreamAVArpPackage).
-  An already-installed running DreamAVArp is left untouched. No boot
+   A mismatched installed or cached image blocks installation. No boot
   configuration is changed and no unrelated network component is removed.
 #>
 [CmdletBinding()]
@@ -42,11 +42,31 @@ foreach ($file in @($sys, $inf, $cat)) {
     }
 }
 
-$service = 'DreamAVArp'
-$existing = Get-Service -Name $service -ErrorAction SilentlyContinue
-if ($existing -and $existing.Status -eq 'Running') {
-    Write-Host 'DreamAVArp 已安装并处于 RUNNING 状态，跳过重复安装。'
+. (Join-Path $PSScriptRoot 'arp-package.ps1')
+$expectedHash = Assert-DreamAVArpPackage -Package $package -Configuration $Configuration -RequireSigned
+Assert-DreamAVArpStore -Repository (Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository') -ExpectedHash $expectedHash
+
+function Get-CheckedArpService {
+    $driver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='DreamAVArp'" -ErrorAction Stop
+    if ($driver) {
+        $image = ([string]$driver.PathName).Trim('"')
+        if (-not $image -or (Get-FileHash -LiteralPath $image -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expectedHash) {
+            throw 'DreamAVArp 已注册的镜像与选定驱动包不符，拒绝继续。'
+        }
+    }
+    return $driver
+}
+
+$existing = Get-CheckedArpService
+if ($existing -and $existing.State -eq 'Running') {
+    if ((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid') {
+        throw '现有 ARP 驱动包目录签名无效；拒绝将旧服务视为已验证。'
+    }
+    Write-Host 'DreamAVArp 服务镜像与选定包一致且处于 RUNNING 状态，跳过重复安装。'
     exit 0
+}
+if ($existing) {
+    throw 'DreamAVArp 服务已存在但未运行；请先核查上次安装及网络绑定，拒绝自动重启。'
 }
 
 $secureBoot = $null
@@ -92,9 +112,13 @@ if ((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid') {
     throw 'DreamAVArp 驱动目录签名无效；未安装。请使用带 -TrustTestCertificate 的测试安装或提供正式签名包。'
 }
 
+$checkedHash = Assert-DreamAVArpPackage -Package $package -Configuration $Configuration -RequireSigned
+if ($checkedHash -ne $expectedHash) { throw 'ARP 镜像在检查期间发生变化。' }
+Assert-DreamAVArpStore -Repository (Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository') -ExpectedHash $expectedHash
+if (Get-CheckedArpService) { throw 'ARP 服务在检查期间发生变化；拒绝继续。' }
 $netcfg = Join-Path $env:SystemRoot 'System32\netcfg.exe'
 Write-Host '通过 netcfg 安装 DreamAVArp NDIS 轻量筛选器（组件 ID：DreamAVArp）'
-& $netcfg -l $inf -c p -i DreamAVArp | Out-Host
+& $netcfg -l $inf -c s -i DreamAVArp | Out-Host
 $installCode = $LASTEXITCODE
 if ($installCode -ne 0) {
     throw "netcfg 安装 DreamAVArp 轻量筛选器失败：退出码 $installCode"
@@ -102,18 +126,14 @@ if ($installCode -ne 0) {
 
 $deadline = (Get-Date).AddSeconds(10)
 do {
-    $installed = Get-Service -Name $service -ErrorAction SilentlyContinue
-    if ($installed -and $installed.Status -eq 'Running') { break }
-    if ($installed -and $installed.Status -eq 'Stopped') {
-        try { Start-Service -Name $service -ErrorAction SilentlyContinue } catch { }
-    }
+    $installed = Get-CheckedArpService
+    if ($installed -and $installed.State -eq 'Running') { break }
     Start-Sleep -Milliseconds 500
 } while ((Get-Date) -lt $deadline)
-$installed = Get-Service -Name $service -ErrorAction SilentlyContinue
 if (-not $installed) {
     throw '未找到 DreamAVArp 服务；请检查 netcfg 安装输出与 INF 安装日志。'
 }
-if ($installed.Status -ne 'Running') {
-    throw "DreamAVArp 服务当前状态为 $($installed.Status)，未进入 RUNNING；请检查驱动程序签名与网络绑定。"
+if ($installed.State -ne 'Running') {
+    throw "DreamAVArp 服务当前状态为 $($installed.State)，未进入 RUNNING；不会反复启动，请检查签名与网络绑定。"
 }
 Write-Host 'DreamAVArp 已安装并运行；请用合作加载器 drivers.invoke(arp, status) 核对版本与配置。'

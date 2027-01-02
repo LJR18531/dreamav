@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from collections.abc import Callable
@@ -237,6 +238,7 @@ _LATERAL_SIGNALS = frozenset({
 })
 _NETWORK_OUTBOUND_BLOCK = frozenset({
     "network:network.wfp_outbound_blocked",
+    "network:network.wfp_http_exploit_blocked",
 })
 _NETWORK_EGRESS_VELOCITY = frozenset({
     "network:network.wfp_egress_velocity",
@@ -357,6 +359,12 @@ SCENARIO_RULES: tuple[ScenarioRule, ...] = (
         description="DreamAVWfp 出站端口扫描守卫发现进程在窗口内探测过多远端主机或端口并告警/刹车后，短时间内出现恶意文件、AMSI 命中或高危脚本落地",
     ),
 )
+
+
+_IP_SCENARIO_SIGNALS = frozenset(sid for rule in SCENARIO_RULES if rule.scope == "ip"
+                                 for stage in rule.stages for sid in stage)
+_OTHER_SCENARIO_SIGNALS = frozenset(sid for rule in SCENARIO_RULES if rule.scope != "ip"
+                                    for stage in rule.stages for sid in stage)
 
 
 def _stage(operation: str) -> str:
@@ -683,6 +691,23 @@ class BehaviorCorrelator:
             }
             channel_norm = str(channel or "").strip().lower()
             signal_norm = str(signal or "").strip()
+            sid = f"{channel_norm}:{signal_norm}"
+            if sid in _IP_SCENARIO_SIGNALS:
+                remote_text = str(remote or _extra.get("remote_address") or _extra.get("remote_ip") or "").strip()
+                try:
+                    address = ipaddress.ip_address(remote_text)
+                    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+                        address = address.ipv4_mapped
+                    if address.is_unspecified or address.is_multicast:
+                        raise ValueError("not a source address")
+                except ValueError:
+                    # Never join unknown peers under one global wildcard. For
+                    # signals also used by non-IP scenarios retain those stages.
+                    if sid not in _OTHER_SCENARIO_SIGNALS:
+                        return False
+                    payload["remote"] = ""
+                    return self._observe_signal(channel_norm, signal_norm, payload)
+                payload["remote"] = str(address)
             if self._rust_handle is not None and channel_norm and signal_norm:
                 handle = self._rust_handle
                 try:
@@ -919,7 +944,7 @@ class BehaviorCorrelator:
     @staticmethod
     def _scenario_scope(rule: ScenarioRule, payload: dict[str, Any]) -> str:
         if rule.scope == "ip":
-            return str(payload.get("remote") or "").strip().lower() or "*"
+            return str(payload.get("remote") or "").strip().lower()
         if rule.scope == "path":
             return str(payload.get("path") or "").strip().lower() or "*"
         return "*"
@@ -988,6 +1013,8 @@ class BehaviorCorrelator:
             if not any(sid in stage for stage in rule.stages):
                 continue
             scope_key = self._scenario_scope(rule, payload)
+            if not scope_key:
+                continue
             key = (rule.rule_id, scope_key)
             state = self._scenarios.get(key)
             if state is None:

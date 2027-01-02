@@ -335,6 +335,11 @@ struct ThreadFreezer {
             resume_fn = nullptr;
             return;
         }
+        // Reserve before suspending any thread. Allocating from the CRT heap
+        // while another thread is frozen mid-allocation can corrupt or deadlock
+        // the process heap; push_back below must never grow the vector after
+        // the first thread has been suspended (max 512 entries enforced).
+        threads.reserve(512);
         const DWORD process_id = GetCurrentProcessId();
         const DWORD current_thread = GetCurrentThreadId();
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);

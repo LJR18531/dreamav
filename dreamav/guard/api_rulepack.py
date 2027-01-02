@@ -18,13 +18,15 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
 import threading
 import time
 from typing import Any
 
+from ..command_context import command_evidence
 from ..partner.engine import match_condition
 
-API_RULEPACK_VERSION = "1.4.0"
+API_RULEPACK_VERSION = "1.8.0"
 API_RULEPACK_NAMESPACE = "dreamav.api"
 
 _SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -729,13 +731,13 @@ _add("cmd_ps_disable_security", "PowerShell 禁用安全服务", "critical", "bl
      _all(_regex(_COMMAND_LINE, r"(?i)(set-service|sc\.exe\s+config)\b"),
           _regex(_COMMAND_LINE, r"(?i)(windefend|sense|wscsvc|securityhealthservice|mpssvc|bfe|"
                               r"dreamav\w*|mpdefendercoreservice|nissrv)"),
-          _contains(_COMMAND_LINE, "disabled")),
+          _regex(_COMMAND_LINE, r'''(?i)(?:-startuptype\s+|\bstart=\s*)["']?disabled\b''')),
      "PowerShell Set-Service/sc config 将安全或 DreamAV 服务启动类型设为禁用。", 96.0,
      operation="process_create")
 _add("cmd_mp_preference_disable", "关闭 Defender 实时监控偏好", "critical", "block",
      "defense_evasion", ["T1562.001"],
-     _regex(_COMMAND_LINE, r"(?i)(set-mppreference|add-mppreference)[^\r\n]*"
-                           r"disablerealtimemonitoring[^\r\n]*(\$true|1|true)"),
+     _regex(_COMMAND_LINE, r"(?i)\b(set-mppreference|add-mppreference)\b[^;|\r\n]*"
+                            r'''-disablerealtimemonitoring(?:\s+|:\s*)["']?(?:\$?true|1)\b'''),
      "PowerShell Set-MpPreference 关闭实时监控。", 95.0, operation="process_create")
 _add("cmd_lsass_dump", "命令行转储 lsass 凭据", "critical", "block",
      "credential_access", ["T1003.001"],
@@ -838,6 +840,20 @@ _add("service_config_security_service", "修改安全服务配置", "critical", 
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方修改安全服务（如 Defender/防火墙/安全中心）的配置。", 95.0,
      operation="service")
+_add("service_config_trustedinstaller", "修改 TrustedInstaller 服务配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "config"),
+          _leaf(_SERVICE_NAME, "iequals", "trustedinstaller"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 TrustedInstaller 服务配置，疑似借 Windows Modules Installer 高权限执行载荷或恢复被停用服务。", 96.0,
+     operation="service")
+_add("service_start_trustedinstaller_suspicious", "可疑目录进程启动 TrustedInstaller 服务", "high", "block",
+     "privilege_escalation", ["T1134.002", "T1543.003"],
+     _all(_eq(_SERVICE_ACTION, "start"),
+          _leaf(_SERVICE_NAME, "iequals", "trustedinstaller"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程启动 TrustedInstaller 服务，疑似借其高权限身份执行父进程伪造或载荷。", 93.0,
+     operation="service")
 _add("service_config_dreamav", "修改 DreamAV 服务配置", "critical", "block",
      "defense_tamper", ["T1562.001"],
      _all(_eq(_SERVICE_ACTION, "config"), _contains(_SERVICE_NAME, "dreamav"),
@@ -922,6 +938,17 @@ _REG = "object.registry_path"
 _REG_VAL = "object.value_name"
 _REG_DATA = "object.value_data"
 _REG_TARGET = "object.registry_target"
+
+
+def _policy_bit(enabled: bool) -> dict[str, Any]:
+    """Match the whole DWORD (including zero-padded hex), not a substring."""
+    pattern = r"(?i)^\s*(?:true|(?:0x)?0*1)\s*$" if enabled else r"(?i)^\s*(?:false|(?:0x)?0+)\s*$"
+    return _any(_regex(_REG_DATA, pattern), _eq(_REG_DATA, int(enabled)), _eq(_REG_DATA, enabled))
+
+
+def _service_key(name: str) -> dict[str, Any]:
+    return _regex(_REG, rf"(?i)\\services\\{re.escape(name)}(?:\\|$)")
+
 
 _AUTORUN_SUBKEYS = (
     r"\currentversion\run",
@@ -1066,7 +1093,7 @@ _add("reg_policies_explorer_run", "写入策略启动项", "high", "block",
 _add("reg_uac_disable_lua", "关闭 UAC EnableLUA", "critical", "block",
      "privilege_escalation", ["T1548.002", "T1562.001"],
      _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\policies\system"),
-          _leaf(_REG_VAL, "iequals", "enablelua"), _eq(_REG_DATA, "0"),
+          _leaf(_REG_VAL, "iequals", "enablelua"), _policy_bit(False),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方将 EnableLUA 设为 0，关闭用户账户控制。", 95.0, operation="registry_set")
 _add("reg_uac_consent_prompt", "修改 UAC 提示策略", "high", "alert",
@@ -1094,36 +1121,38 @@ _add("reg_uac_bypass_exefile", "写入 exefile UAC 绕过项", "critical", "bloc
 _add("reg_wdigest_logon", "开启 WDigest 明文凭据缓存", "critical", "block",
      "credential_access", ["T1003.001"],
      _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\wdigest"),
-          _leaf(_REG_VAL, "iequals", "uselogoncredential"), _eq(_REG_DATA, "1"),
+          _leaf(_REG_VAL, "iequals", "uselogoncredential"), _policy_bit(True),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方将 WDigest UseLogonCredential 设为 1，恢复明文凭据缓存。", 94.0,
      operation="registry_set")
 _add("reg_defender_disable", "关闭 Windows Defender 防护项", "critical", "block",
      "defense_evasion", ["T1562.001"],
-     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\windows defender"),
+     _all(_eq("api.operation", "registry_set"), _regex(_REG, r"(?i)\\windows defender(?:\\|$)"),
           _any(*[_leaf(_REG_VAL, "iequals", name) for name in (
               "disableantispyware", "disableantivirus", "disablerealtimemonitoring",
               "disablescriptscanning", "disableioavprotection", "disablebehaviormonitoring")]),
-          _NOT_KERNEL_OWNED_CALLER),
+          _policy_bit(True), _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方修改 Windows Defender 禁用策略值。", 94.0, operation="registry_set")
 _add("reg_defender_policy_disable", "修改 Defender 策略禁用实时保护", "critical", "block",
      "defense_evasion", ["T1562.001"],
      _all(_eq("api.operation", "registry_set"),
-          _contains(_REG, r"\windows defender\real-time protection"),
-          _leaf(_REG_VAL, "iequals", "disablerealtimemonitoring"), _eq(_REG_DATA, "1"),
+          _regex(_REG, r"(?i)\\windows defender\\real-time protection(?:\\|$)"),
+          _leaf(_REG_VAL, "iequals", "disablerealtimemonitoring"), _policy_bit(True),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方通过策略键关闭 Defender 实时保护。", 94.0, operation="registry_set")
 _add("reg_firewall_disable", "关闭 Windows 防火墙", "high", "block",
      "defense_evasion", ["T1562.004"],
-     _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\sharedaccess\parameters\firewallpolicy"),
-          _any(*[_leaf(_REG_VAL, "iequals", name) for name in (
-              "enablefirewall", "disablefirewall", "enablefirewallgroup")]),
-          _contains(_REG_DATA, "0"), _NOT_KERNEL_OWNED_CALLER),
-     "非受信目录调用方修改防火墙策略值为 0（关闭防火墙）。", 91.0, operation="registry_set")
+     _all(_eq("api.operation", "registry_set"),
+          _regex(_REG, r"(?i)\\(?:sharedaccess\\parameters\\firewallpolicy|policies\\microsoft\\windowsfirewall)(?:\\|$)"),
+          _any(_all(_regex(_REG_VAL, r"(?i)^enablefirewall(?:group)?$"), _policy_bit(False)),
+               _all(_leaf(_REG_VAL, "iequals", "disablefirewall"), _policy_bit(True))),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改启用或禁用策略，关闭防火墙。", 91.0, operation="registry_set")
 _add("reg_smartscreen_disable", "关闭 SmartScreen", "high", "alert",
      "defense_evasion", ["T1562.001"],
      _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\smartscreen"),
-          _any(_leaf(_REG_VAL, "iequals", "enablesmartscreen"), _leaf(_REG_VAL, "iequals", "disable")),
+          _any(_all(_leaf(_REG_VAL, "iequals", "enablesmartscreen"), _policy_bit(False)),
+               _all(_leaf(_REG_VAL, "iequals", "disable"), _policy_bit(True))),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方修改 SmartScreen 启用状态。", 84.0, operation="registry_set")
 _add("reg_run_policy_disable", "修改运行策略项", "high", "alert",
@@ -1140,10 +1169,47 @@ _add("reg_run_policy_disable", "修改运行策略项", "high", "alert",
 for _svc in _SECURITY_SERVICE_NAMES:
     _add(f"reg_security_service_{_svc}", f"修改安全服务注册表项（{_svc}）", "critical", "block",
          "defense_tamper", ["T1562.001"],
-         _all(_eq("api.operation", "registry_set"), _contains(_REG, f"\\services\\{_svc}"),
+         _all(_eq("api.operation", "registry_set"), _service_key(_svc),
               _NOT_KERNEL_OWNED_CALLER),
          f"非受信目录调用方写入安全服务 {_svc} 的注册表配置，疑似禁用或劫持安全防护。", 95.0,
          operation="registry_set")
+_add("reg_trustedinstaller_service_tamper", "修改 TrustedInstaller 服务注册表配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq("api.operation", "registry_set"),
+          _contains(_REG, r"\services\trustedinstaller"),
+          _any(_leaf(_REG_VAL, "iequals", "Start"), _leaf(_REG_VAL, "iequals", "ImagePath")),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 TrustedInstaller 服务的 Start/ImagePath，疑似借其高权限身份执行载荷。", 96.0,
+     operation="registry_set")
+_add("reg_trustedinstaller_service_delete", "删除 TrustedInstaller 服务注册表配置", "critical", "block",
+     "defense_tamper", ["T1562.001", "T1543.003"],
+     _all(_eq("api.operation", "registry_delete"),
+          _contains(_REG, r"\services\trustedinstaller"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方删除 TrustedInstaller 服务注册表项或值，疑似破坏或重配服务配置。", 95.0,
+     operation="registry_delete")
+_FIRMWARE_VAR = "object.value_name"
+_FIRMWARE_SENSITIVE_RE = (
+    r"(?i)^(secureboot|pk|kek|db|dbx|bootorder|bootnext|bootcurrent|"
+    r"boot[0-9a-f]{4}|setupmode|custommode|auditmode|deployedmode|osindications)$"
+)
+_add("firmware_secure_boot_tamper", "可疑进程篡改 UEFI 安全启动/启动变量", "critical", "block",
+     "defense_tamper", ["T1542.001", "T1562.001"],
+     _all(_eq("api.operation", "firmware_set"),
+          _regex(_FIRMWARE_VAR, _FIRMWARE_SENSITIVE_RE),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非受信目录调用方修改 UEFI 安全启动信任链（PK/KEK/db/dbx/SecureBoot）或启动顺序/启动项固件变量。", 96.0,
+     operation="firmware_set")
+_add("firmware_env_write_suspicious", "可疑目录进程写入 UEFI 固件变量", "high", "block",
+     "defense_tamper", ["T1542.001"],
+     _all(_eq("api.operation", "firmware_set"), _SENSITIVE_CALLER),
+     "可疑目录进程调用 SetFirmwareEnvironmentVariable 修改 UEFI 固件变量，可能劫持持久化启动或篡改固件配置。", 92.0,
+     operation="firmware_set")
+_add("firmware_env_write", "进程修改 UEFI 固件变量", "medium", "alert",
+     "defense_tamper", ["T1542.001"],
+     _eq("api.operation", "firmware_set"),
+     "进程调用固件环境变量 API 写入 UEFI 变量；正常固件/系统更新也会使用，作为引导链篡改观测。", 72.0,
+     operation="firmware_set")
 _add("reg_dreamav_set", "修改 DreamAV 注册表", "critical", "block",
      "defense_tamper", ["T1562.001", "T1112"],
      _all(_eq("api.operation", "registry_set"),
@@ -1159,8 +1225,8 @@ _add("reg_dreamav_delete", "删除 DreamAV 注册表", "critical", "block",
      "外部调用方删除 DreamAV 自身注册表键。", 99.0, operation="registry_delete")
 _add("reg_security_service_delete", "删除安全服务注册表项", "critical", "block",
      "defense_tamper", ["T1562.001"],
-     _all(_eq("api.operation", "registry_delete"), _contains(_REG, r"\services\\"),
-          _any(*[_contains(_REG, f"\\services\\{name}") for name in _SECURITY_SERVICE_NAMES]),
+     _all(_eq("api.operation", "registry_delete"),
+          _any(*[_service_key(name) for name in _SECURITY_SERVICE_NAMES]),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方删除安全服务注册表项，可能使安全服务无法启动或卸载。", 95.0,
      operation="registry_delete")
@@ -1435,15 +1501,66 @@ _add("device_volume_read_suspicious", "可疑目录进程读取原始卷设备",
      "discovery", ["T1006"],
      _all(_eq("api.operation", "device_open"), _path(_FILE, r"*\Volume*"), _SENSITIVE_CALLER),
      "可疑目录进程打开原始卷设备读取扇区。", 86.0, operation="device_open")
+_RAW_VOLUME_DRIVE_REGEX = r"(?i)^(\\\\\.\\|\\\\\?\\|\\\?\?\\|\\device\\)[a-z]:$"
+_add("device_rawvolume_drive_write", "以写权限打开盘符原始卷设备", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_open"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _mask("object.desired_access", _HIGH_DEVICE_ACCESS), _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程以写权限打开 \\\\.\\C: 这类盘符原始卷设备，疑似绕过文件系统直接破坏卷数据。",
+     97.0, operation="device_open")
+_add("device_rawvolume_drive_read_suspicious", "可疑目录进程读取盘符原始卷", "high", "alert",
+     "discovery", ["T1006"],
+     _all(_eq("api.operation", "device_open"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _SENSITIVE_CALLER),
+     "可疑目录进程打开 \\\\.\\C: 这类盘符原始卷设备读取磁盘布局。", 86.0, operation="device_open")
+_add("device_rawvolume_drive_write_data", "直接向盘符原始卷设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 \\\\.\\C: 这类盘符原始卷设备直接写入数据，疑似覆盖卷引导扇区或破坏文件系统。",
+     98.0, operation="device_write")
+_add("device_rawdisk_write_data", "直接向原始磁盘设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _any_path(_FILE, _RAW_DISK_PATTERNS),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 PhysicalDrive/Harddisk 设备直接写入数据，疑似覆盖 MBR/GPT 或擦除磁盘。",
+     98.0, operation="device_write")
+_add("device_volume_write_data", "直接向原始卷设备写入数据", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "device_write"), _path(_FILE, r"*\Volume*"),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程通过 WriteFile/NtWriteFile 向 Volume 设备直接写入数据，疑似绕过文件系统破坏卷内容。",
+     96.0, operation="device_write")
+_add("device_vss_write_data", "向卷影副本设备直接写入数据", "critical", "block",
+     "impact", ["T1490"],
+     _all(_eq("api.operation", "device_write"), _any_path(_FILE, _VSS_PATTERNS)),
+     "进程通过 WriteFile/NtWriteFile 向 VolumeShadowCopy 设备直接写入数据，疑似破坏卷影副本。",
+     96.0, operation="device_write")
+_add("section_rawdisk_write", "为原始磁盘/卷设备创建可写内存映射", "critical", "block",
+     "impact", ["T1562.001", "T1485"],
+     _all(_eq("api.operation", "section"), _eq("api.protection_writable", True),
+          _any(_any_path(_FILE, _RAW_DISK_PATTERNS),
+               _path(_FILE, r"*\Volume*"),
+               _regex(_FILE, _RAW_VOLUME_DRIVE_REGEX)),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非系统/Program Files 进程为原始磁盘、卷或盘符设备创建可写内存映射，疑似绕过 WriteFile 直接改写分区表、引导扇区或卷数据。",
+     98.0, operation="section")
 
 _DESTRUCTIVE_IOCTLS = {
-    "disk_write_data": 0x00070004,
-    "set_partition_info": 0x00070048,
-    "set_drive_layout": 0x00070054,
+    # Values must match Windows SDK ntdddisk.h CTL_CODE definitions:
+    # CTL_CODE(IOCTL_DISK_BASE=7, function, METHOD_BUFFERED=0, FILE_READ_ACCESS|FILE_WRITE_ACCESS=3)
+    "set_partition_info": 0x0007C008,
+    "set_drive_layout": 0x0007C010,
     "format_tracks": 0x0007C018,
     "format_tracks_ex": 0x0007C02C,
+    "set_partition_info_ex": 0x0007C04C,
+    "set_drive_layout_ex": 0x0007C054,
     "create_disk": 0x0007C058,
-    "delete_drive_layout": 0x0007C080,
+    "delete_drive_layout": 0x0007C100,
+    "format_drive": 0x0007C3CC,
+    # winioctl.h FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME (FILE_DEVICE_FILE_SYSTEM=9)
+    "lock_volume": 0x00090018,
+    "dismount_volume": 0x00090020,
 }
 for _name, _code in _DESTRUCTIVE_IOCTLS.items():
     _add(f"ioctl_{_name}_untrusted", f"非受信进程发送破坏性磁盘控制码（{_name}）", "critical", "block",
@@ -1511,6 +1628,64 @@ for _dll in _SIDELOAD_DLLS:
               _any_path(_MODULE, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
          f"从临时/公共/下载/回收站目录加载高价值 DLL {_dll}，疑似 DLL 侧加载。", 88.0,
          operation="module_load")
+
+# ---- DLL 搜索路径劫持（T1574.001/T1574.002）--------------------------------
+_DLL_SEARCH_PATH_APIS = ["SetDllDirectoryA", "SetDllDirectoryW", "AddDllDirectory"]
+_add("dll_search_path_risky_dir", "将 DLL 搜索目录设为临时/公共/下载/回收站或网络路径",
+     "critical", "block", "persistence", ["T1574.001", "T1574.002"],
+     _all(_eq("api.operation", "module_load"), _in("api.name", _DLL_SEARCH_PATH_APIS),
+          _any(_any_path(_MODULE, _SUSPICIOUS_TARGET_PATTERNS),
+               _regex(_MODULE, r"(?i)^\\\\"))),
+     "调用 SetDllDirectory/AddDllDirectory 把 DLL 搜索目录指向临时/公共/下载/回收站或 UNC 网络路径，疑似 DLL 搜索顺序劫持。",
+     94.0, operation="module_load")
+_add("dll_search_path_relative", "将 DLL 搜索目录设为相对或上级遍历路径", "high", "alert",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "module_load"), _in("api.name", _DLL_SEARCH_PATH_APIS),
+          _regex(_MODULE, r"(?i)^(\.\\|\.\.\\|[a-z]:[^\\])")),
+     "调用 SetDllDirectory/AddDllDirectory 把 DLL 搜索目录设为相对路径、上级目录遍历或盘符相对路径，篡改 DLL 搜索顺序。",
+     86.0, operation="module_load")
+
+# ---- DLL 模块删除/移动与硬链接/符号链接植入（T1574.001）--------------------
+_SYSTEM_DLL_PATH_REGEX = r"(?i)^.*\\windows\\(system32|syswow64|winsxs)\\.*\.(dll|ocx|cpl)$"
+_PROGRAM_DLL_PATH_REGEX = r"(?i)^.*\\program files( \(x86\))?\\.*\.(dll|ocx|cpl)$"
+_DLL_LINK_APIS = ["CreateHardLinkA", "CreateHardLinkW",
+                  "CreateSymbolicLinkA", "CreateSymbolicLinkW"]
+_add("delete_system_dll_module", "删除系统目录 DLL 模块", "critical", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_delete"), _regex(_FILE, _SYSTEM_DLL_PATH_REGEX),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非 Windows/Program Files 进程删除 System32/SysWOW64/WinSxS 中的 DLL/OCX/CPL 模块，疑似为同名恶意模块让位实施 DLL 劫持。",
+     95.0, operation="file_delete")
+_add("move_system_dll_module", "移动或重命名系统目录 DLL 模块", "critical", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_move"), _regex(_FILE, _SYSTEM_DLL_PATH_REGEX),
+          _NOT_KERNEL_OWNED_CALLER),
+     "非 Windows/Program Files 进程移动或重命名 System32/SysWOW64/WinSxS 中的 DLL 模块，疑似为 DLL 劫持清理/替换文件。",
+     95.0, operation="file_move")
+_add("delete_program_dll_module", "可疑进程删除程序目录 DLL 模块", "high", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_delete"), _regex(_FILE, _PROGRAM_DLL_PATH_REGEX),
+          _SENSITIVE_CALLER),
+     "来自临时/公共/下载/AppData 目录的进程删除 Program Files 下的 DLL/OCX/CPL 模块，疑似为 DLL 侧加载让位。",
+     90.0, operation="file_delete")
+_add("move_program_dll_module", "可疑进程移动或重命名程序目录 DLL 模块", "high", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_move"), _regex(_FILE, _PROGRAM_DLL_PATH_REGEX),
+          _SENSITIVE_CALLER),
+     "来自临时/公共/下载/AppData 目录的进程移动或重命名 Program Files 下的 DLL 模块，疑似实施 DLL 侧加载/劫持。",
+     90.0, operation="file_move")
+_add("link_dll_into_system_dir", "通过硬链接/符号链接向系统目录植入 DLL", "critical", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_write"), _in("api.name", _DLL_LINK_APIS),
+          _regex(_FILE, _SYSTEM_DLL_PATH_REGEX), _NOT_KERNEL_OWNED_CALLER),
+     "非 Windows/Program Files 进程调用 CreateHardLink/CreateSymbolicLink 在系统目录创建 DLL/OCX/CPL 链接，疑似 DLL 植入/劫持。",
+     96.0, operation="file_write")
+_add("link_dll_into_program_dir", "可疑进程通过链接向程序目录植入 DLL", "high", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "file_write"), _in("api.name", _DLL_LINK_APIS),
+          _regex(_FILE, _PROGRAM_DLL_PATH_REGEX), _SENSITIVE_CALLER),
+     "来自临时/公共/下载/AppData 目录的进程通过硬链接/符号链接在 Program Files 创建 DLL 模块链接，疑似 DLL 侧加载植入。",
+     91.0, operation="file_write")
 
 
 # ===========================================================================
@@ -2260,7 +2435,7 @@ _add("reg_safeboot_modify", "修改安全模式启动配置", "high", "alert",
 _add("reg_windows_update_disable", "关闭 Windows 自动更新策略", "medium", "alert",
      "defense_evasion", ["T1562.001"],
      _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\windowsupdate\au"),
-          _leaf(_REG_VAL, "iequals", "noautoupdate"), _eq(_REG_DATA, "1"),
+          _leaf(_REG_VAL, "iequals", "noautoupdate"), _policy_bit(True),
           _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方将 Windows Update AU\\NoAutoUpdate 设为 1，可能阻止补丁更新。", 82.0,
      operation="registry_set")
@@ -2269,7 +2444,7 @@ _add("reg_lsa_audit_disable", "修改 LSA 审核策略", "medium", "alert",
      _all(_eq("api.operation", "registry_set"), _contains(_REG, r"\control\lsa"),
           _any(*[_leaf(_REG_VAL, "iequals", name) for name in (
               "auditbaseobjects", "scenoapplylegacyauditpolicy")]),
-          _eq(_REG_DATA, "0"), _NOT_KERNEL_OWNED_CALLER),
+          _policy_bit(False), _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方关闭 LSA 对象审核或旧版审核策略。", 82.0, operation="registry_set")
 _add("reg_delete_defender_key", "删除 Windows Defender 注册表键", "high", "block",
      "defense_tamper", ["T1562.001", "T1112"],
@@ -2571,9 +2746,26 @@ _add("module_load_browser_office_suspicious", "浏览器/办公进程从可疑�
      operation="module_load")
 
 # ---- 10.9 文件/启动配置补充 ------------------------------------------------
-_BCD_STORE_PATTERNS = (r"*\Boot\BCD", r"*\EFI\Microsoft\Boot\BCD")
-_EFI_LOADER_PATTERNS = (r"*\EFI\Microsoft\Boot\bootmgfw.efi", r"*\EFI\Microsoft\Boot\bootmgr.efi")
-_WINRE_PATTERNS = (r"*\Recovery\WindowsRE\WinRE.wim", r"*\Windows\System32\Recovery\WinRE.wim")
+_BCD_STORE_FILES = {
+    "bios": r"*\Boot\BCD",
+    "efi": r"*\EFI\Microsoft\Boot\BCD",
+}
+_BCD_STORE_PATTERNS = tuple(_BCD_STORE_FILES.values())
+_EFI_LOADER_FILES = {
+    "bootmgfw": r"*\EFI\Microsoft\Boot\bootmgfw.efi",
+    "bootmgr_efi": r"*\EFI\Microsoft\Boot\bootmgr.efi",
+    "bootx64": r"*\EFI\Boot\bootx64.efi",
+    "bootia32": r"*\EFI\Boot\bootia32.efi",
+    "bootaa64": r"*\EFI\Boot\bootaa64.efi",
+    "bootarm64": r"*\EFI\Boot\bootarm64.efi",
+    "bootriscv64": r"*\EFI\Boot\bootriscv64.efi",
+}
+_EFI_LOADER_PATTERNS = tuple(_EFI_LOADER_FILES.values())
+_WINRE_FILES = {
+    "recovery": r"*\Recovery\WindowsRE\WinRE.wim",
+    "system32": r"*\Windows\System32\Recovery\WinRE.wim",
+}
+_WINRE_PATTERNS = tuple(_WINRE_FILES.values())
 _add("delete_bcd_store", "删除启动配置数据存储 BCD", "critical", "block",
      "impact", ["T1490", "T1562.001"],
      _all(_eq("api.operation", "file_delete"), _any_path(_FILE, _BCD_STORE_PATTERNS)),
@@ -2597,6 +2789,34 @@ _add("move_system32_to_public", "将 System32 文件移动到可疑目录", "hig
           _any_path(_FILE_TARGET, _SUSPICIOUS_TARGET_PATTERNS), _NOT_KERNEL_OWNED_CALLER),
      "非受信目录调用方将 System32 文件移动到临时/公共/下载/回收站目录。", 89.0,
      operation="file_move")
+
+# ---- 10.10 启动链路写入覆盖（UEFI 引导器 / BCD / 内核 / WinRE） ---------------
+_file_rules("write_boot_kernel", "覆盖启动/内核文件", "file_write", _BOOT_KERNEL_FILES,
+            "impact", ["T1485", "T1562.001"],
+            "非受信目录调用方以写权限打开 Windows 启动管理器、内核或启动加载文件，覆盖后可能导致系统无法启动。", 98.0)
+_file_rules("write_efi_bootloader", "覆盖 UEFI 启动加载器", "file_write", _EFI_LOADER_FILES,
+            "impact", ["T1485", "T1542"],
+            "非受信目录调用方写入 UEFI 启动分区 bootmgfw.efi/bootx64.efi 等启动加载器，疑似引导破坏。", 98.0)
+_file_rules("write_bcd_store", "覆盖启动配置数据库 BCD", "file_write", _BCD_STORE_FILES,
+            "impact", ["T1485", "T1490"],
+            "非受信目录调用方写入 BIOS/UEFI 启动配置数据库 BCD，可能导致系统无法引导。", 96.0)
+_file_rules("write_winre_image", "覆盖 Windows 恢复环境映像", "file_write", _WINRE_FILES,
+            "impact", ["T1490"],
+            "非受信目录调用方写入 WinRE.wim 恢复环境映像，可能破坏系统恢复能力。", 94.0)
+for _name, _pattern in _EFI_LOADER_FILES.items():
+    _add(f"move_to_efi_bootloader_{_name}", f"移动文件覆盖 UEFI 启动加载器（{_name}）",
+         "critical", "block", "impact", ["T1485", "T1542"],
+         _all(_eq("api.operation", "file_move"), _path(_FILE_TARGET, _pattern),
+              _NOT_KERNEL_OWNED_CALLER),
+         f"非受信目录调用方将文件移动到 UEFI 启动加载器位置 {_name}.efi，疑似覆盖引导文件。",
+         97.0, operation="file_move")
+for _name, _pattern in _BCD_STORE_FILES.items():
+    _add(f"move_to_bcd_store_{_name}", f"移动文件覆盖启动配置数据库 BCD（{_name}）",
+         "critical", "block", "impact", ["T1485", "T1490"],
+         _all(_eq("api.operation", "file_move"), _path(_FILE_TARGET, _pattern),
+              _NOT_KERNEL_OWNED_CALLER),
+         f"非受信目录调用方将文件移动到 BCD 存储位置（{_name}），疑似覆盖启动配置。",
+         96.0, operation="file_move")
 _add("move_driver_out_of_system32", "将驱动文件移出 drivers 目录", "high", "alert",
      "impact", ["T1036", "T1562.001"],
      _all(_eq("api.operation", "file_move"), _path(_FILE, r"*\Windows\System32\drivers\*.sys"),
@@ -2859,6 +3079,53 @@ _add("cmd_diskpart_script_suspicious", "diskpart 执行可疑目录脚本", "hig
           _regex(_COMMAND_LINE, r"(?i)(\\users\\public\\|\\downloads\\|\$recycle\.bin\\|\\\\|\\temp\\|\\appdata\\)")),
      "diskpart 通过 /s 执行来自公共/下载/临时/AppData/回收站或 UNC 路径的脚本。", 90.0,
      operation="process_create")
+_DISKPART_INLINE_WIPE = (
+    r"(?i)(?:\bdiskpart(?:\.exe)?\b[^\r\n]*(?:\bclean\b|delete\s+partition|create\s+partition"
+    r"|\bformat\b|convert\s+(?:mbr|gpt))|\bclean\b[^\r\n]*\|\s*diskpart(?:\.exe)?\b)"
+)
+_add("cmd_diskpart_inline_wipe_suspicious", "可疑目录进程内联执行 diskpart 清盘", "critical", "block",
+     "impact", ["T1561.002"],
+     _all(_regex(_COMMAND_LINE, _DISKPART_INLINE_WIPE), _SENSITIVE_CALLER),
+     "可疑目录进程在命令行中以内联方式调用 diskpart clean/delete/format/convert，疑似破坏分区表或引导。", 95.0,
+     operation="process_create")
+_add("cmd_diskpart_inline_wipe", "命令行内联 diskpart 清盘/删分区", "high", "alert",
+     "impact", ["T1561.002"],
+     _regex(_COMMAND_LINE, _DISKPART_INLINE_WIPE),
+     "命令行以内联方式调用 diskpart clean/delete/format/convert，正常维护少见，作为磁盘破坏观测。", 80.0,
+     operation="process_create")
+_add("cmd_bootrec_repair_suspicious", "可疑目录进程调用 bootrec 修复/重写引导", "critical", "block",
+     "impact", ["T1542.001", "T1562.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bbootrec(?:\.exe)?\b[^\r\n]*\s/(?:fixmbr|fixboot|scanos|rebuildbcd)\b"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 bootrec /fixmbr /fixboot /scanos /rebuildbcd，疑似篡改 MBR、引导扇区或 BCD。", 94.0,
+     operation="process_create")
+_add("cmd_bootrec_repair", "调用 bootrec 修复/重写引导", "medium", "alert",
+     "impact", ["T1542.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bbootrec(?:\.exe)?\b[^\r\n]*\s/(?:fixmbr|fixboot|scanos|rebuildbcd)\b"),
+     "调用 bootrec 修复/重写 MBR、引导扇区或 BCD，正常恢复环境排障也会使用。", 76.0,
+     operation="process_create")
+_add("cmd_bcdboot_rewrite_suspicious", "可疑目录进程调用 bcdboot 重写引导文件", "critical", "block",
+     "impact", ["T1542.001"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bbcdboot(?:\.exe)?\b[^\r\n]*(?:[a-z]:\\|\s/[sfldp]\b)"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 bcdboot 重写 BCD/EFI 引导文件，疑似破坏或替换启动配置。", 94.0,
+     operation="process_create")
+_add("cmd_bcdboot_rewrite", "调用 bcdboot 重写引导文件", "medium", "alert",
+     "impact", ["T1542.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bbcdboot(?:\.exe)?\b[^\r\n]*(?:[a-z]:\\|\s/[sfldp]\b)"),
+     "调用 bcdboot 重写启动配置与引导文件，正常系统安装/修复也会使用。", 74.0,
+     operation="process_create")
+_add("cmd_mountvol_mount_efi_suspicious", "可疑目录进程挂载 EFI 系统分区", "critical", "block",
+     "impact", ["T1562.001", "T1542"],
+     _all(_regex(_COMMAND_LINE, r"(?i)\bmountvol(?:\.exe)?\b[^\r\n]*\s/s\b"),
+          _SENSITIVE_CALLER),
+     "可疑目录进程调用 mountvol /S 挂载 EFI 系统分区，常见于覆盖 UEFI 启动加载器或破坏分区表。", 95.0,
+     operation="process_create")
+_add("cmd_mountvol_mount_efi", "挂载 EFI 系统分区", "medium", "alert",
+     "discovery", ["T1562.001"],
+     _regex(_COMMAND_LINE, r"(?i)\bmountvol(?:\.exe)?\b[^\r\n]*\s/s\b"),
+     "调用 mountvol /S 挂载 EFI 系统分区，正常磁盘维护较少使用，作为引导区篡改观测。", 72.0,
+     operation="process_create")
 _add("cmd_net_user_add_high_risk", "高风险目录进程创建本地用户", "medium", "alert",
      "persistence", ["T1136.001"],
      _all(_HIGH_RISK_CALLER,
@@ -2983,6 +3250,19 @@ _add("reg_knowndlls_write_suspicious", "非受信进程修改 KnownDLLs", "high"
           _regex(_REG, r"(?i)\\knowndlls(\\|$)"), _NOT_KERNEL_OWNED_CALLER),
      "非 Windows/Program Files 进程写入 KnownDLLs 键，疑似系统 DLL 劫持。", 93.0,
      operation="registry_set")
+_add("reg_knowndlls_delete_suspicious", "非受信进程删除 KnownDLLs 配置", "critical", "block",
+     "persistence", ["T1574.001"],
+     _all(_eq("api.operation", "registry_delete"),
+          _regex(_REG, r"(?i)\\knowndlls(\\|$)"), _NOT_KERNEL_OWNED_CALLER),
+     "非 Windows/Program Files 进程删除 KnownDLLs 键或值，可能破坏系统 DLL 重定向保护或为 DLL 劫持创造条件。",
+     94.0, operation="registry_delete")
+_add("process_create_section_handle_suspicious", "通过 SectionHandle 直接创建进程（进程幽灵/替身注入）",
+     "critical", "block", "memory_injection", ["T1055.012"],
+     _all(_eq("api.operation", "process_create"),
+          _in("api.name", ["NtCreateProcess", "NtCreateProcessEx"]),
+          _gte("object.section_handle", 1), _SENSITIVE_CALLER),
+     "可疑/未知路径进程调用 NtCreateProcess/NtCreateProcessEx 并传入 SectionHandle 从内存节区创建进程，疑似 Process Ghosting/Doppelgänging 或节区注入。",
+     95.0, operation="process_create")
 
 # ---- 11.4 启动文件/驱动/服务补充 -------------------------------------------
 _add("move_efi_bootloaders", "移动 UEFI 启动加载器", "critical", "block",
@@ -4171,6 +4451,7 @@ for _bucket in (_BY_API, _BY_OPERATION):
         )
 
 BUILTIN_API_RULES: tuple[dict[str, Any], ...] = tuple(_RULES)
+_RULE_BY_ID = {item["id"]: item for item in BUILTIN_API_RULES}
 
 
 _RUST_LOCK = threading.Lock()
@@ -4221,7 +4502,9 @@ def _rust_ensure_loaded() -> bool:
             load_ms = (time.perf_counter() - started) * 1000.0
             if not isinstance(result, dict) or not result.get("loaded"):
                 raise RuntimeError("Rust 规则包加载未返回 loaded")
-            _RUST_RULE_COUNT = int(result.get("count") or len(payload))
+            if result.get("count", len(payload)) != len(payload):
+                raise RuntimeError("Rust 规则数量与本地规则包不符")
+            _RUST_RULE_COUNT = len(payload)
             _RUST_LOAD_MODE = mode
             _RUST_LOAD_MS = round(load_ms, 2)
             _RUST_STATE = "ready"
@@ -4307,8 +4590,19 @@ def _rust_evaluate_builtin(context: dict[str, Any], limit: int) -> list[dict[str
         if not isinstance(result, dict):
             return None
         matches = result.get("matches")
-        if not isinstance(matches, list):
+        if not isinstance(matches, list) or len(matches) > bounded_limit:
             return None
+        seen: set[str] = set()
+        for match in matches:
+            if not isinstance(match, dict):
+                return None
+            rid = match.get("rule_id")
+            rule = _RULE_BY_ID.get(rid)
+            if (rule is None or rid in seen or match.get("severity") != rule["severity"]
+                    or match.get("enforcement") != rule["enforcement"]
+                    or match.get("score") != rule["dreamav"]["score"]):
+                return None
+            seen.add(rid)
         return matches
     except Exception as exc:  # noqa: BLE001
         global _RUST_LAST_ERROR
@@ -4320,6 +4614,11 @@ def evaluate_builtin_api_rules(context: dict[str, Any], *, limit: int = 4) -> li
     """对归一化后的 ``api_call`` 上下文执行内置规则，返回按严重度排序的命中列表。"""
     if not isinstance(context, dict) or context.get("event") != "api_call":
         return []
+    obj = context.get("object")
+    if isinstance(obj, dict) and isinstance(obj.get("command_line"), str) and obj["command_line"]:
+        command = command_evidence(obj["command_line"])
+        if command != obj["command_line"]:
+            context = {**context, "object": {**obj, "command_line": command}}
     rust_matches = _rust_evaluate_builtin(context, limit)
     if rust_matches is not None:
         return rust_matches

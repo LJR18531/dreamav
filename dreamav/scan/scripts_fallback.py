@@ -8,19 +8,17 @@ from __future__ import annotations
 
 import base64
 import binascii
-import math
 import re
-from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
 
 from .scripts import (
+    ScriptResult,
     _EXT_KIND,
     _MAX_BASE64_BLOBS,
     _MAX_BASE64_DECODE_BYTES,
-    _MAX_TEXT_CHARS,
-    _SIGNALS,
+    _intent_for_text,
     _looks_like_binary_magic,
-    _looks_like_pe,
     _merge_script_intent,
     _script_result_from_evidence,
     _signal,
@@ -449,7 +447,10 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
                 "obf_assignment_swarm",
                 f"{int(stats['lines'])} 行中 {stats['assign']:.0%} 为赋值行、{int(stats['assigned'])} 个变量",
             ))
-        if stats["lines"] >= 150 and stats["concat"] >= 0.10:
+        # VBS/批处理正常脚本也大量使用 " & " 连接提示文本/变量（微软自带
+        # 脚本约 12%~14% 的行），10% 阈值会把正常脚本判成混淆；提高到 22%
+        # 才符合「整脚本词沙拉式拼接」的形态。
+        if stats["lines"] >= 150 and stats["concat"] >= 0.22:
             hits.append(_signal("obf_string_concat", f"{stats['concat']:.0%} 的行含字符串拼接"))
         if (stats["lines"] >= 150 and stats["assign"] >= 0.70
                 and stats["assigned"] >= 80
@@ -460,9 +461,15 @@ def _collect_obfuscation(ctx: _Ctx) -> list[dict[str, Any]]:
             ))
     if not any(hit["id"] == "obf_string_concat" for hit in hits) and ("\"" in ctx.rule or "'" in ctx.rule):
         concat_count = len(re.findall(r"[\"'][^\"'\n]{1,80}[\"']\s*(?:\+|&)\s*[\"']", ctx.rule))
-        if concat_count >= 20:
-            hits.append(_signal("obf_string_concat", f"{concat_count} 处字符串拼接"))
-        elif concat_count >= 6 and ctx.kind in ("vbs", "js"):
+        # 大脚本里十几处 "a" & "b" 属于正常写法（Office/调试工具自带脚本
+        # 100KB 量级各有 16~30 处）；要求拼接密度足够高，或小脚本里成片拼接。
+        dense_concat = (
+            concat_count >= 20 and concat_count * 4000 >= len(ctx.rule)
+        )
+        small_concat = (
+            concat_count >= 8 and ctx.kind in ("vbs", "js") and len(ctx.rule) <= 8000
+        )
+        if dense_concat or small_concat:
             hits.append(_signal("obf_string_concat", f"{concat_count} 处字符串拼接"))
 
     # ---- 动态执行 ----
@@ -685,9 +692,10 @@ def _collect_powershell(ctx: _Ctx) -> list[dict[str, Any]]:
         r"\b(?:iex|invoke-expression)\b", low
     ):
         hits.append(_signal("ps_iex"))
-    if ("-w" in low or "-nop" in low or "-ep" in low or "executionpolicy" in low
-            or "-noninteractive" in low or "-noni" in low) and re.search(
-        r"(?:\s-w(?:indowstyle)?\s+(?:hidden|h)\b|-nop\b|-noprofile\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|-noninteractive\b)", low
+    if re.search(
+        r"(?:\s-w(?:indowstyle)?\s+(?:hidden|h)\b|-nop\b|-noprofile\b|"
+        r"-executionpolicy\s+bypass\b|-ep\s+bypass\b)",
+        low,
     ):
         hits.append(_signal("ps_hidden"))
     merged_text = (
@@ -921,7 +929,10 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
     }
     if user_writable:
         for match in exec_re.finditer(low):
-            window = low[max(0, match.start() - 300):match.start() + 360]
+            # 只在同一条逻辑命令行内配对“执行原语 + 用户可写目标”，避免相邻
+            # 无关行（如 UAC 提权脚本里前面生成的 %temp%\getadmin.vbs 和后面的
+            # Start-Process -Verb RunAs）跨行拼出误报。
+            window = _line_around(low, match.start(), match.end())
             if not re.search(user_writable_pattern, window):
                 continue
             targets = [
@@ -932,12 +943,15 @@ def _collect_downloaders(ctx: _Ctx) -> list[dict[str, Any]]:
                 hits.append(_signal("execute_user_temp", targets[0]))
                 break
 
-    if (".run" in low or "start-process" in low or "start /min" in low
-            or "start /b" in low) and (", 0" in low or ",0" in low
-            or "-windowstyle" in low or "/min" in low or "/b" in low) and re.search(
-        r"(?:\.run\s|shell\.run|start-process|wscript\.shell.*?run|start\s+/min|start\s+/b)",
-        low,
-    ) and re.search(r",\s*0\s*(?:,|\)|$)|-windowstyle\s+hidden|/min\b|/b\b", low):
+    # 真正的隐藏执行：WshShell.Run(..., 0) / -WindowStyle Hidden / -w hidden /
+    # start /min|/b。不能再把任意位置的 "/b" 或 "start-process" 拼成隐藏执行
+    # （否则 `exit /b` + `Start-Process -Verb RunAs` 的常见提权脚本会误报）。
+    hidden_exec = (
+        bool(re.search(r"\.[ \t]*run\b[^\r\n]{0,300}?,[ \t]*0\b", low))
+        or bool(re.search(r"-windowstyle[ \t]+(?:hidden|h)\b|[ \t]-w[ \t]+(?:hidden|h)\b", low))
+        or bool(re.search(r"\bstart[ \t]+(?:\"[^\"]*\"[ \t]+)?/(?:min|b)\b", low))
+    )
+    if hidden_exec:
         hits.append(_signal("hidden_execution"))
     return hits
 
@@ -1213,6 +1227,32 @@ def _installutil_uac_bypass(low: str) -> bool:
     return False
 
 
+def _shortcut_lnk_persistence(low: str) -> bool:
+    """脚本用 CreateShortcut + Save 生成指向脚本宿主/编码参数/临时目录的快捷方式。"""
+    if "createshortcut" not in low:
+        return False
+    for match in re.finditer(r"createshortcut", low):
+        window = low[max(0, match.start() - 1200): match.end() + 1200]
+        if not re.search(r"\.save\s*(?:\(\s*\))?", window):
+            continue
+        if re.search(
+            r"(?:targetpath|target)\s*[:=][^\r\n]{0,220}?(?:powershell|pwsh|cmd(?:\.exe)?|"
+            r"mshta|wscript|cscript|rundll32|regsvr32|https?://|%temp%|%tmp%|%appdata%|"
+            r"%localappdata%|users\\+public|\\+temp\\+|\\+programdata\\+|"
+            r"\$env:(?:temp|tmp|appdata|localappdata|programdata|public))",
+            window,
+        ):
+            return True
+        if re.search(
+            r"(?:arguments|args)\s*[:=][^\r\n]{0,260}?(?:-enc|-encodedcommand|-w(?:indowstyle)?\s+hidden|"
+            r"-nop\b|-ep\s+bypass|frombase64|downloadstring|iex\b|https?://|vssadmin|"
+            r"bcdedit|schtasks|mshta|regsvr32|rundll32)",
+            window,
+        ):
+            return True
+    return False
+
+
 def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     low = ctx.low
@@ -1268,6 +1308,8 @@ def _collect_persistence(ctx: _Ctx) -> list[dict[str, Any]]:
             hits.append(_signal("persist_startup_copy"))
             if re.search(r"attrib\s+\+h\b|attributes\s*=.*\bor\s+2|\+h\b", low):
                 hits.append(_signal("persist_startup_hidden"))
+    if _shortcut_lnk_persistence(low):
+        hits.append(_signal("persist_shortcut_lnk"))
 
     if re.search(r"\bsc(?:\.exe)?\s+create\b|new-service\b", low) and re.search(
         r"binpath|binarypathname", low
@@ -1730,10 +1772,30 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
     if self_ref and copy_self_evidence and (infect or ext_filter or script_ext_write):
         hits.append(_signal("worm_self_replication"))
     if (".drives" in low or "drivetype" in low or "get-psdrive" in low or "driveletter" in low):
-        if re.search(
-            r"for\s+each\s+\w+\s+in\s+[^\n]*\.drives|drivetype|get-psdrive|driveletter", low
-        ) and (copy_self or re.search(r"copyfile|\.copy\s|write\b", low)):
-            if re.search(r"&?\s*[\"']:\\+[\"']|driveletter|\.rootfolder", low):
+        # 必须证明「磁盘枚举循环体内」确实在复制/写入自身或 AutoRun/可执行
+        # 载荷。原全局拼装会被 Office 激活脚本里查找 slui.exe/mofcomp.exe
+        # 的 For Each Drv In objFSO.Drives 循环加上别处的 ReadAll 误触发。
+        drive_enum = re.search(
+            r"for\s+each\s+\w+\s+in\s+[^\r\n]{0,120}\.drives|"
+            r"for\s*\(\s*[^\r\n)]{0,80}\.drives|"
+            r"\bdrivetype\b|get-psdrive",
+            low,
+        )
+        if drive_enum is not None:
+            window = low[drive_enum.start(): drive_enum.start() + 2000]
+            drive_write = re.search(
+                r"copyfile\b|\.copy\s|createtextfile\b|"
+                r"open(?:text)?file[^\r\n]{0,140}(?:forwriting|,\s*2\b)|"
+                r"copy-item\b|set-content\b|out-file\b|writeall|\bwrite\s*\(",
+                window,
+            )
+            spread_target = re.search(
+                r"scriptfullname|scriptname|%0\b|\$myinvocation|pscommandpath|"
+                r"autorun\.inf|driveletter\s*&\s*[\"']\\|\.rootfolder|"
+                r"[a-z]\s*:\s*\\+[^\r\n]{0,80}\.(?:vbs|vbe|js|jse|bat|cmd|exe|scr)\b",
+                window,
+            )
+            if drive_write and spread_target:
                 hits.append(_signal("worm_drive_spread"))
     if ("opentextfile" in low or "openfile" in low) and (self_ref or copy_self_evidence):
         if re.search(
@@ -1746,15 +1808,34 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
     if "autorun.inf" in low and re.search(r"\[autorun\]|shellexecute", low):
         hits.append(_signal("worm_autorun_inf"))
     if "classes\\" in low or "shell\\open" in low or "hkcr" in low or "hkey_classes_root" in low:
-        if re.search(
+        assoc_match = re.search(
             r"(?:classes\\+|hkcr:(?:[\\/]+)?|hkcr\\+|registry::hkey_classes_root\\+)"
             r"(?:txtfile|hlpfile|regfile|chmfile|chm\.file|exefile|batfile|inifile|"
             r"cmdfile|vbsfile|jsfile|jsefile|wsffile)",
             low,
-        ) and re.search(r"shell\\+open\\+command", low) and re.search(
+        )
+        if assoc_match and re.search(r"shell\\+open\\+command", low) and re.search(
             r"reg\.?write\b|reg(?:\.exe)?\s+add|(?:set|new)-itemproperty", low
         ):
-            hits.append(_signal("file_association_hijack"))
+            script_class = re.search(
+                r"vbsfile|jsfile|jsefile|wsffile", assoc_match.group(0)
+            )
+            if script_class:
+                # vbs/js 自身的 open 命令本来就是脚本宿主，安装/修复工具
+                # （如 Debugging Tools 的 adplus_old.vbs）把它写回系统
+                # CScript/WScript 属于正常动作；只有写命令的值被改成
+                # powershell、远程/用户目录路径等异常目标才算劫持。
+                line = _line_around(low, assoc_match.start(), assoc_match.end())
+                suspicious_value = re.search(
+                    r"powershell|pwsh|mshta|rundll32|regsvr32|cmd(?:\.exe)?\b|"
+                    r"https?://|%temp%|%tmp%|%appdata%|appdata|users\\|programdata|"
+                    r"\\\\[^\s\"']*\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b",
+                    line,
+                )
+                if not suspicious_value:
+                    assoc_match = None
+            if assoc_match:
+                hits.append(_signal("file_association_hijack"))
 
     if ctx.kind in ("bat",) and "echo" in low:
         # 只统计「echo 出来的内容本身就有下一阶段恶意行为」的脚本生成行。
@@ -1780,23 +1861,62 @@ def _collect_worm(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+_BROWSER_POPUP_RE = re.compile(r"window\.open\s*\(|(?:^|[^.\w])openwindow\s*\(")
+_BROWSER_LOOP_RE = re.compile(
+    r"(?:for|while)\s*\([^)\r\n]{0,200}\)\s*\{?[^}]{0,400}"
+    r"(?:window\.open\s*\(|(?:^|[^.\w])openwindow\s*\()"
+)
+_BROWSER_KEYBOARD_RE = re.compile(
+    r"(?:keycode|which|key)\s*=+\s*[\"']?(?:18|115|17|46)[\"']?"
+    r"[^\r\n]{0,160}(?:return\s+false|preventdefault\s*\(|keycode\s*=\s*0\b)"
+    r"|(?:return\s+false|preventdefault\s*\()[^\r\n]{0,160}"
+    r"(?:keycode|which|key)\s*=+\s*[\"']?(?:18|115|17|46)[\"']?"
+)
+_BROWSER_FAVORITE_RE = re.compile(
+    r"window\.external\s*\.\s*addfavorite\b|\bexternal\s*\.\s*addfavorite\s*\("
+)
+
+
 def _collect_browser(ctx: _Ctx) -> list[dict[str, Any]]:
     """浏览器页面/扩展 JS 的恶作剧特征（单独成组，用于区分浏览器 JS 与 WSH JS）。"""
     hits: list[dict[str, Any]] = []
     low = ctx.low
-    if "window.open" in low or "openwindow" in low:
-        popups = low.count("window.open") + len(re.findall(r"\bopenwindow\s*\(", low))
-        favorite = "addfavorite" in low
-        keyboard = bool(re.search(r"onkeydown|onkeyup|keycode\s*==\s*(?:18|115|17|46)", low))
-        onunload = "onunload" in low
-        if popups >= 3 and (favorite or keyboard or onunload):
-            hits.append(_signal("browser_prank", f"window.open/openWindow x{popups}"))
-        if popups >= 3:
-            hits.append(_signal("browser_popup_storm", f"window.open/openWindow x{popups}"))
-        if keyboard:
-            hits.append(_signal("browser_key_intercept"))
-        if favorite:
-            hits.append(_signal("browser_favorite"))
+    if "window.open" not in low and "openwindow" not in low:
+        return hits
+    positions = [m.start() for m in _BROWSER_POPUP_RE.finditer(low)]
+    popups = len(positions)
+    if popups < 1:
+        return hits
+    # 弹窗风暴必须表现为「同一小段代码里密集打开 4 个以上窗口」或循环里
+    # window.open；大型 SPA/Office/Adobe bundle 全文零散出现几次
+    # window.open，或 minified 代码里相邻的多个设置页打开函数，不算风暴。
+    dense = any(
+        positions[index + 3] - positions[index] <= 1500
+        for index in range(max(0, popups - 3))
+    )
+    loop = bool(_BROWSER_LOOP_RE.search(low))
+    if not (dense or loop):
+        return hits
+    # 收藏夹 API 本身（external.AddFavorite）才计数，图标名 AddFavorite
+    # 之类普通标识符不算。
+    favorite = bool(_BROWSER_FAVORITE_RE.search(low))
+    # 必须实际拦截关闭键（Alt+F4/Ctrl/Delete 等）并阻止默认动作，普通
+    # onkeydown/keyCode 比较（菜单、快捷键、Esc 处理）不算。
+    keyboard = bool(_BROWSER_KEYBOARD_RE.search(low))
+    # onunload 也要和弹窗调用在同一小段代码里（典型恶作剧：离开时重新
+    # 弹窗），不能拿大 bundle 里任意 beforeunload 监听拼凑组合。
+    onunload = bool(re.search(
+        r"(?:onunload|onbeforeunload|addeventlistener\s*\(\s*['\"](?:unload|beforeunload)['\"])"
+        r"[^\r\n]{0,400}(?:window\.open\s*\(|(?:^|[^.\w])openwindow\s*\()",
+        low,
+    ))
+    if favorite or keyboard or onunload:
+        hits.append(_signal("browser_prank", f"window.open/openWindow x{popups}"))
+    hits.append(_signal("browser_popup_storm", f"window.open/openWindow x{popups}"))
+    if keyboard:
+        hits.append(_signal("browser_key_intercept"))
+    if favorite:
+        hits.append(_signal("browser_favorite"))
     return hits
 
 
@@ -1866,23 +1986,123 @@ def _collect_misc(ctx: _Ctx) -> list[dict[str, Any]]:
     return hits
 
 
+_VBS_SHELL_PAYLOAD_RE = re.compile(
+    r"https?://|\\\\|powershell|pwsh|wscript|cscript|mshta|regsvr32|rundll32|"
+    r"cmd(?:\.exe)?\b|(?:%temp%|%tmp%|appdata|users\\public|\\temp\\)[^\r\n>]*"
+    r"\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b|"
+    r"\s-(?:enc|encodedcommand)\b|frombase64|base64|"
+    r"chr\s*\(|vssadmin|bcdedit|schtasks|wmic|taskkill|certutil|bitsadmin|"
+    r"net(?:1)?(?:\.exe)?\s+(?:user|stop|share|localgroup)|"
+    r"sc(?:\.exe)?\s+(?:create|delete|stop|config)|"
+    r"del\s+/[a-z]|format\s+[a-z]:"
+)
+_VBS_IE_SUSPICIOUS_RE = re.compile(
+    r"https?://|\\\\|javascript:|vbscript:|executescript|"
+    r"\bvisible\s*=\s*(?:0|false|\$false)\b|"
+    r"\.silent\s*=\s*(?:true|-1|\$true)\b"
+)
+# 变量赋值的 RHS 解析只认强载荷特征，刻意不含裸 "cmd"、普通 "cmd /c"
+# 调用或 chr(34) 引号拼接：Debugging Tools 的 adplus_old.vbs 会构造
+# "cmd /c tlist.exe ..." / cdb 命令再 .Run，解析变量后不能把它误判；
+# powershell、vssadmin、schtasks、远程 URL、临时目录脚本等强特征才计入。
+_VBS_RUN_STRONG_RE = re.compile(
+    r"https?://|\\\\|powershell|pwsh|wscript|cscript|mshta|regsvr32|rundll32|"
+    r"(?:%temp%|%tmp%|appdata|users\\public|\\temp\\)[^\r\n>]*"
+    r"\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b|"
+    r"\s-(?:enc|encodedcommand)\b|frombase64|base64|"
+    r"vssadmin|bcdedit|schtasks|wmic|taskkill|certutil|bitsadmin|"
+    r"net(?:1)?(?:\.exe)?\s+(?:user|stop|share|localgroup)|"
+    r"sc(?:\.exe)?\s+(?:create|delete|stop|config)|"
+    r"del\s+/[a-z]|format\s+[a-z]:"
+)
+_VBS_RUN_ARG_RE = re.compile(r"\.(?:run|exec)\s*\(?\s*([a-z_][a-z0-9_.]*)")
+
+
+def _vbs_assignment_rhs(low: str, line_start: int, var: str) -> str | None:
+    """在 .Run/.Exec 调用前最近的赋值行里解析简单变量 RHS。
+
+    只处理 ``var = ...`` / ``Set var = ...`` 的单行赋值，找不到返回 None。
+    """
+    prefix = low[max(0, line_start - 1600): line_start]
+    for raw_line in reversed(prefix.splitlines()):
+        line = raw_line.strip()
+        if not line or line.startswith("'") or line.startswith("//"):
+            continue
+        for kw in ("set ", "var ", "let ", "const "):
+            if line.startswith(kw):
+                line = line[len(kw):].lstrip()
+                break
+        eq = line.find("=")
+        if eq <= 0:
+            continue
+        if line[:eq].strip() == var:
+            return line[eq + 1:].strip()
+    return None
+
+
 def _collect_vbs(ctx: _Ctx) -> list[dict[str, Any]]:
     """VBS/JS 宿主的执行链：WScript.Shell/GetObject + .Run/.Exec、IE 自动化。"""
     hits: list[dict[str, Any]] = []
+    # 这些规则只适用于能执行 VBScript/JScript 的宿主格式。PowerShell 的
+    # 帮助注释、.ps1 里的 COM 调用不应套用 VBS 正则（OSPP.PS1 曾被
+    # 注释里的 ". Run the /dstatus" 和 Show-IePopUp 误判）。
+    if ctx.kind not in ("vbs", "js", "wsf", "hta"):
+        return hits
     low = ctx.low
     shell = bool(re.search(
         r"(?:createobject|getobject)\s*\(\s*[\"']?(?:wscript\.shell|shell\.application)|"
         r"\bwscript\.shell\b|\bshell\.application\b",
         low,
     ))
-    run = bool(re.search(r"\.\s*(?:run|exec)\b", low))
-    if shell and run:
-        hits.append(_signal("vbs_shell_run"))
-    if re.search(r"internetexplorer\.application|shell\.application", low) and re.search(
-        r"\.navigate\s*\(|\.document\.(?:documentelement|body|write)|\.run\s*\(|\.shellexecute\b",
-        low,
-    ):
-        hits.append(_signal("vbs_ie_auto"))
+    if shell:
+        # 方法名与点之间不允许空白：否则 "foo. Run the option" 这样的
+        # 帮助文本/注释会被当成 .Run 调用。且只在该调用所在逻辑行内
+        # 出现可疑载荷时计入，正常 WshShell.Exec("slui.exe ...") 不报。
+        for match in re.finditer(r"\.(?:run|exec)\b", low):
+            line_start = low.rfind("\n", 0, match.start()) + 1
+            line_end = low.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(low)
+            rel = match.start() - line_start
+            line = low[line_start:line_end]
+            window = line[max(0, rel - 120): rel + 420]
+            if _VBS_SHELL_PAYLOAD_RE.search(window):
+                hits.append(_signal("vbs_shell_run"))
+                break
+            # 变量构造的命令（psCmd = "powershell ..."; sh.Run psCmd, 0）
+            # 在同变量赋值行里找强载荷；adplus 的 "cmd /k " 不命中。
+            arg_match = _VBS_RUN_ARG_RE.match(line[rel: rel + 240])
+            if arg_match:
+                rhs = _vbs_assignment_rhs(low, line_start, arg_match.group(1))
+                if rhs and _VBS_RUN_STRONG_RE.search(rhs):
+                    hits.append(_signal("vbs_shell_run"))
+                    break
+    if "internetexplorer.application" in low:
+        if re.search(r"\.document\.(?:documentelement|body|write)", low):
+            hits.append(_signal("vbs_ie_auto"))
+        else:
+            for match in re.finditer(r"\.navigate\b", low):
+                window = low[max(0, match.start() - 120): match.end() + 260]
+                # 本地帮助/说明弹窗（OSPP 的 showIePopUp：.Navigate strPath、
+                # .Visible = 1）不是下载执行；只有远程地址、隐藏窗口或
+                # 注入内容才算 IE 自动化载荷。
+                if _VBS_IE_SUSPICIOUS_RE.search(window):
+                    hits.append(_signal("vbs_ie_auto"))
+                    break
+    elif re.search(r"shell\.application", low) and re.search(r"\.shellexecute\b", low):
+        # Shell.Application.ShellExecute 常用于标准 UAC 自提权（runas 启动自身），
+        # 不能一概按 IE 自动化下载/执行告警；仅当其目标是远程地址、脚本宿主、
+        # 系统命令行/编码载荷或临时目录中的可执行/脚本时才计入。
+        for match in re.finditer(r"\.shellexecute\b", low):
+            tail = low[match.start(): match.start() + 320]
+            cut = len(tail)
+            for sep in ("\n", ">"):
+                pos = tail.find(sep)
+                if pos >= 0:
+                    cut = min(cut, pos)
+            if _VBS_SHELL_PAYLOAD_RE.search(tail[:cut]):
+                hits.append(_signal("vbs_ie_auto"))
+                break
     return hits
 
 
@@ -1908,6 +2128,84 @@ def _collect_shell(ctx: _Ctx) -> list[dict[str, Any]]:
                           low)
             and re.search(r"\b(?:ssh|22|banner|brute|found\.ssh)\b", low)):
         hits.append(_signal("shell_masscan_bruteforce"))
+    return hits
+
+
+def _reverse_shell_activity(low: str) -> bool:
+    """交互式反弹 Shell：.NET TcpClient/GetStream、原始 Socket、/dev/tcp 或 nc/socat exec。"""
+    if "tcpclient" in low:
+        if re.search(r"\.(?:getstream|connect(?:async)?)\s*\(", low):
+            exec_cmd = re.search(
+                r"\b(?:iex|invoke-expression|cmd(?:\.exe)?\s*/c|powershell(?:\.exe)?|pwsh(?:\.exe)?|"
+                r"/bin/(?:ba)?sh|bash\s+-i|sh\s+-i)\b",
+                low,
+            )
+            io = re.search(
+                r"\.(?:read|readline|readtoend|write|writeline)\w*\s*\(|streamreader|streamwriter",
+                low,
+            )
+            if exec_cmd or (io and any(tok in low for tok in ("while", "$true", "for (", "for("))):
+                return True
+    if "system.net.sockets.socket" in low or "net.sockets.socket" in low:
+        if re.search(r"\.connect(?:async)?\s*\(", low) and re.search(
+            r"\.(?:send|receive)\w*\s*\(", low
+        ):
+            return True
+    if "/dev/tcp/" in low or "/dev/udp/" in low:
+        if re.search(
+            r"(?:>&|0>&1|/bin/(?:ba)?sh|bash\s+-i|\bsh\s+-i\b|\bnc\b|ncat|socat)", low
+        ):
+            return True
+    if re.search(
+        r"\b(?:nc|ncat|netcat)\b[^\n]{0,120}\s(?:-e|--exec)\s+(?:/bin/)?(?:ba?sh|cmd(?:\.exe)?)\b",
+        low,
+    ):
+        return True
+    if re.search(
+        r"\bsocat\b[^\n]{0,200}\bexec:(?:/bin/)?(?:ba?sh|cmd(?:\.exe)?)\b",
+        low,
+    ):
+        return True
+    if (
+        "socket.socket(" in low
+        and re.search(r"\.connect\s*\(\s*\(\s*['\"][^'\"]+['\"]\s*,\s*\d+", low)
+        and re.search(r"(?:dup2|subprocess|/bin/(?:ba)?sh|cmd\.exe|os\.system)", low)
+    ):
+        return True
+    return False
+
+
+def _spyware_keylogger(low: str) -> bool:
+    if "getasynckeystate" in low:
+        if re.search(r"\b(?:while|for)\s*\(|\btimer\b|wscript\.sleep|start-sleep", low):
+            return True
+    if "setwindowshookex" in low and re.search(r"wh_keyboard|keyboard|0x1\b|\b13\b", low):
+        if re.search(r"getmessage|peekmessage|while|timer|callnexthookex", low):
+            return True
+    return False
+
+
+def _spyware_screen_capture(low: str) -> bool:
+    if "copyfromscreen" in low:
+        if ("bitmap" in low or "system.drawing" in low) and re.search(
+            r"\.save\s*\(|memorystream|tobase64|upload|\.write\s*\(", low
+        ):
+            return True
+    if ("bitblt" in low or "printwindow" in low) and "createcompatiblebitmap" in low:
+        if "bitmap" in low or "save" in low or "getdibits" in low:
+            return True
+    return False
+
+
+def _collect_remote_spyware(ctx: _Ctx) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    low = ctx.low
+    if _reverse_shell_activity(low):
+        hits.append(_signal("reverse_shell"))
+    if _spyware_keylogger(low):
+        hits.append(_signal("spyware_keylogger"))
+    if _spyware_screen_capture(low):
+        hits.append(_signal("spyware_screen_capture"))
     return hits
 
 
@@ -1938,6 +2236,7 @@ def _collect_signals(ctx: _Ctx) -> list[dict[str, Any]]:
             (_collect_worm, rule_ctx),
             (_collect_vbs, rule_ctx),
             (_collect_shell, rule_ctx),
+            (_collect_remote_spyware, rule_ctx),
             (_collect_obfuscation, ctx),
             (_collect_misc, rule_ctx),
             (_collect_browser, rule_ctx),
@@ -1998,7 +2297,7 @@ def _looks_like_script_text(text: str) -> bool:
     return any(marker in head for marker in markers)
 
 
-def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> ScriptResult:
+def _analyze_python_text(text: str, kind: str, *, truncated: bool = False, filename: str = "") -> ScriptResult:
     """Python 规则实现（Rust 核心不可用时自动回退）。"""
     low = text.lower()
     # 浏览器 JS 只跑浏览器恶作剧规则：不必扫描几 MB 的 bundle 找 Base64，
@@ -2051,12 +2350,5 @@ def _analyze_python_text(text: str, kind: str, *, truncated: bool = False) -> Sc
                 continue
 
     result = _script_result_from_evidence(evidence, kind, truncated=truncated)
-    try:
-        from . import script_intent as _script_intent
-
-        intent = _script_intent.analyze_text(text, filename="", kind=kind)
-        if intent is not None:
-            result = _merge_script_intent(result, intent)
-    except Exception:
-        pass
-    return result
+    intent = _intent_for_text(text, kind, filename)
+    return _merge_script_intent(result, intent) if intent is not None else result

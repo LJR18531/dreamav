@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, NamedTuple
 
 from .. import rust_core as _rust_core
+from ..command_context import command_evidence
 from ..policy_reload import MAX_POLICY_RULES, ReloadablePolicy
 from .smart import ENCODED_SWITCH_PATTERN, HIDDEN_POWERSHELL_PATTERN
 
@@ -108,7 +109,7 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"wbadmin(?:\.exe)?\b[^\n]*delete\s+(?:catalog|systemstatebackup)\b",
                 severity="critical"),
     CommandRule("cmd.bcdedit_modify", "修改启动配置",
-                r"bcdedit(?:\.exe)?\b[^\n]*(?:set|delete)\b"),
+                r'''\bbcdedit(?:\.exe)?["']?\s+(?:/store\s+(?:"[^"]+"|\S+)\s+)?[/-](?:set|delete|deletevalue)\b'''),
     CommandRule("cmd.firewall_off", "关闭防火墙",
                 r"netsh(?:\.exe)?\b[^\n]*(?:advfirewall|firewall)[^\n]*\boff\b",
                 severity="critical"),
@@ -122,7 +123,7 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
 
     # ---------------- 安全功能关闭 / 反取证（补充高信号破坏与规避命令）
     CommandRule("cmd.defender_disable", "Defender 实时防护关闭",
-                r"set-mppreference\b[^\n]*\s-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|blockatfirstseen|antispyware)\b[^\n]{0,16}?(?:\$true|\btrue\b|\b1\b)",
+                r'''\bset-mppreference\b[^;|\n]*\s-disable(?:realtimemonitoring|behaviormonitoring|ioavprotection|scriptscanning|blockatfirstseen|antispyware)(?:\s+|:\s*)["']?(?:\$?true|1)\b''',
                 severity="critical",
                 note="Set-MpPreference 把实时/行为/IOAV/脚本扫描关为 true/1；管理员也可能临时关闭排查，只告警。"),
     CommandRule("cmd.defender_exclusion", "Defender 添加排除项",
@@ -134,7 +135,7 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 severity="critical",
                 note="reg add 写入 Windows Defender 键（关闭策略/排除项常见路径）；需结合值名与权限复核。"),
     CommandRule("cmd.security_service_stop", "停止/删除安全服务",
-                r"(?:sc(?:\.exe)?\s+(?:stop|delete)\b|net(?:\.exe)?\s+stop\b|stop-service\b)[^\n]*\b(?:windefend|wscsvc|securityhealthservice|mpssvc|sense|mdcoresvc|smartscreen)\b",
+                r'''\b(?:sc(?:\.exe)?["']?\s+(?:stop|delete)\b|net(?:\.exe)?["']?\s+stop\b|stop-service\b)[^;|\n]*\b(?:windefend|wscsvc|securityhealthservice|mpssvc|sense|mdcoresvc|smartscreen)\b''',
                 severity="critical",
                 note="sc stop/delete、net stop、Stop-Service 指向 Defender/安全中心/防火墙等服务；只告警，不终止进程。"),
     CommandRule("cmd.security_service_disable", "禁用安全服务启动",
@@ -493,6 +494,18 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"\bdiskpart(?:\.exe)?\b[^\n]*\/s\b",
                 severity="high",
                 note="diskpart /s 执行脚本（可能包含 clean/create/format）；脚本内容需另行检查，命令行只能看到脚本路径。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.diskpart_inline_wipe", "命令行内联 diskpart 清盘/删分区",
+                r"(?:\bdiskpart(?:\.exe)?\b[^\n]*(?:\bclean\b|delete\s+partition|create\s+partition|\bformat\b|convert\s+(?:mbr|gpt))|\bclean\b[^\n]*\|\s*diskpart(?:\.exe)?\b)",
+                severity="critical",
+                note="命令行中以内联方式向 diskpart 传入 clean/delete/format/convert（例如 echo clean | diskpart），可能清空分区表/引导；正常维护少见。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bootrec_repair", "bootrec 重写 MBR/引导/BCD",
+                r"\bbootrec(?:\.exe)?\b[^\n]*\s\/(?:fixmbr|fixboot|scanos|rebuildbcd)\b",
+                severity="critical",
+                note="bootrec /fixmbr /fixboot /rebuildbcd 改写 MBR、引导扇区或 BCD；WinRE 恢复排障也会使用。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.bcdboot_rewrite", "bcdboot 重写启动配置与引导文件",
+                r"\bbcdboot(?:\.exe)?\b[^\n]*(?:[a-z]:\\|\s\/[sfldp]\b)",
+                severity="high",
+                note="bcdboot 重写 BCD/EFI 引导文件；系统安装或修复也会使用，恶意程序可能借此覆盖启动配置。只告警，显式开启敏感动作阻断后才终止调用进程。"),
     CommandRule("cmd.disk_wipe_powershell", "PowerShell 清盘/格式化/删除分区",
                 r"\b(?:clear-disk|clear-volume|format-volume|initialize-disk|remove-partition)\b",
                 severity="critical",
@@ -505,6 +518,10 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
                 r"\\\\\.\\physicaldrive\d+[^\n]*\b(?:write|writeallbytes|writealltext|set-content|out-file|streamwriter|createfile)\b",
                 severity="high",
                 note="命令行以写模式打开 \\\\.\\PhysicalDriveN；可能是磁盘工具/取证，也可能是引导区破坏。只告警，显式开启敏感动作阻断后才终止调用进程。"),
+    CommandRule("cmd.mountvol_mount_efi", "挂载 EFI 系统分区",
+                r"\bmountvol(?:\.exe)?\b[^\n]*\s\/s\b",
+                severity="critical",
+                note="mountvol /S 挂载 EFI 系统分区，常被用于覆盖 bootmgfw.efi/bootx64.efi 等引导文件。只告警，显式开启敏感动作阻断后才终止调用进程。"),
     CommandRule("cmd.mountvol_delete", "删除卷挂载点",
                 r"\bmountvol(?:\.exe)?\b[^\n]*\s\/(?:d|r)\b",
                 severity="high",
@@ -611,8 +628,9 @@ COMMAND_RULES: tuple[CommandRule, ...] = (
 # sensitive_action=block 才终止调用进程；默认仍是只告警。
 SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.bootsect_write", "cmd.format_drive", "cmd.diskpart_script",
+    "cmd.diskpart_inline_wipe", "cmd.bootrec_repair", "cmd.bcdboot_rewrite",
     "cmd.disk_wipe_powershell", "cmd.raw_disk_write", "cmd.physicaldrive_open",
-    "cmd.mountvol_delete", "cmd.volume_dismount", "cmd.net_user_password",
+    "cmd.mountvol_mount_efi", "cmd.mountvol_delete", "cmd.volume_dismount", "cmd.net_user_password",
     "cmd.net_accounts_policy", "cmd.bypass_password_change", "cmd.reagentc_disable",
     "cmd.computerrestore_disable", "cmd.vssadmin_shadow_delete",
     "cmd.wbadmin_delete", "cmd.wbadmin_delete_backup", "cmd.wmic_shadowcopy_delete",
@@ -625,7 +643,7 @@ SENSITIVE_ACTION_RULES: frozenset[str] = frozenset({
     "cmd.fsutil_setzerodata", "cmd.eventlog_disable",
 })
 # Python 回退正则延迟编译：Rust 引擎可用时只编译 3 条含前瞻/后顾的
-# 不兼容规则，不再在 import 时常驻 135 个 Python 正则对象。
+# 不兼容规则，不再在 import 时常驻 136 个 Python 正则对象。
 _PY_COMMAND_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
 _PY_SENSITIVE_RE: tuple[tuple[CommandRule, re.Pattern[str]], ...] | None = None
 
@@ -699,14 +717,12 @@ def _guardcmd_ensure() -> bool:
                 return False
             unsupported: list[tuple[int, CommandRule, re.Pattern[str]]] = []
             for item in result.get("unsupported") or []:
-                try:
-                    index = int(item.get("index"))
-                except (TypeError, ValueError):
-                    continue
-                if 0 <= index < len(COMMAND_RULES):
-                    rule = COMMAND_RULES[index]
-                    pattern = re.compile(rule.pattern, re.IGNORECASE | re.DOTALL)
-                    unsupported.append((index, rule, pattern))
+                index = item.get("index")
+                if type(index) is not int or not 0 <= index < len(COMMAND_RULES):
+                    raise ValueError("invalid fallback rule index")
+                rule = COMMAND_RULES[index]
+                pattern = re.compile(rule.pattern, re.IGNORECASE | re.DOTALL)
+                unsupported.append((index, rule, pattern))
             unsupported.sort(key=lambda entry: entry[0])
             _GUARDCMD_UNSUPPORTED = tuple(unsupported)
             _GUARDCMD_LOAD_INFO = dict(result)
@@ -736,15 +752,29 @@ def _guardcmd_run(
     """调用 Rust 引擎；返回 [(index, rule)]；Rust 不可用/失败时返回 None 触发回退。"""
     if not _guardcmd_ensure():
         return None
+    # 优先走直通 C ABI：不构造 JSON 请求/响应，也不解析规则对象，降低每次
+    # 进程创建命令行匹配的分配与延迟；旧版核心无此符号或直通调用异常时
+    # 自动回退原有 JSON 路径。
     try:
-        result = _rust_core.call(
-            "guardcmd.match", command=text, disabled=list(disabled), mode=mode
-        )
+        direct = getattr(_rust_core, "guardcmd_match_direct", None)
+        indices = direct(text, mode, disabled) if direct is not None else None
+        if indices is None:
+            result = _rust_core.call(
+                "guardcmd.match", command=text, disabled=list(disabled), mode=mode
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
+                return None
+            indices = [item["index"] for item in result["matches"]]
+        if not isinstance(indices, (list, tuple)) or (mode != "all" and len(indices) > 1):
+            return None
         matches: list[tuple[int, CommandRule]] = []
-        for item in (result or {}).get("matches") or []:
-            index = int(item.get("index"))
-            if 0 <= index < len(COMMAND_RULES):
-                matches.append((index, COMMAND_RULES[index]))
+        for index in indices:
+            if type(index) is not int or not 0 <= index < len(COMMAND_RULES):
+                return None
+            rule = COMMAND_RULES[index]
+            if rule.id in disabled or (mode == "sensitive_first" and rule.id not in SENSITIVE_ACTION_RULES):
+                return None
+            matches.append((index, rule))
         return matches
     except Exception:  # noqa: BLE001 - 运行期失败降级到 Python 全量匹配
         _guardcmd_disable()
@@ -753,7 +783,7 @@ def _guardcmd_run(
 
 def match_command_rule(command: str, disabled: AbstractSet[str] = frozenset()) -> CommandRule | None:
     """匹配进程命令行；只返回第一条命中，避免同一进程重复告警。"""
-    text = str(command or "")
+    text = command_evidence(command)
     if not text:
         return None
     rust_matches = _guardcmd_run("first", text, disabled)
@@ -775,7 +805,7 @@ def match_sensitive_command_rule(
     command: str, disabled: AbstractSet[str] = frozenset()
 ) -> CommandRule | None:
     """只匹配敏感动作规则；用于避免被更宽规则/智能放行绕过。"""
-    text = str(command or "")
+    text = command_evidence(command)
     if not text:
         return None
     rust_matches = _guardcmd_run("sensitive_first", text, disabled)
@@ -803,7 +833,7 @@ def match_command_rules(
     （编码、下载、防火墙关闭、注册表外导、管理员组变更……），就必须保留告警，
     不能被更宽/更早的隐藏窗口规则或智能评分吞掉。
     """
-    text = str(command or "")
+    text = command_evidence(command)
     if not text:
         return ()
     rust_matches = _guardcmd_run("all", text, disabled)
@@ -1342,7 +1372,8 @@ def norm_pattern(pattern: str) -> str:
 
 
 def norm_target_path(path: str | Path) -> str:
-    return os.path.abspath(os.path.normpath(str(path))).rstrip("\\/").lower()
+    text = str(path or "").strip().strip('"')
+    return os.path.abspath(os.path.normpath(text)).rstrip("\\/").lower() if text else ""
 
 
 def match_file_pattern(pattern: str, path: str | Path) -> bool:
@@ -1353,6 +1384,10 @@ def match_file_pattern(pattern: str, path: str | Path) -> bool:
     if "*" in pat or "?" in pat or "[" in pat:
         return fnmatch.fnmatchcase(target, pat)
     return target == pat or target.startswith(pat + "\\")
+
+
+_HIVE_SHORT = {"HKEY_LOCAL_MACHINE": "HKLM", "HKEY_CURRENT_USER": "HKCU",
+               "HKEY_CLASSES_ROOT": "HKCR", "HKEY_USERS": "HKU", "HKEY_CURRENT_CONFIG": "HKCC"}
 
 
 def _split_reg_pattern(pattern: str) -> tuple[str, str | None]:
@@ -1366,13 +1401,13 @@ def _split_reg_pattern(pattern: str) -> tuple[str, str | None]:
     if not text or "\\" not in text:
         return text, value
     hive, _, sub = text.partition("\\")
-    return f"{hive.upper()}\\{sub}", value
+    return f"{_HIVE_SHORT.get(hive.upper(), hive.upper())}\\{sub}", value
 
 
 def match_registry_pattern(pattern: str, key: str, value_name: str | None = None) -> bool:
     pat, value_pat = _split_reg_pattern(pattern)
-    pat_l = pat.replace("\\", "\\").lower()
-    key_l = str(key or "").lower().rstrip("\\")
+    pat_l = pat.casefold()
+    key_l = _split_reg_pattern(key)[0].casefold()
     if not pat_l or not key_l:
         return False
     has_wild = any(ch in pat_l for ch in "*?[")
@@ -1396,7 +1431,9 @@ def match_registry_pattern(pattern: str, key: str, value_name: str | None = None
 def match_process_pattern(pattern: str, path: str | Path) -> bool:
     raw = expand_path(pattern)
     target = norm_target_path(path)
-    if raw and not any(ch in raw for ch in "/\\: *?["):
+    if not target:
+        return False
+    if raw and not any(ch in raw for ch in "/\\:*?["):
         return os.path.basename(target) == raw.lower()
     pat = norm_pattern(pattern)
     if not pat or not target:
@@ -2191,6 +2228,7 @@ def _normalize_reg_pattern(pattern: str) -> tuple[str, str]:
         key, value = text, None
     key = key.rstrip("\\")
     hive, _, sub = key.partition("\\")
+    hive = _HIVE_SHORT.get(hive.upper(), hive)
     if hive.upper() not in ("HKLM", "HKCU", "HKCR", "HKU", "HKCC") or not sub:
         return "", "注册表规则格式应为 HIVE\\Key（可加 |ValueName）"
     normalized = f"{hive.upper()}\\{sub}"

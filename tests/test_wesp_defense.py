@@ -540,3 +540,138 @@ def test_r0_thread_events_v2_remote_flag_matches_shared_rule() -> None:
     assert rows[0]["normalized"]["creator_pid"] == 4
     assert rows[0]["normalized"]["system_creator"] is True
     assert rows[0]["matches"][0]["id"] == "wesp.thread.remote_create"
+
+
+def test_r0_handle_audit_events_reach_guard_and_preserve_guard_modes() -> None:
+    from dreamav.guard.core import Guard
+    from dreamav.r0.defense import evaluate_client_batch
+
+    class FakeR0Client:
+        def drain_events(self, limit=128):
+            return []
+
+        def drain_image_events(self, limit=64):
+            return []
+
+        def drain_thread_events(self, limit=32):
+            return []
+
+        def drain_handle_events(self, limit=64):
+            return [
+                {"caller_process_id": 100, "target_process_id": 200,
+                 "target_type": "thread", "operation": "create",
+                 "original_access": 0x1002, "result_access": 0x1000,
+                 "flags": 0x08, "thread_handle_guard": True},
+                {"caller_process_id": 101, "target_process_id": 201,
+                 "target_type": "process", "operation": "create",
+                 "original_access": 0x28, "result_access": 0x28,
+                 "flags": 0x10, "memory_guard": True},
+                {"caller_process_id": 102, "target_process_id": 202,
+                 "target_type": "process", "operation": "duplicate",
+                 "original_access": 0x28, "result_access": 0,
+                 "flags": 0x30, "memory_guard": True,
+                  "memory_guard_blocked": True},
+                {"caller_process_id": 103, "target_process_id": 203,
+                 "target_type": "process", "operation": "create",
+                 "original_access": 0xFFFF, "result_access": 0xFFFF,
+                 "flags": 0x01, "self_protected": True},
+                {"caller_process_id": 104, "target_process_id": 204,
+                 "target_type": "process", "operation": "create",
+                 "original_access": -1, "result_access": 0,
+                 "flags": 0x04, "remote_thread_guard": True},
+                {"caller_process_id": 105, "target_process_id": 205,
+                 "target_type": "process", "operation": "create",
+                 "original_access": "bad", "result_access": 0,
+                 "flags": 0x04, "remote_thread_guard": True},
+                {"caller_process_id": 106, "target_process_id": 206,
+                 "target_type": "process", "operation": "create",
+                 "original_access": 0x20, "result_access": 0,
+                 "flags": 0x20, "memory_guard_blocked": True},
+            ]
+
+    collected = {}
+    rows = evaluate_client_batch(FakeR0Client(), collect=collected)
+    assert [row["normalized"]["event"] for row in rows] == [
+        "handle_access_audit", "handle_access_audit", "handle_access_audit",
+        "handle_access_audit"]
+    assert [row["blocked"] for row in rows] == [True, False, True, True]
+    assert rows[0]["normalized"]["access_reduced_mask"] == 0x2
+    assert rows[0]["normalized"]["thread_handle_guard"] is True
+    assert rows[1]["normalized"]["memory_guard"] is True
+    assert rows[1]["normalized"]["memory_guard_blocked"] is False
+    assert rows[2]["normalized"]["memory_guard_blocked"] is True
+    # A forged memory-guard-block flag without the memory-guard observation
+    # bit cannot classify a generic rights reduction as a memory block.
+    assert rows[3]["normalized"]["memory_guard_blocked"] is False
+    assert len(collected["handles"]) == 7
+
+    emitted = []
+    signals = []
+
+    class Sink:
+        def _emit(self, kind, action, path="", verdict="info", score=0.0,
+                  detail="", **extra):
+            emitted.append({"kind": kind, "action": action, "verdict": verdict,
+                            "detail": detail, **extra})
+
+        def observe_external_signal(self, channel, signal, **payload):
+            signals.append((channel, signal, payload))
+            return False
+
+    for row in rows:
+        Guard._record_r0_telemetry(Sink(), row)
+    assert [event["action"] for event in emitted] == [
+        "r0_handle_access_reduced", "r0_handle_observed",
+        "r0_handle_access_reduced", "r0_handle_access_reduced"]
+    assert emitted[0]["thread_handle_guard"] is True
+    assert emitted[2]["memory_guard_blocked"] is True
+    assert all(event["verdict"] == "info" for event in emitted)
+    assert len(signals) == 2
+    assert all(item[0:2] == ("r0", "r0.handle_access_reduced_audit") for item in signals)
+    assert all(item[2]["action_scope"] == "audit_only" for item in signals)
+    assert all(item[2]["severity"] == "info" for item in signals)
+
+
+def test_r0_handle_audit_batch_limit_and_old_client_compatibility() -> None:
+    from dreamav.r0.defense import R0_HANDLE_EVENT_BATCH, evaluate_client_batch
+
+    seen_limits = []
+
+    class HandleClient:
+        def drain_handle_events(self, limit):
+            seen_limits.append(limit)
+            return [
+                {"caller_process_id": 1, "target_process_id": 2,
+                 "original_access": 0x20, "result_access": 0,
+                 "flags": 0x10, "memory_guard": True,
+                 "memory_guard_blocked": True},
+            ]
+
+    rows = evaluate_client_batch(HandleClient(), handle_limit=999)
+    assert seen_limits == [R0_HANDLE_EVENT_BATCH]
+    assert rows[0]["normalized"]["memory_guard_blocked"] is True
+
+    class OldClient:
+        def drain_events(self, limit=128):
+            return []
+
+    assert evaluate_client_batch(OldClient()) == []
+
+
+def test_r0_handle_event_bad_row_does_not_drop_valid_following_rows() -> None:
+    from dreamav.r0.defense import evaluate_client_batch
+
+    class MixedClient:
+        def drain_handle_events(self, limit):
+            return [
+                {"caller_process_id": 1, "target_process_id": 2,
+                 "original_access": object(), "result_access": 0,
+                 "flags": 0x04},
+                {"caller_process_id": 3, "target_process_id": 4,
+                 "original_access": 0x02, "result_access": 0,
+                 "flags": 0x04},
+            ]
+
+    rows = evaluate_client_batch(MixedClient())
+    assert len(rows) == 1
+    assert rows[0]["normalized"]["caller_pid"] == 3

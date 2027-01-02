@@ -324,6 +324,340 @@ def test_native_token_privilege_adjust_audited_and_blocked(tmp_path):
         _stop_loader(server, thread)
 
 
+def test_native_self_process_heap_growth_stays_reentrancy_safe(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        for _ in range(3):
+            payload = _run_probe(pipe_name, operation="heapgrow")
+            assert payload["start"] == 0
+            assert payload["stop"] == 0
+            assert payload["hooks"] >= 46
+            assert payload["failed"] == 0
+            assert payload["connected"] == 1
+            assert payload["operation"] == "heapgrow"
+            assert payload["ok"] == 1
+            assert payload["last_error"] == 0
+            assert payload["blocked"] == 0
+    finally:
+        _stop_loader(server, thread)
+
+
+@pytest.mark.parametrize(("operation", "api_name", "expected_size"), [
+    ("devicewrite", "WriteFile", 4),
+    ("ntdevicewrite", "NtWriteFile", 4),
+    ("ntwritegather", "NtWriteFileGather", 4096),
+])
+def test_native_raw_disk_write_data_blocked_regardless_of_api(
+        tmp_path, operation, api_name, expected_size):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["device_write"],
+            "apis": ["WriteFile", "NtWriteFile", "NtWriteFileGather"],
+            "remote_only": False,
+        }, "partner.alpha.native_device_write_block")
+
+        payload = _run_probe(pipe_name, operation=operation)
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 48, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == operation, payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        write_rows = [
+            row for row in recent_rows
+            if row.get("operation") == "device_write" and row.get("api") == api_name
+        ]
+        assert write_rows, recent_rows
+        recent = write_rows[-1]
+        assert recent["block"] is True, recent
+        assert recent["rule_ids"] == ["partner.alpha.native_device_write_block"], recent
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        matches = [
+            alert for alert in alerts
+            if f"api:{api_name}" in alert["event"].get("labels", [])
+        ]
+        assert matches, alerts
+        obj = matches[-1]["event"]["object"]
+        assert "harddiskdreamavprobe" in str(obj.get("file_path", "")).lower(), obj
+        assert obj.get("size") == expected_size, obj
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_raw_drive_letter_volume_open_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["device_open"],
+            "apis": ["CreateFileW", "CreateFileA", "NtCreateFile", "NtOpenFile"],
+            "remote_only": False,
+        }, "partner.alpha.native_rawdrive_open_block")
+
+        payload = _run_probe(pipe_name, operation="rawdriveopen")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 48, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == "rawdriveopen", payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "device_open" and row.get("api") == "CreateFileW"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == ["partner.alpha.native_rawdrive_open_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        open_alerts = [
+            alert for alert in alerts
+            if "api:CreateFileW" in alert["event"].get("labels", [])
+        ]
+        assert open_alerts, alerts
+        assert open_alerts[-1]["event"]["object"]["file_path"] == r"\\.\C:"
+    finally:
+        _stop_loader(server, thread)
+
+
+@pytest.mark.parametrize(("operation", "expected_path"), [
+    ("rawntopen", r"harddisk9999\dr9999"),
+    ("rawntpart", r"harddisk9999\partition9999"),
+])
+def test_native_nested_nt_raw_device_open_blocked(tmp_path, operation, expected_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["device_open"],
+            "apis": ["CreateFileW", "CreateFileA", "NtCreateFile", "NtOpenFile"],
+            "remote_only": False,
+        }, "partner.alpha.native_nt_raw_device_open_block")
+
+        payload = _run_probe(pipe_name, operation=operation)
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 48, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == operation, payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "device_open" and row.get("api") == "CreateFileW"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == ["partner.alpha.native_nt_raw_device_open_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        open_alerts = [
+            alert for alert in alerts
+            if "api:CreateFileW" in alert["event"].get("labels", [])
+            and expected_path in str(
+                alert["event"]["object"].get("file_path", "")).lower()
+        ]
+        assert open_alerts, alerts
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_raw_disk_writable_mapping_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["section"],
+            "apis": ["NtCreateSection"],
+            "remote_only": False,
+        }, "partner.alpha.native_rawdisk_section_block")
+
+        payload = _run_probe(pipe_name, operation="devmapwrite")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 48, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == "devmapwrite", payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "section" and row.get("api") == "NtCreateSection"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == ["partner.alpha.native_rawdisk_section_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        section_alerts = [
+            alert for alert in alerts
+            if "api:NtCreateSection" in alert["event"].get("labels", [])
+        ]
+        assert section_alerts, alerts
+        assert "harddiskdreamavprobe" in str(
+            section_alerts[-1]["event"]["object"].get("file_path", "")).lower()
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_raw_disk_section_ex_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["section"],
+            "apis": ["NtCreateSectionEx"],
+            "remote_only": False,
+        }, "partner.alpha.native_rawdisk_section_ex_block")
+
+        payload = _run_probe(pipe_name, operation="ntsectionex")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 48, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == "ntsectionex", payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "section" and row.get("api") == "NtCreateSectionEx"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == ["partner.alpha.native_rawdisk_section_ex_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        section_alerts = [
+            alert for alert in alerts
+            if "api:NtCreateSectionEx" in alert["event"].get("labels", [])
+        ]
+        assert section_alerts, alerts
+        assert "harddiskdreamavprobe" in str(
+            section_alerts[-1]["event"]["object"].get("file_path", "")).lower()
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_duplicated_raw_disk_handle_write_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["device_write"],
+            "apis": ["WriteFile"],
+            "remote_only": False,
+        }, "partner.alpha.native_duplicated_rawdisk_write_block")
+
+        payload = _run_probe(pipe_name, operation="dupdevicewrite")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 49, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == "dupdevicewrite", payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "device_write" and row.get("api") == "WriteFile"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == [
+            "partner.alpha.native_duplicated_rawdisk_write_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        write_alerts = [
+            alert for alert in alerts
+            if "api:WriteFile" in alert["event"].get("labels", [])
+        ]
+        assert write_alerts, alerts
+        obj = write_alerts[-1]["event"]["object"]
+        assert "harddiskdreamavprobe" in str(obj.get("file_path", "")).lower(), obj
+        assert obj.get("size") == 4, obj
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_relative_nt_raw_device_open_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["device_open"],
+            "apis": ["NtCreateFile"],
+            "remote_only": False,
+        }, "partner.alpha.native_relative_raw_device_open_block")
+
+        payload = _run_probe(pipe_name, operation="reldevicewrite")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["hooks"] >= 49, payload
+        assert payload["failed"] == 0, payload
+        assert payload["connected"] == 1, payload
+        assert payload["operation"] == "reldevicewrite", payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        assert payload["blocked"] == 1, payload
+
+        recent_rows = service.handle_request(peer, "api_guard.status", {})["recent"]
+        matches = [
+            row for row in recent_rows
+            if row.get("operation") == "device_open" and row.get("api") == "NtCreateFile"
+        ]
+        assert matches, recent_rows
+        assert matches[-1]["block"] is True, matches[-1]
+        assert matches[-1]["rule_ids"] == [
+            "partner.alpha.native_relative_raw_device_open_block"]
+
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        open_alerts = [
+            alert for alert in alerts
+            if "api:NtCreateFile" in alert["event"].get("labels", [])
+        ]
+        assert open_alerts, alerts
+        assert "harddiskdreamavprobe" in str(
+            open_alerts[-1]["event"]["object"].get("file_path", "")).lower()
+    finally:
+        _stop_loader(server, thread)
+
+
 def test_native_token_information_set_audited_and_blocked(tmp_path):
     _require_binary()
     service, registry, server, thread, pipe_name = _start_loader(tmp_path)
@@ -696,7 +1030,8 @@ def test_native_file_and_device_operation_hooks_blocked(tmp_path):
         service.handle_request(peer, "rules.create", {"rule": instantiate_template(
             "api_call_guard", {
                 "operations": ["device_open", "device_control"],
-                "apis": ["CreateFileW", "DeviceIoControl", "NtDeviceIoControlFile"],
+                "apis": ["CreateFileW", "DeviceIoControl", "NtDeviceIoControlFile",
+                         "NtFsControlFile"],
                 "remote_only": False,
             }, enforcement="block", rule_id="partner.alpha.native_device_ops_block")})
         cases = [
@@ -707,6 +1042,8 @@ def test_native_file_and_device_operation_hooks_blocked(tmp_path):
             ("devopen", "CreateFileW", "device_open"),
             ("deviceio", "DeviceIoControl", "device_control"),
             ("ntdeviceio", "NtDeviceIoControlFile", "device_control"),
+            ("ntfslock", "NtFsControlFile", "device_control"),
+            ("ntfsdismount", "NtFsControlFile", "device_control"),
         ]
         for operation, api_name, normalized_op in cases:
             payload = _run_probe(pipe_name, operation=operation)
@@ -725,8 +1062,14 @@ def test_native_file_and_device_operation_hooks_blocked(tmp_path):
         assert by_api["DeleteFileW"]["file_path"].endswith("_source.tmp")
         assert by_api["MoveFileExW"]["file_target"].endswith("_target.tmp")
         assert by_api["CreateFileW"]["file_path"] == r"\\.\PhysicalDrive0"
-        assert by_api["DeviceIoControl"]["ioctl_code"] == 0x00070004
-        assert by_api["NtDeviceIoControlFile"]["ioctl_code"] == 0x00070004
+        assert by_api["DeviceIoControl"]["ioctl_code"] == 0x0007C100
+        assert by_api["NtDeviceIoControlFile"]["ioctl_code"] == 0x0007C100
+        fs_codes = {
+            alert["event"]["object"].get("ioctl_code")
+            for alert in alerts
+            if "api:NtFsControlFile" in alert["event"].get("labels", [])
+        }
+        assert fs_codes == {0x00090018, 0x00090020}, fs_codes
     finally:
         _stop_loader(server, thread)
 
@@ -770,5 +1113,219 @@ def test_native_extended_management_hooks_blocked(tmp_path):
         assert by_api["LdrLoadDll"]["module"].lower().endswith("dreamavprobefake.dll")
         assert "DreamAVApiHookProbeRegCreate" in by_api["RegCreateKeyExW"]["registry_path"]
         assert by_api["RegSetKeyValueW"]["value_name"] == "ProbeValue"
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_dll_search_path_and_relative_module_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["module_load"],
+            "apis": ["SetDllDirectoryW", "AddDllDirectory", "LdrLoadDll"],
+            "remote_only": False,
+        }, "partner.alpha.native_dll_search_block")
+        cases = [
+            ("setdlldir", "SetDllDirectoryW"),
+            ("adddlldir", "AddDllDirectory"),
+            ("ldrloadrel", "LdrLoadDll"),
+        ]
+        for operation, api_name in cases:
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            assert payload["last_error"] == 5, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == "module_load", (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        assert by_api["SetDllDirectoryW"]["module"].lower().endswith("dreamavdllprobe")
+        assert by_api["AddDllDirectory"]["module"].lower().endswith("dreamavdllprobe")
+        # 相对路径加载必须被解析为绝对路径后上报，而不是像旧版一样直接放过。
+        assert by_api["LdrLoadDll"]["module"].lower().endswith("dreamavprobefake.dll")
+        assert ":\\" in by_api["LdrLoadDll"]["module"]
+        assert not by_api["LdrLoadDll"]["module"].startswith(".\\")
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_process_creation_from_section_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["process_create"],
+            "apis": ["NtCreateProcessEx"],
+            "remote_only": False,
+        }, "partner.alpha.native_section_process_block")
+        payload = _run_probe(pipe_name, operation="ntcreateprocessex")
+        assert payload["start"] == 0, payload
+        assert payload["stop"] == 0, payload
+        assert payload["failed"] == 0, payload
+        assert payload["blocked"] == 1, payload
+        assert payload["ok"] == 0, payload
+        assert payload["last_error"] == 5, payload
+        recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+        assert recent["api"] == "NtCreateProcessEx", recent
+        assert recent["operation"] == "process_create", recent
+        assert recent["block"] is True, recent
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        assert by_api["NtCreateProcessEx"]["section_handle"] == 0x1234
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_module_link_creation_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        _create_api_block_rule(service, peer, {
+            "operations": ["file_write"],
+            "apis": ["CreateHardLinkW", "CreateSymbolicLinkW"],
+            "remote_only": False,
+        }, "partner.alpha.native_module_link_block")
+        cases = [
+            ("hardlink", "CreateHardLinkW"),
+            ("symlink", "CreateSymbolicLinkW"),
+        ]
+        for operation, api_name in cases:
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            assert payload["last_error"] == 5, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == "file_write", (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        for api_name in ("CreateHardLinkW", "CreateSymbolicLinkW"):
+            obj = by_api[api_name]
+            assert obj["file_path"].lower().endswith("dreamavprobelink.dll")
+            assert obj["file_target"].lower().endswith("dreamavprobetarget.dll")
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_modern_injection_api_hooks_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        cases = [
+            ("apcex", "apc", "NtQueueApcThreadEx"),
+            ("apcex2", "apc", "NtQueueApcThreadEx2"),
+            ("queuedapc2", "apc", "QueueUserAPC2"),
+            ("ntcreatethread", "thread_create", "NtCreateThread"),
+            ("allocvmex", "alloc", "NtAllocateVirtualMemoryEx"),
+            ("mapviewex", "mapview", "NtMapViewOfSectionEx"),
+            ("unmapviewex", "unmap", "NtUnmapViewOfSectionEx"),
+        ]
+        for index, (operation, op_family, api_name) in enumerate(cases):
+            _create_api_block_rule(service, peer, {
+                "operations": [op_family],
+                "apis": [api_name],
+                "remote_only": True,
+            }, f"partner.alpha.native_modern_block_{index}")
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            assert payload["last_error"] == 5, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == op_family, (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        for _, _, api_name in cases:
+            assert api_name in by_api, (api_name, sorted(by_api))
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_wow64_and_legacy_process_creation_hooks_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        cases = [
+            ("wow64setctx", "set_context", "Wow64SetThreadContext", True),
+            ("wow64suspend", "suspend", "Wow64SuspendThread", True),
+            ("ntcreateprocess", "process_create", "NtCreateProcess", False),
+        ]
+        for index, (operation, op_family, api_name, remote_only) in enumerate(cases):
+            _create_api_block_rule(service, peer, {
+                "operations": [op_family],
+                "apis": [api_name],
+                "remote_only": remote_only,
+            }, f"partner.alpha.native_wow64_legacy_block_{index}")
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            assert payload["last_error"] == 5, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == op_family, (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        for _, _, api_name, _ in cases:
+            assert api_name in by_api, (api_name, sorted(by_api))
+        assert by_api["NtCreateProcess"]["section_handle"] == 0x1234
+    finally:
+        _stop_loader(server, thread)
+
+
+def test_native_alert_resume_process_control_and_reflection_hooks_blocked(tmp_path):
+    _require_binary()
+    service, registry, server, thread, pipe_name = _start_loader(tmp_path)
+    try:
+        peer = registry.get(PEER_A)
+        cases = [
+            ("ntalertresume", "resume", "NtAlertResumeThread", True),
+            ("ntsuspendproc", "suspend", "NtSuspendProcess", True),
+            ("ntresumeproc", "resume", "NtResumeProcess", True),
+            ("rtlreflection", "process_create", "RtlCreateProcessReflection", False),
+        ]
+        for index, (operation, op_family, api_name, remote_only) in enumerate(cases):
+            _create_api_block_rule(service, peer, {
+                "operations": [op_family],
+                "apis": [api_name],
+                "remote_only": remote_only,
+            }, f"partner.alpha.native_resume_reflection_block_{index}")
+            payload = _run_probe(pipe_name, operation=operation)
+            assert payload["start"] == 0, (operation, payload)
+            assert payload["stop"] == 0, (operation, payload)
+            assert payload["failed"] == 0, (operation, payload)
+            assert payload["blocked"] == 1, (operation, payload)
+            assert payload["ok"] == 0, (operation, payload)
+            assert payload["last_error"] == 5, (operation, payload)
+            recent = service.handle_request(peer, "api_guard.status", {})["recent"][-1]
+            assert recent["api"] == api_name, (operation, recent)
+            assert recent["operation"] == op_family, (operation, recent)
+            assert recent["block"] is True, (operation, recent)
+        alerts = service.handle_request(peer, "alerts.list", {})["events"]
+        by_api = _alerts_by_api(alerts)
+        for _, _, api_name, _ in cases:
+            assert api_name in by_api, (api_name, sorted(by_api))
     finally:
         _stop_loader(server, thread)

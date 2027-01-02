@@ -71,19 +71,45 @@ def test_firewall_event_uses_firewall_category_and_warning_level(tmp_path: Path)
 
 
 def test_app_start_exit_and_abnormal_logs(tmp_path: Path):
-    log_path = tmp_path / "guard.jsonl"
-    start = record_app_start(log_path, "图形界面启动", version="0.37.8", pid=4321)
-    exit_ev = record_app_exit(log_path, "用户通过界面确认退出", version="0.37.8", pid=4321)
-    abnormal = record_app_exit(log_path, "未捕获异常：RuntimeError: boom", abnormal=True, version="0.37.8")
+    import logging
+
+    logger = logging.getLogger("dreamav.lifecycle")
+    old_level = logger.level
+    captured: list[logging.LogRecord] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record)
+
+    handler = _Handler()
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        start = record_app_start("图形界面启动", version="0.37.8", pid=4321)
+        exit_ev = record_app_exit("用户通过界面确认退出", version="0.37.8", pid=4321)
+        abnormal = record_app_exit("未捕获异常：RuntimeError: boom", abnormal=True, version="0.37.8")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
     assert start["_persisted"] and exit_ev["_persisted"] and abnormal["_persisted"]
-    rows = _lines(log_path)
-    assert [row["action"] for row in rows] == ["app_start", "app_exit", "app_exit_abnormal"]
-    assert rows[0]["detail"] == "启动：图形界面启动"
-    assert rows[1]["detail"].startswith("退出：")
-    assert rows[2]["verdict"] == "error"
+    assert [e["action"] for e in (start, exit_ev, abnormal)] == ["app_start", "app_exit", "app_exit_abnormal"]
+    assert [r.levelno for r in captured] == [logging.INFO, logging.INFO, logging.ERROR]
+    assert captured[0].getMessage().startswith("程序启动：图形界面启动")
+    assert "版本 0.37.8" in captured[0].getMessage()
+    assert captured[1].getMessage().startswith("程序退出：用户通过界面确认退出")
+    assert captured[2].getMessage().startswith("程序异常退出：未捕获异常")
+    # 程序本体启停属于运行日志，不再写入主动防御日志 guard.jsonl
+    assert not (tmp_path / "guard.jsonl").exists()
+
+
+def test_parse_guard_ignores_legacy_app_lifecycle_rows(tmp_path: Path):
+    log_path = tmp_path / "guard.jsonl"
+    record_system_event(log_path, "app_start", "图形界面启动", pid=4321)
+    record_system_event(log_path, "app_exit", "用户通过界面确认退出", pid=4321)
+    record_system_event(log_path, "process_create", "进程创建：demo.exe（PID 123）")
     records, errors = _parse_guard(log_path.read_text(encoding="utf-8"))
     assert errors == 0
-    assert records[2]["level"] == "error"
+    assert [rec["action"] for rec in records] == ["process_create"]
 
 
 def test_audit_log_important_mode_persists_lifecycle(tmp_path: Path):
@@ -229,23 +255,39 @@ def test_install_whitelist_update_and_execution_rule_update(tmp_path: Path):
 
 
 def test_webapi_app_lifecycle_records_to_root(tmp_path: Path):
+    import logging
+
     from dreamav.gui_web.api import WebApi
 
     api = object.__new__(WebApi)
     api.root = str(tmp_path)
     api._exit_reason = ""
-    start = api.record_app_start("图形界面启动")
-    assert start.get("_persisted") is True
-    api._exit_requested = __import__("threading").Event()
-    api.request_exit()
-    assert api.last_exit_reason() == "用户通过界面确认退出"
-    assert api.consume_exit_request() is True
-    exit_ev = api.record_app_exit(api.last_exit_reason(), abnormal=False)
-    assert exit_ev.get("_persisted") is True
-    log_path = tmp_path / "data" / "logs" / "guard.jsonl"
-    rows = _lines(log_path)
-    assert [r["action"] for r in rows] == ["app_start", "app_exit"]
-    assert rows[1]["detail"] == "退出：用户通过界面确认退出"
+    logger = logging.getLogger("dreamav.lifecycle")
+    old_level = logger.level
+    captured: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    handler = _Handler()
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        start = api.record_app_start("图形界面启动")
+        api._exit_requested = __import__("threading").Event()
+        api.request_exit()
+        assert api.last_exit_reason() == "用户通过界面确认退出"
+        assert api.consume_exit_request() is True
+        exit_ev = api.record_app_exit(api.last_exit_reason(), abnormal=False)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert start.get("_persisted") is True and exit_ev.get("_persisted") is True
+    assert captured[0].startswith("程序启动：图形界面启动")
+    assert captured[1].startswith("程序退出：用户通过界面确认退出")
+    # 不再写主动防御日志
+    assert not (tmp_path / "data" / "logs" / "guard.jsonl").exists()
 
 def test_guard_system_events_configure_toggles_monitor_runtime(tmp_path: Path):
     from dreamav.guard.core import Guard

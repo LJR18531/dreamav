@@ -288,9 +288,11 @@ static VOID DreamAVProcessNotify(_In_ PEPROCESS Process, _In_ HANDLE ProcessId,
     }
 
     RtlZeroMemory(&imagePath, sizeof(imagePath));
-    imageBuffer = (PWCHAR)ExAllocatePoolWithTag(
+    /* Keep the down-level allocator; initialize explicitly on all Win10 builds. */
+    imageBuffer = (PWCHAR)ExAllocatePoolUninitialized(
         NonPagedPoolNx, DREAMAV_MAX_PROCESS_CHARS * sizeof(WCHAR), DREAMAV_TAG);
     if (imageBuffer != NULL) {
+        RtlZeroMemory(imageBuffer, DREAMAV_MAX_PROCESS_CHARS * sizeof(WCHAR));
         knownPath = DreamAVGetDosImagePath(CreateInfo, imageBuffer,
                                            DREAMAV_MAX_PROCESS_CHARS, &imagePath);
     }
@@ -333,4 +335,3 @@ VOID DreamAVProcessShutdown(VOID)
         g_ProcessRegistered = FALSE;
     }
 }
-

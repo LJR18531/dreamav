@@ -141,7 +141,7 @@ def test_rust_apirules_uses_direct_c_abi_loader(monkeypatch: pytest.MonkeyPatch)
         assert rp._rust_ensure_loaded() is True
         status = rp.rust_backend_status()
         assert status["state"] == "ready"
-        assert status["rule_count"] == len(rp.BUILTIN_API_RULES) == 761
+        assert status["rule_count"] == len(rp.BUILTIN_API_RULES) == 825
         assert status["load_mode"] == "direct-c-abi"
         assert status["load_ms"] > 0
     finally:
@@ -181,7 +181,7 @@ def test_rust_apirules_falls_back_to_json_dispatch_for_old_dll(monkeypatch: pyte
         status = rp.rust_backend_status()
         assert status["state"] == "ready"
         assert status["load_mode"] == "json-dispatch"
-        assert status["rule_count"] == 761
+        assert status["rule_count"] == 825
         assert calls == ["apirules.load"]
     finally:
         rp._RUST_STATE = saved["state"]

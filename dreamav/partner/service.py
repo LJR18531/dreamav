@@ -1220,10 +1220,10 @@ class LoaderService:
                     "self_protection_declarations": True,
                     "file_protection": True,
                     "network_control": True,
-                    "ppl_like_protection": True,
+                    "ppl_like_protection": isinstance(self.backend, MockBackend),
                     "all_drivers_callable": True,
                     "drivers": ["kernel", "filter", "wfp", "arp", "guard", "api_guard"],
-                    "boot_guard": True,
+                    "boot_guard": isinstance(self.backend, MockBackend),
                     "arp_guard": True,
                     "guard_event_rules": True,
                     "guard_event_background_poll": True,
@@ -1518,6 +1518,8 @@ class LoaderService:
                     normalizer = normalize_boot_guard_event
                 elif driver_id == "arp" and action_id == "events":
                     normalizer = normalize_arp_event
+                elif driver_id == "api_guard" and action_id == "events":
+                    normalizer = normalize_api_guard_event
             if normalizer is not None:
                 evaluated = self._evaluate_guard_payload_locked(payload, normalizer)
                 payload = dict(payload)

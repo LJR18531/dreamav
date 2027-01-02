@@ -579,3 +579,224 @@ def test_truncated_gzip_keeps_partial_output_and_reports_error() -> None:
     assert errors and "gzip decompress failed" in errors[0]
     assert captured and b"MALWARE_PAYLOAD" in captured[0][1]
     assert captured[0][2] > len(captured[0][1])
+
+
+def test_plain_zip_renamed_to_docx_is_scanned_as_archive(tmp_path) -> None:
+    engine = _make_engine()
+    inner = _zip_bytes({"payload.dll": b"MALWARE_PAYLOAD"})
+    renamed = _zip_bytes({"readme.txt": b"hello", "inner.zip": inner})
+    sample = tmp_path / "renamed.docx"
+    sample.write_bytes(renamed)
+
+    engine._scan_blob = lambda blob, label, **kw: (
+        _fake_blob_result(Verdict.MALICIOUS, "Motif:Backdoor.Generic")
+        if blob == b"MALWARE_PAYLOAD" else _fake_blob_result(Verdict.CLEAN, "", ["clean"])
+    )
+    result = engine._scan_path(sample, "renamed.docx", None, 10 * 1024 * 1024, 2, True)
+    assert result["kind"] == "archive"
+    assert result["top_rank"] == 3
+    assert any(d["file_path"].endswith("inner.zip/payload.dll") for d in result["details"])
+
+
+def test_real_ooxml_supplement_scans_nested_zip_and_magic_pe(tmp_path) -> None:
+    engine = _make_engine()
+    docx = _zip_bytes({
+        "[Content_Types].xml": b"<Types/>",
+        "word/document.xml": b"<w:document/>",
+        "word/media/image1.png": b"MZ" + b"PE\x00\x00" + b"\x00" * 100,
+        "word/embeddings/nested.zip": _zip_bytes({"payload.dll": b"MALWARE_PAYLOAD"}),
+    })
+    sample = tmp_path / "real.docx"
+    sample.write_bytes(docx)
+
+    def fake_scan(blob, label, **kwargs):
+        if blob == b"MALWARE_PAYLOAD" or blob.startswith(b"MZ"):
+            return _fake_blob_result(Verdict.MALICIOUS, "Neuron!Tree:Trojan.Generic")
+        return _fake_blob_result(Verdict.CLEAN, "", ["clean"])
+
+    engine._scan_blob = fake_scan
+    result = engine._scan_path(sample, "real.docx", None, 10 * 1024 * 1024, 2, True)
+    assert result["top_rank"] == 3
+    paths = [d["file_path"] for d in result["details"]]
+    assert any(p.endswith("word/media/image1.png") for p in paths)
+    assert any(p.endswith("nested.zip/payload.dll") for p in paths)
+
+
+def test_real_ooxml_corrupt_nested_archive_surfaces_extraction_error(tmp_path) -> None:
+    engine = _make_engine()
+    truncated_zip = _zip_bytes({"payload.dll": b"x" * 128})[:24]
+    docx = _zip_bytes({
+        "[Content_Types].xml": b"<Types/>",
+        "word/embeddings/broken.zip": truncated_zip,
+    })
+    sample = tmp_path / "broken_member.docx"
+    sample.write_bytes(docx)
+    engine._scan_blob = lambda blob, label, **kw: _fake_blob_result(Verdict.CLEAN, "", ["clean"])
+    result = engine._scan_path(sample, "broken_member.docx", None, 10 * 1024 * 1024, 2, True)
+    assert result["kind"] == "archive"
+    assert result["archive_errors"]
+    class _Path:
+        name = "broken_member.docx"
+    payload, code, _msg = engine._build_response(
+        "t_err", "C:/x/broken_member.docx", "broken_member.docx", None, result, _Path(),
+    )
+    assert code == "ERR_EXTRACTION"
+    assert payload["engine_status"]["code"] == "ERR_EXTRACTION"
+
+
+def test_whitelisted_benign_file_is_not_promoted_by_double_extension(tmp_path) -> None:
+    engine = _make_engine()
+    sample = tmp_path / "invoice.pdf.exe"
+    sample.write_bytes(b"trusted content")
+    engine._scan_blob = lambda blob, label, **kw: _fake_blob_result(
+        Verdict.CLEAN, "", ["SHA256 命中本机白名单（受信任文件）"],
+    )
+    result = engine._scan_path(sample, "invoice.pdf.exe", None, 1024 * 1024, 2, True)
+    assert result["kind"] == "file"
+    assert engine._verdict_of(result["result"]) == "Benign"
+
+
+def test_whitelisted_benign_container_not_raised_by_supplement() -> None:
+    engine = _make_engine()
+    blob = _fake_blob_result(Verdict.CLEAN, "", ["SHA256 命中本机白名单（受信任文件）"])
+    blob["kind"] = "file"
+    supplement = {
+        "details": [{
+            "file_path": "trusted.docx/scripts/run.ps1",
+            "threat_name": "Heur:Script.Downloader", "verdict": "Suspicious",
+        }],
+        "top_rank": 2, "top_threat": "Heur:Script.Downloader",
+        "limited": False, "size_limited": False, "errors": [], "notes": [],
+    }
+    merged = engine._merge_container_supplement(blob, supplement, "trusted.docx")
+    assert merged is blob
+    assert merged["kind"] == "file"
+    assert engine._verdict_of(merged["result"]) == "Benign"
+
+
+def test_undetected_file_confidence_is_zero() -> None:
+    res = ScanResult(
+        path="x.bin", sha256="", size=1, verdict=Verdict.CLEAN, score=0.0,
+        detection="", reasons=["clean"],
+    )
+    assert BrewTotalEngine._confidence(res, "Undetected") == 0.0
+
+
+def test_entry_cap_stops_reading_remaining_zip_members(monkeypatch) -> None:
+    engine = _make_engine()
+    monkeypatch.setattr(bt, "MAX_ENTRIES", 3)
+    data = _zip_bytes({f"doc{i:02d}.txt": b"benign" for i in range(12)})
+    engine._scan_blob = lambda blob, label, **kw: _fake_blob_result(Verdict.CLEAN, "", ["clean"])
+    opened = 0
+    original_open = zipfile.ZipFile.open
+
+    def counting_open(self, *args, **kwargs):
+        nonlocal opened
+        opened += 1
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", counting_open)
+    result = engine._scan_archive(data, "many.zip", 10 * 1024 * 1024, 2, True)
+    assert opened <= 4  # MAX_ENTRIES + 1（发现超限后立即停止继续解压）
+    assert any("entry cap" in n for n in result["limit_notes"])
+
+
+def test_concatenated_gzip_members_are_both_decompressed() -> None:
+    engine = _make_engine()
+    data = gzip.compress(b"FIRST_PART_") + gzip.compress(b"SECOND_PART")
+    captured: list[tuple[str, bytes, int]] = []
+    errors: list[str] = []
+    engine._read_gzip(
+        data, lambda name, blob, size_hint=None: captured.append((name, blob, size_hint or 0)),
+        errors, 10 * 1024 * 1024, name_hint="multi.bin", cancel=None,
+    )
+    assert errors == []
+    assert captured and captured[0][1] == b"FIRST_PART_SECOND_PART"
+
+
+def test_protocol_io_keeps_stdout_when_stderr_redirect_fails(tmp_path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    log_path = tmp_path / "protocol.log"
+    script = (
+        "import os, sys\n"
+        "from dreamav.protocol.brewtotal import _ProtocolIO\n"
+        "os.close(2)\n"
+        f"io = _ProtocolIO({str(log_path)!r})\n"
+        "io.send({'engine_status': {'code': 'SUCCESS', 'message': 'ok'}})\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(bt.PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert lines and json.loads(lines[-1])["engine_status"]["code"] == "SUCCESS"
+
+
+def test_double_extension_does_not_mask_engine_error(tmp_path) -> None:
+    engine = _make_engine()
+    sample = tmp_path / "invoice.pdf.exe"
+    sample.write_bytes(b"payload")
+    err = ScanResult(
+        path="", sha256="", size=7, verdict=Verdict.ERROR, score=0.0,
+        detection="", reasons=[], error="engine boom",
+    )
+    engine._scan_blob = lambda blob, label, **kw: {
+        "result": err, "details": [], "archive_errors": [], "kind": "file",
+    }
+    result = engine._scan_path(sample, "invoice.pdf.exe", None, 1024 * 1024, 2, True)
+    assert result["kind"] == "file"
+    assert result["result"] is err
+
+    class _Path:
+        name = "invoice.pdf.exe"
+
+    payload, code, _msg = engine._build_response(
+        "t_engine_err", "C:/x/invoice.pdf.exe", "invoice.pdf.exe", None, result, _Path(),
+    )
+    assert code == "ERR_INTERNAL"
+    assert payload["engine_status"]["code"] == "ERR_INTERNAL"
+
+
+def test_container_engine_error_preserved_with_supplement_limit_note() -> None:
+    engine = _make_engine()
+    err = ScanResult(
+        path="", sha256="", size=7, verdict=Verdict.ERROR, score=0.0,
+        detection="", reasons=[], error="engine boom",
+    )
+    blob = {"result": err, "details": [], "archive_errors": [], "kind": "file"}
+    supplement = {
+        "details": [], "top_rank": -1, "top_threat": None,
+        "limited": True, "size_limited": False, "errors": [], "notes": [],
+    }
+    merged = engine._merge_container_supplement(blob, supplement, "a.docx")
+    assert merged is blob
+    assert merged["kind"] == "file"
+
+
+def test_aes_encrypted_docx_container_scans_payload_member(tmp_path) -> None:
+    pyzipper = pytest.importorskip("pyzipper")
+    engine = _make_engine()
+    buf = io.BytesIO()
+    with pyzipper.AESZipFile(
+        buf, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES,
+    ) as zf:
+        zf.setpassword(b"infected")
+        zf.writestr("[Content_Types].xml", b"<Types/>")
+        zf.writestr("payload.exe", b"MALWARE_PAYLOAD")
+    sample = tmp_path / "encrypted_app.docx"
+    sample.write_bytes(buf.getvalue())
+    engine._scan_blob = lambda blob, label, **kw: (
+        _fake_blob_result(Verdict.MALICIOUS, "Motif:Backdoor.Generic")
+        if blob == b"MALWARE_PAYLOAD" else _fake_blob_result(Verdict.CLEAN, "", ["clean"])
+    )
+    result = engine._scan_path(sample, "encrypted_app.docx", None, 10 * 1024 * 1024, 2, True)
+    assert result["top_rank"] == 3
+    assert any(d["file_path"].endswith("payload.exe") for d in result["details"])
+

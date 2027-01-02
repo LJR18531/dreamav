@@ -14,28 +14,48 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..scan import (
+    app_control_audit,
+    attack_surface_audit,
+    autorun_policy_audit,
     cert_health,
     clock_sync_audit,
     connection_audit,
     crash_doctor,
+    credential_security_audit,
+    defender_audit,
     disk_health,
     eventlog_audit,
     exploit_mitigation_audit,
     firewall_guard,
+    firewall_profile_audit,
+    ifeo_security_audit,
     installer_update_audit,
     junk_cleaner,
     local_account_audit,
+    name_resolution_audit,
+    netlogon_ldap_audit,
+    network_discovery_audit,
+    office_macro_audit,
     path_env_audit,
     platform_security_audit,
     port_exposure,
+    powershell_policy_audit,
     print_security_audit,
+    proxy_security_audit,
     recovery_readiness_audit,
+    remote_access_audit,
+    rdp_security_audit,
+    script_host_audit,
+    smartscreen_audit,
+    smb_protocol_audit,
     system_repair,
     tls_security_audit,
+    uac_security_audit,
     uninstall_leftover,
     usb_storage_audit,
     wifi_security_audit,
     windows_update,
+    winlogon_integrity_audit,
 )
 from .experience import ExperienceCenter
 from .popup_guard import PopupGuard
@@ -131,6 +151,26 @@ class SecuritySuite:
                 {"id": "wifi_security", "label": "Wi-Fi 与 WLAN 配置安全体检", "ready": os.name == "nt"},
                 {"id": "installer_update", "label": "Windows Installer 提权与更新源策略体检", "ready": os.name == "nt"},
                 {"id": "exploit_mitigation", "label": "系统漏洞利用缓解配置体检", "ready": os.name == "nt"},
+                {"id": "defender_audit", "label": "Microsoft Defender 防护配置与排除项体检", "ready": os.name == "nt"},
+                {"id": "rdp_security", "label": "远程桌面（RDP）安全配置体检", "ready": os.name == "nt"},
+                {"id": "office_macro", "label": "Microsoft Office 宏安全与受信任位置体检", "ready": os.name == "nt"},
+                {"id": "credential_security", "label": "Windows 凭据保护与登录凭据配置体检", "ready": os.name == "nt"},
+                {"id": "app_control", "label": "AppLocker / WDAC 与漏洞驱动阻止列表体检", "ready": os.name == "nt"},
+                {"id": "uac_security", "label": "UAC 与管理员令牌策略体检", "ready": os.name == "nt"},
+                {"id": "smb_protocol", "label": "SMB 协议、签名与空会话安全体检", "ready": os.name == "nt"},
+                {"id": "firewall_profile", "label": "Windows 防火墙配置文件开关体检", "ready": os.name == "nt"},
+                {"id": "remote_access", "label": "WinRM / RemoteRegistry / Telnet / OpenSSH 远程访问体检", "ready": os.name == "nt"},
+                {"id": "netlogon_ldap", "label": "Netlogon 安全通道与域控 LDAP 签名/通道绑定体检", "ready": os.name == "nt"},
+                {"id": "powershell_policy", "label": "PowerShell 日志策略与执行策略体检", "ready": os.name == "nt"},
+                {"id": "attack_surface", "label": "Defender 受控文件夹访问 / 网络保护 / ASR 体检", "ready": os.name == "nt"},
+                {"id": "winlogon_integrity", "label": "Winlogon 登录链完整性体检", "ready": os.name == "nt"},
+                {"id": "smartscreen", "label": "SmartScreen 与 Web 内容信誉防护体检", "ready": os.name == "nt"},
+                {"id": "name_resolution", "label": "LLMNR / NetBIOS / mDNS 名称解析体检", "ready": os.name == "nt"},
+                {"id": "network_discovery", "label": "网络发现与 WebDAV 客户端服务体检", "ready": os.name == "nt"},
+                {"id": "ifeo_security", "label": "IFEO 与 SilentProcessExit 劫持配置体检", "ready": os.name == "nt"},
+                {"id": "proxy_security", "label": "WinINET 代理与 PAC 自动配置体检", "ready": os.name == "nt"},
+                {"id": "script_host", "label": "Windows 脚本宿主与脚本文件关联体检", "ready": os.name == "nt"},
+                {"id": "autorun_policy", "label": "自动播放与自动运行策略体检", "ready": os.name == "nt"},
             ],
         }
 
@@ -380,6 +420,86 @@ class SecuritySuite:
     # ------------------------------------------------------------ 系统漏洞利用缓解配置体检
     def exploit_mitigation_scan(self) -> dict[str, Any]:
         return exploit_mitigation_audit.scan_exploit_mitigations()
+
+    # ------------------------------------------------------------ Microsoft Defender 防护配置与排除项体检
+    def defender_audit_scan(self) -> dict[str, Any]:
+        return defender_audit.scan_defender_audit()
+
+    # ------------------------------------------------------------ 远程桌面（RDP）安全配置体检
+    def rdp_security_scan(self) -> dict[str, Any]:
+        return rdp_security_audit.scan_rdp_security()
+
+    # ------------------------------------------------------------ Microsoft Office 宏安全与受信任位置体检
+    def office_macro_scan(self) -> dict[str, Any]:
+        return office_macro_audit.scan_office_macro_audit()
+
+    # ------------------------------------------------------------ Windows 凭据保护配置体检
+    def credential_security_scan(self) -> dict[str, Any]:
+        return credential_security_audit.scan_credential_security()
+
+    # ------------------------------------------------------------ 应用程序控制与漏洞驱动阻止列表体检
+    def app_control_scan(self) -> dict[str, Any]:
+        return app_control_audit.scan_app_control()
+
+    # ------------------------------------------------------------ UAC 与管理员令牌策略体检
+    def uac_security_scan(self) -> dict[str, Any]:
+        return uac_security_audit.scan_uac_security()
+
+    # ------------------------------------------------------------ SMB 协议、签名与空会话安全体检
+    def smb_protocol_scan(self) -> dict[str, Any]:
+        return smb_protocol_audit.scan_smb_protocol()
+
+    # ------------------------------------------------------------ Windows 防火墙配置文件开关体检
+    def firewall_profile_scan(self) -> dict[str, Any]:
+        return firewall_profile_audit.scan_firewall_profile()
+
+    # ------------------------------------------------------------ 远程访问服务与 WinRM 安全配置体检
+    def remote_access_scan(self) -> dict[str, Any]:
+        return remote_access_audit.scan_remote_access()
+
+    # ------------------------------------------------------------ Netlogon 安全通道与域控 LDAP 体检
+    def netlogon_ldap_scan(self) -> dict[str, Any]:
+        return netlogon_ldap_audit.scan_netlogon_ldap()
+
+    # ------------------------------------------------------------ PowerShell 日志与执行策略体检
+    def powershell_policy_scan(self) -> dict[str, Any]:
+        return powershell_policy_audit.scan_powershell_policy()
+
+    # ------------------------------------------------------------ Defender 攻击面缩减体检
+    def attack_surface_scan(self) -> dict[str, Any]:
+        return attack_surface_audit.scan_attack_surface()
+
+    # ------------------------------------------------------------ Winlogon 登录链完整性体检
+    def winlogon_integrity_scan(self) -> dict[str, Any]:
+        return winlogon_integrity_audit.scan_winlogon_integrity()
+
+    # ------------------------------------------------------------ SmartScreen 信誉防护体检
+    def smartscreen_scan(self) -> dict[str, Any]:
+        return smartscreen_audit.scan_smartscreen()
+
+    # ------------------------------------------------------------ 名称解析安全体检
+    def name_resolution_scan(self) -> dict[str, Any]:
+        return name_resolution_audit.scan_name_resolution()
+
+    # ------------------------------------------------------------ 网络发现服务暴露面体检
+    def network_discovery_scan(self) -> dict[str, Any]:
+        return network_discovery_audit.scan_network_discovery()
+
+    # ------------------------------------------------------------ IFEO 与 SilentProcessExit 劫持配置体检
+    def ifeo_security_scan(self) -> dict[str, Any]:
+        return ifeo_security_audit.scan_ifeo_security()
+
+    # ------------------------------------------------------------ WinINET 代理与 PAC 自动配置体检
+    def proxy_security_scan(self) -> dict[str, Any]:
+        return proxy_security_audit.scan_proxy_security()
+
+    # ------------------------------------------------------------ Windows 脚本宿主与脚本文件关联体检
+    def script_host_scan(self) -> dict[str, Any]:
+        return script_host_audit.scan_script_host()
+
+    # ------------------------------------------------------------ 自动播放与自动运行策略体检
+    def autorun_policy_scan(self) -> dict[str, Any]:
+        return autorun_policy_audit.scan_autorun_policy()
 
     # ------------------------------------------------------------ 入口分派（供 API 使用）
     def dispatch_vault(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

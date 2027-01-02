@@ -90,6 +90,27 @@ const CRITICAL_SYSTEM_PROCESSES: [&str; 6] = [
     "csrss.exe",
     "smss.exe",
 ];
+const INJECTION_SENSITIVE_PROCESSES: [&str; 19] = [
+    "lsass.exe",
+    "winlogon.exe",
+    "wininit.exe",
+    "services.exe",
+    "csrss.exe",
+    "smss.exe",
+    "lsaiso.exe",
+    "explorer.exe",
+    "spoolsv.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "fontdrvhost.exe",
+    "logonui.exe",
+    "userinit.exe",
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "senseir.exe",
+    "nissrv.exe",
+    "mpcmdrun.exe",
+];
 const PROCESS_TERMINATION_CONTROLLERS: [&str; 6] = [
     "services.exe",
     "wininit.exe",
@@ -115,13 +136,15 @@ const DRIVER_SUSPICIOUS_CALLER_PARTS: [&str; 5] = [
     "\\users\\public\\",
     "\\$recycle.bin\\",
 ];
-const SUSPICIOUS_HOOK_PATH_PARTS: [&str; 6] = [
+const SUSPICIOUS_HOOK_PATH_PARTS: [&str; 8] = [
     "\\temp\\",
     "\\appdata\\local\\temp\\",
     "\\appdata\\roaming\\",
     "\\programdata\\",
     "\\users\\public\\",
     "\\downloads\\",
+    "\\$recycle.bin\\",
+    "\\recycler\\",
 ];
 const SUSPICIOUS_CALLER_PARTS: [&str; 8] = [
     "\\temp\\",
@@ -133,7 +156,17 @@ const SUSPICIOUS_CALLER_PARTS: [&str; 8] = [
     "\\$recycle.bin\\",
     "\\recycler\\",
 ];
-const RAW_DEVICE_PREFIXES: [&str; 3] = ["\\\\.\\physicaldrive", "\\\\.\\harddisk", "\\\\.\\volume"];
+const RAW_DEVICE_PREFIXES: [&str; 9] = [
+    "\\\\?\\globalroot\\device\\",
+    "\\\\.\\globalroot\\device\\",
+    "\\??\\globalroot\\device\\",
+    "\\dosdevices\\device\\",
+    "\\device\\",
+    "\\dosdevices\\",
+    "\\\\.\\",
+    "\\\\?\\",
+    "\\??\\",
+];
 const CRITICAL_FILE_PARTS: [&str; 9] = [
     "\\windows\\system32\\config\\",
     "\\windows\\system32\\drivers\\",
@@ -144,6 +177,18 @@ const CRITICAL_FILE_PARTS: [&str; 9] = [
     "\\efi\\microsoft\\boot\\",
     "\\recovery\\",
     "\\system volume information\\",
+];
+const BOOT_CHAIN_WRITE_PARTS: [&str; 10] = [
+    "\\efi\\microsoft\\boot\\",
+    "\\efi\\boot\\",
+    "\\boot\\bcd",
+    "\\bootmgr",
+    "\\recovery\\windowsre\\",
+    "\\windows\\system32\\recovery\\",
+    "\\windows\\system32\\winload.",
+    "\\windows\\system32\\winresume.",
+    "\\windows\\system32\\boot\\winload.",
+    "\\windows\\system32\\boot\\winresume.",
 ];
 const SYSTEM_FILE_PARTS: [&str; 4] = [
     "\\windows\\system32\\",
@@ -157,7 +202,7 @@ const SECURITY_PRODUCT_PARTS: [&str; 4] = [
     "\\securityhealth\\",
     "\\antimalware\\",
 ];
-const SIDELOAD_DLL_NAMES: [&str; 20] = [
+const SIDELOAD_DLL_NAMES: [&str; 40] = [
     "version.dll",
     "winmm.dll",
     "dbghelp.dll",
@@ -178,6 +223,27 @@ const SIDELOAD_DLL_NAMES: [&str; 20] = [
     "edputil.dll",
     "ksuser.dll",
     "secur32.dll",
+    // Union with the high-value side-load candidates covered by the API rulepack.
+    "cryptsp.dll",
+    "dwmapi.dll",
+    "propsys.dll",
+    "mswsock.dll",
+    "wshbth.dll",
+    "mpr.dll",
+    "netutils.dll",
+    "srvcli.dll",
+    "wlbsctrl.dll",
+    "windowscodecs.dll",
+    "d3d9.dll",
+    "usp10.dll",
+    "olepro32.dll",
+    "rasadhlp.dll",
+    "userenv.dll",
+    "winhttp.dll",
+    "ncrypt.dll",
+    "ntasn1.dll",
+    "wldap32.dll",
+    "wintrust.dll",
 ];
 const EXECUTABLE_FILE_SUFFIXES: [&str; 18] = [
     ".exe", ".dll", ".scr", ".com", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".hta", ".bat",
@@ -767,8 +833,10 @@ const NETWORK_HOSTS_MARKERS: [&str; 11] = [
     "takeown",
     "attrib",
 ];
-const DESTRUCTIVE_DISK_IOCTLS: [u32; 7] = [
-    0x00070004, 0x00070048, 0x00070054, 0x0007C018, 0x0007C02C, 0x0007C058, 0x0007C080,
+const DESTRUCTIVE_DISK_IOCTLS: [u32; 11] = [
+    0x0007C008, 0x0007C010, 0x0007C018, 0x0007C02C, 0x0007C04C,
+    0x0007C054, 0x0007C058, 0x0007C100, 0x0007C3CC,
+    0x00090018, 0x00090020,
 ];
 const SECURITY_SERVICES: [&str; 10] = [
     "windefend",
@@ -832,6 +900,7 @@ pub const API_OPERATIONS: &[&str] = &[
     "file_write",
     "device_open",
     "device_control",
+    "device_write",
     "network_download",
     "network_connect",
     "module_load",
@@ -842,6 +911,7 @@ pub const API_OPERATIONS: &[&str] = &[
     "credential_query",
     "debug_attach",
     "clipboard_read",
+    "firmware_set",
 ];
 
 pub const DETECTORS: &[&str] = &[
@@ -962,28 +1032,37 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "ntcreatethread" => ("NtCreateThread", "thread_create", "thread"),
         "rtlcreateuserthread" => ("RtlCreateUserThread", "thread_create", "thread"),
         "queueuserapc" => ("QueueUserAPC", "apc", "thread"),
+        "queueuserapc2" => ("QueueUserAPC2", "apc", "thread"),
         "ntqueueapcthread" => ("NtQueueApcThread", "apc", "thread"),
         "zwqueueapcthread" => ("NtQueueApcThread", "apc", "thread"),
         "ntqueueapcthreadex" => ("NtQueueApcThreadEx", "apc", "thread"),
         "ntqueueapcthreadex2" => ("NtQueueApcThreadEx2", "apc", "thread"),
         "setthreadcontext" => ("SetThreadContext", "set_context", "thread"),
         "wow64setthreadcontext" => ("Wow64SetThreadContext", "set_context", "thread"),
+        "wow64suspendthread" => ("Wow64SuspendThread", "suspend", "thread"),
         "ntsetcontextthread" => ("NtSetContextThread", "set_context", "thread"),
         "zwsetcontextthread" => ("NtSetContextThread", "set_context", "thread"),
         "mapviewoffile" => ("MapViewOfFile", "mapview", "memory"),
         "mapviewoffileex" => ("MapViewOfFileEx", "mapview", "memory"),
         "ntmapviewofsection" => ("NtMapViewOfSection", "mapview", "memory"),
         "zwmapviewofsection" => ("NtMapViewOfSection", "mapview", "memory"),
+        "ntmapviewofsectionex" => ("NtMapViewOfSectionEx", "mapview", "memory"),
+        "zwmapviewofsectionex" => ("NtMapViewOfSectionEx", "mapview", "memory"),
         "unmapviewoffile" => ("UnmapViewOfFile", "unmap", "memory"),
         "ntunmapviewofsection" => ("NtUnmapViewOfSection", "unmap", "memory"),
         "zwunmapviewofsection" => ("NtUnmapViewOfSection", "unmap", "memory"),
+        "ntunmapviewofsectionex" => ("NtUnmapViewOfSectionEx", "unmap", "memory"),
+        "zwunmapviewofsectionex" => ("NtUnmapViewOfSectionEx", "unmap", "memory"),
         "ntcreatesection" => ("NtCreateSection", "section", "memory"),
         "zwcreatesection" => ("NtCreateSection", "section", "memory"),
+        "ntcreatesectionex" => ("NtCreateSectionEx", "section", "memory"),
+        "zwcreatesectionex" => ("NtCreateSectionEx", "section", "memory"),
         "openprocess" => ("OpenProcess", "open_process", "process"),
         "ntopenprocess" => ("NtOpenProcess", "open_process", "process"),
         "zwopenprocess" => ("NtOpenProcess", "open_process", "process"),
         "suspendthread" => ("SuspendThread", "suspend", "thread"),
         "ntsuspendthread" => ("NtSuspendThread", "suspend", "thread"),
+        "ntalertresumethread" => ("NtAlertResumeThread", "resume", "thread"),
         "suspendprocess" => ("SuspendProcess", "suspend", "process"),
         "ntsuspendprocess" => ("NtSuspendProcess", "suspend", "process"),
         "resumethread" => ("ResumeThread", "resume", "thread"),
@@ -1025,6 +1104,11 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "shellexecuteexw" => ("ShellExecuteExW", "process_create", "process"),
         "ntcreateuserprocess" => ("NtCreateUserProcess", "process_create", "process"),
         "rtlcreateuserprocess" => ("RtlCreateUserProcess", "process_create", "process"),
+        "ntcreateprocess" => ("NtCreateProcess", "process_create", "process"),
+        "zwcreateprocess" => ("NtCreateProcess", "process_create", "process"),
+        "ntcreateprocessex" => ("NtCreateProcessEx", "process_create", "process"),
+        "zwcreateprocessex" => ("NtCreateProcessEx", "process_create", "process"),
+        "rtlcreateprocessreflection" => ("RtlCreateProcessReflection", "process_create", "process"),
         "terminateprocess" => ("TerminateProcess", "process_terminate", "process"),
         "ntterminateprocess" => ("NtTerminateProcess", "process_terminate", "process"),
         "zwterminateprocess" => ("NtTerminateProcess", "process_terminate", "process"),
@@ -1050,6 +1134,12 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "changeserviceconfigw" => ("ChangeServiceConfigW", "service", "service"),
         "startservicea" => ("StartServiceA", "service", "service"),
         "startservicew" => ("StartServiceW", "service", "service"),
+        "setfirmwareenvironmentvariablea" => {
+            ("SetFirmwareEnvironmentVariableA", "firmware_set", "firmware")
+        }
+        "setfirmwareenvironmentvariablew" => {
+            ("SetFirmwareEnvironmentVariableW", "firmware_set", "firmware")
+        }
         "openscmanagera" => ("OpenSCManagerA", "service", "service"),
         "openscmanagerw" => ("OpenSCManagerW", "service", "service"),
         "createfilea" => ("CreateFileA", "pipe_open", "pipe"),
@@ -1133,6 +1223,10 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "deletefilew" => ("DeleteFileW", "file_delete", "file"),
         "movefileexa" => ("MoveFileExA", "file_move", "file"),
         "movefileexw" => ("MoveFileExW", "file_move", "file"),
+        "createhardlinka" => ("CreateHardLinkA", "file_write", "file"),
+        "createhardlinkw" => ("CreateHardLinkW", "file_write", "file"),
+        "createsymboliclinka" => ("CreateSymbolicLinkA", "file_write", "file"),
+        "createsymboliclinkw" => ("CreateSymbolicLinkW", "file_write", "file"),
         "setfileinformationbyhandle" => ("SetFileInformationByHandle", "file_delete", "file"),
         "ntsetinformationfile" => ("NtSetInformationFile", "file_delete", "file"),
         "zwnsetinformationfile" => ("NtSetInformationFile", "file_delete", "file"),
@@ -1147,6 +1241,14 @@ fn lookup_api(name: &str) -> Option<(&'static str, &'static str, &'static str)> 
         "internetopenurlw" => ("InternetOpenUrlW", "network_download", "network"),
         "winhttpconnect" => ("WinHttpConnect", "network_connect", "network"),
         "ldrloaddll" => ("LdrLoadDll", "module_load", "module"),
+        "loadlibrarya" => ("LoadLibraryA", "module_load", "module"),
+        "loadlibraryw" => ("LoadLibraryW", "module_load", "module"),
+        "loadlibraryexa" => ("LoadLibraryExA", "module_load", "module"),
+        "loadlibraryexw" => ("LoadLibraryExW", "module_load", "module"),
+        "loadpackagedlibrary" => ("LoadPackagedLibrary", "module_load", "module"),
+        "setdlldirectorya" => ("SetDllDirectoryA", "module_load", "module"),
+        "setdlldirectoryw" => ("SetDllDirectoryW", "module_load", "module"),
+        "adddlldirectory" => ("AddDllDirectory", "module_load", "module"),
         "cryptunprotectdata" => ("CryptUnprotectData", "dpapi_decrypt", "credential"),
         "ntsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
         "zwnsetinformationthread" => ("NtSetInformationThread", "defense_evasion", "other"),
@@ -1205,10 +1307,15 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "NtAllocateVirtualMemory",
         "NtAllocateVirtualMemoryEx",
         "NtCreateSection",
+        "NtCreateSectionEx",
         "NtCreateThread",
         "NtCreateThreadEx",
         "NtCreateUserProcess",
+        "NtCreateProcess",
+        "RtlCreateProcessReflection",
+        "NtCreateProcessEx",
         "NtMapViewOfSection",
+        "NtMapViewOfSectionEx",
         "NtOpenProcess",
         "NtOpenProcessToken",
         "NtOpenProcessTokenEx",
@@ -1227,6 +1334,7 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "NtSuspendProcess",
         "NtSuspendThread",
         "NtUnmapViewOfSection",
+        "NtUnmapViewOfSectionEx",
         "NtWow64ReadVirtualMemory64",
         "NtWow64WriteVirtualMemory64",
         "NtWriteVirtualMemory",
@@ -1253,6 +1361,8 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "ShellExecuteW",
         "StartServiceA",
         "StartServiceW",
+        "SetFirmwareEnvironmentVariableA",
+        "SetFirmwareEnvironmentVariableW",
         "SuspendProcess",
         "SuspendThread",
         "UnmapViewOfFile",
@@ -1262,11 +1372,13 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "VirtualProtectEx",
         "WinExec",
         "Wow64SetThreadContext",
+        "Wow64SuspendThread",
         "WriteProcessMemory",
         "AdjustTokenPrivileges",
         "NtAdjustPrivilegesToken",
         "NtSetInformationToken",
         "QueueUserAPC",
+        "QueueUserAPC2",
         "SetTokenInformation",
         "CreateFileA",
         "CreateFileW",
@@ -1334,6 +1446,10 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "DeleteFileW",
         "MoveFileExA",
         "MoveFileExW",
+        "CreateHardLinkA",
+        "CreateHardLinkW",
+        "CreateSymbolicLinkA",
+        "CreateSymbolicLinkW",
         "SetFileInformationByHandle",
         "NtSetInformationFile",
         "NtOpenFile",
@@ -1346,6 +1462,14 @@ pub fn supported_api_names() -> Vec<&'static str> {
         "InternetOpenUrlW",
         "WinHttpConnect",
         "LdrLoadDll",
+        "LoadLibraryA",
+        "LoadLibraryW",
+        "LoadLibraryExA",
+        "LoadLibraryExW",
+        "LoadPackagedLibrary",
+        "SetDllDirectoryA",
+        "SetDllDirectoryW",
+        "AddDllDirectory",
         "CryptUnprotectData",
         "NtSetInformationThread",
         "NtSetInformationProcess",
@@ -2227,6 +2351,7 @@ struct Normalized {
     service_name: String,
     service_binary: String,
     creation_flags: u32,
+    section_handle: u64,
     parent_pid: u32,
     privilege_mask: u32,
     privilege_count: u32,
@@ -2298,6 +2423,7 @@ impl Normalized {
                 "service_name": self.service_name,
                 "service_binary": self.service_binary,
                 "creation_flags": self.creation_flags,
+                "section_handle": self.section_handle,
                 "parent_pid": self.parent_pid,
                 "privilege_mask": self.privilege_mask,
                 "privilege_count": self.privilege_count,
@@ -2754,6 +2880,12 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         32,
         "creation_flags",
     )? as u32;
+    let section_handle = uint_value(
+        first_truthy(&object_map, &["section_handle", "section"])
+            .or_else(|| first_truthy(nested_object, &["section_handle", "section"])),
+        64,
+        "section_handle",
+    )?;
     let parent_pid = uint_value(
         first_truthy(&object_map, &["parent_pid"])
             .or_else(|| first_truthy(nested_object, &["parent_pid"])),
@@ -2899,6 +3031,7 @@ fn normalize_event(raw: &Value) -> Result<Normalized, String> {
         service_name,
         service_binary,
         creation_flags,
+        section_handle,
         parent_pid,
         privilege_mask,
         privilege_count,
@@ -3423,15 +3556,10 @@ fn suspicious_hook_module(module: &str) -> bool {
     if normalized.is_empty() {
         return true;
     }
-    const NEEDLES: [&str; 6] = [
-        "\\temp\\",
-        "\\appdata\\local\\temp\\",
-        "\\appdata\\roaming\\",
-        "\\programdata\\",
-        "\\users\\public\\",
-        "\\downloads\\",
-    ];
-    if NEEDLES.iter().any(|needle| normalized.contains(needle)) {
+    if SUSPICIOUS_HOOK_PATH_PARTS
+        .iter()
+        .any(|needle| normalized.contains(needle))
+    {
         return true;
     }
     let bytes = normalized.as_bytes();
@@ -3845,6 +3973,14 @@ fn strip_drive_prefix(path: &str) -> &str {
     path
 }
 
+fn is_system_module_path(path: &str) -> bool {
+    let normalized_text = normalize_path_text(path);
+    let normalized = strip_drive_prefix(&normalized_text);
+    normalized.starts_with("\\windows\\system32\\")
+        || normalized.starts_with("\\windows\\syswow64\\")
+        || normalized.starts_with("\\windows\\winsxs\\")
+}
+
 fn is_windows_owned_path(path: &str) -> bool {
     let normalized_text = normalize_path_text(path);
     let normalized = strip_drive_prefix(&normalized_text);
@@ -3861,20 +3997,36 @@ fn is_raw_device_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
+    let normalized = normalize_path_text(path);
+    let mut rest = "";
     for prefix in RAW_DEVICE_PREFIXES {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            if prefix.ends_with("volume") {
-                let first = rest.chars().next();
-                if first.is_some()
-                    && !matches!(first, Some('{') | Some('0'..='9'))
-                {
-                    continue;
-                }
-            }
-            return true;
+        if let Some(found) = normalized.strip_prefix(prefix) {
+            rest = found.trim_end_matches('\\');
+            break;
         }
     }
-    path.starts_with("\\device\\physicaldrive") || path.starts_with("\\device\\harddisk")
+    if rest.is_empty() {
+        return false;
+    }
+    // Drive-letter raw volume: \\.\C:, \\?\C:, \??\C: ...
+    let bytes = rest.as_bytes();
+    if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_lowercase() {
+        return true;
+    }
+    // Nested path (e.g. \Device\HarddiskVolume3\Windows\file.dll) is a normal
+    // file namespace path, not a raw volume handle; only HarddiskN\DRn is raw.
+    let numeric_after = |value: &str, prefix: &str| {
+        value
+            .strip_prefix(prefix)
+            .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if let Some((head, tail)) = rest.split_once('\\') {
+        return numeric_after(head, "harddisk")
+            && (numeric_after(tail, "dr") || numeric_after(tail, "partition"));
+    }
+    rest.starts_with("physicaldrive")
+        || rest.starts_with("harddisk")
+        || rest.starts_with("volume")
 }
 
 fn is_security_registry_path(path: &str) -> bool {
@@ -3939,6 +4091,58 @@ fn file_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static s
                 ),
             ));
         }
+        let module_paths: Vec<&String> = paths
+            .iter()
+            .filter(|path| {
+                path.ends_with(".dll") || path.ends_with(".ocx") || path.ends_with(".cpl")
+            })
+            .collect();
+        if !module_paths.is_empty() {
+            let windows_trusted =
+                !caller.is_empty() && is_under_windows_dir(&caller) && !suspicious_caller;
+            let system_module = module_paths
+                .iter()
+                .find(|path| is_system_module_path(path))
+                .copied();
+            let program_module = module_paths
+                .iter()
+                .find(|path| {
+                    !is_system_module_path(path)
+                        && !is_under_windows_dir(path)
+                        && is_windows_owned_path(path)
+                })
+                .copied();
+            let action_text = if operation == "file_move" { "移动/重命名" } else { "删除" };
+            if let Some(system_path) = system_module {
+                if !windows_trusted {
+                    let severity = if is_windows_owned_path(&caller) && !suspicious_caller {
+                        "high"
+                    } else {
+                        "critical"
+                    };
+                    return Some((
+                        severity,
+                        "系统目录 DLL 被删除或移动（DLL 劫持准备）",
+                        format!(
+                            "进程 {} 通过 {api_name} {action_text}系统目录模块 {system_path}，疑似移除合法 DLL 为同名恶意模块让位或破坏模块加载。",
+                            if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                        ),
+                    ));
+                }
+            }
+            if let Some(program_path) = program_module {
+                if suspicious_caller {
+                    return Some((
+                        "high",
+                        "程序目录 DLL 被删除或移动（DLL 劫持准备）",
+                        format!(
+                            "来自可疑/未知路径的进程 {} 通过 {api_name} {action_text}程序目录模块 {program_path}，疑似实施 DLL 侧加载/劫持。",
+                            if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                        ),
+                    ));
+                }
+            }
+        }
         if system_hit && suspicious_caller {
             let action_text = if operation == "file_move" { "移动" } else { "删除" };
             return Some((
@@ -3970,6 +4174,87 @@ fn file_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static s
         }
         return None;
     }
+    if operation == "file_write" {
+        let path = normalize_path_text(&context.file_path);
+        if !path.is_empty()
+            && BOOT_CHAIN_WRITE_PARTS.iter().any(|part| path.contains(part))
+        {
+            if !(is_windows_owned_path(&caller) && !suspicious_caller) {
+                return Some((
+                    "critical",
+                    "引导文件/启动配置被覆盖",
+                    format!(
+                        "进程 {} 通过 {api_name} 以写权限打开引导敏感文件 {path}，疑似篡改 UEFI 启动加载器、BCD、Windows 加载器或恢复环境。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                    ),
+                ));
+            }
+        }
+        if !path.is_empty()
+            && (path.ends_with(".dll") || path.ends_with(".ocx") || path.ends_with(".cpl"))
+        {
+            let link_api = matches!(
+                api_name,
+                "CreateHardLinkA"
+                    | "CreateHardLinkW"
+                    | "CreateSymbolicLinkA"
+                    | "CreateSymbolicLinkW"
+            );
+            let link_source_raw = normalize_path_text(&context.file_target);
+            let link_source = if link_source_raw.is_empty() {
+                "外部文件".to_string()
+            } else {
+                link_source_raw
+            };
+            if is_under_windows_dir(&path) {
+                if !(is_under_windows_dir(&caller) && !suspicious_caller) {
+                    let severity = if is_windows_owned_path(&caller) && !suspicious_caller {
+                        "high"
+                    } else {
+                        "critical"
+                    };
+                    if link_api {
+                        return Some((
+                            severity,
+                            "系统目录 DLL 被链接植入（DLL 劫持）",
+                            format!(
+                                "进程 {} 通过 {api_name} 将 {link_source} 链接为系统目录模块 {path}，疑似通过硬链接/符号链接植入 DLL 实施劫持。",
+                                if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                            ),
+                        ));
+                    }
+                    return Some((
+                        severity,
+                        "系统目录 DLL 被写入（DLL 植入/劫持）",
+                        format!(
+                            "进程 {} 通过 {api_name} 以写权限打开系统目录模块 {path}，疑似预置/覆盖系统 DLL 实施 DLL 搜索劫持或植入。",
+                            if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                        ),
+                    ));
+                }
+            } else if is_windows_owned_path(&path) && suspicious_caller {
+                if link_api {
+                    return Some((
+                        "high",
+                        "程序目录 DLL 被可疑进程链接植入（DLL 劫持）",
+                        format!(
+                            "来自可疑/未知路径的进程 {} 通过 {api_name} 将 {link_source} 链接为程序目录模块 {path}，疑似实施 DLL 侧加载植入。",
+                            if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                        ),
+                    ));
+                }
+                return Some((
+                    "high",
+                    "程序目录 DLL 被可疑进程写入（DLL 植入）",
+                    format!(
+                        "来自可疑/未知路径的进程 {} 通过 {api_name} 以写权限打开程序目录模块 {path}，疑似实施 DLL 侧加载植入。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                    ),
+                ));
+            }
+        }
+        return None;
+    }
     if operation == "device_open" {
         let path = normalize_path_text(&context.file_path);
         if !is_raw_device_path(&path) {
@@ -3992,6 +4277,46 @@ fn file_tamper_finding(context: &Normalized) -> Option<(&'static str, &'static s
                 "进程 {} 通过 {api_name} 打开原始磁盘/卷设备 {path}（desired_access=0x{:X}），可能尝试绕过文件系统读写磁盘扇区。",
                 if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
                 context.desired_access
+            ),
+        ));
+    }
+    if operation == "device_write" {
+        let path = normalize_path_text(&context.file_path);
+        if !is_raw_device_path(&path) {
+            return None;
+        }
+        if is_under_windows_dir(&caller) && !suspicious_caller {
+            return None;
+        }
+        let size_text = if context.size != 0 {
+            format!("（{} 字节）", context.size)
+        } else {
+            String::new()
+        };
+        return Some((
+            "critical",
+            "原始磁盘设备直接写入",
+            format!(
+                "进程 {} 通过 {api_name} 直接向原始磁盘/卷设备 {path} 写入{size_text}，疑似覆盖引导扇区、GPT 或擦除磁盘数据。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+            ),
+        ));
+    }
+    if operation == "section" {
+        let path = normalize_path_text(&context.file_path);
+        if path.is_empty() || !is_raw_device_path(&path) || !context.api_writable {
+            return None;
+        }
+        if is_under_windows_dir(&caller) && !suspicious_caller {
+            return None;
+        }
+        return Some((
+            "critical",
+            "原始磁盘设备内存映射写入",
+            format!(
+                "进程 {} 通过 {api_name} 为原始磁盘/卷设备 {path} 创建可写内存映射（protection=0x{:X}），疑似绕过 WriteFile 直接改写分区表、引导扇区或卷数据。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                context.protection
             ),
         ));
     }
@@ -4029,19 +4354,65 @@ fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static
             break;
         }
     }
-    if !SUSPICIOUS_HOOK_PATH_PARTS
-        .iter()
-        .any(|part| module.contains(part))
-    {
+    if module.is_empty() {
         return None;
     }
-    let leaf = leaf_name(&module);
     let caller = normalize_path_text(&context.caller_image);
     let trusted = !caller.is_empty() && is_windows_owned_path(&caller);
+    if matches!(
+        context.api_name.as_str(),
+        "SetDllDirectoryA" | "SetDllDirectoryW" | "AddDllDirectory"
+    ) {
+        let module_dir = if module.ends_with('\\') {
+            module.clone()
+        } else {
+            format!("{module}\\")
+        };
+        let suspicious_dir = SUSPICIOUS_HOOK_PATH_PARTS
+            .iter()
+            .any(|part| module_dir.contains(part));
+        let unc_path = module.starts_with("\\\\");
+        let drive_relative = module.len() >= 2
+            && module.as_bytes()[1] == b':'
+            && !(module.len() >= 3 && module.as_bytes()[2] == b'\\');
+        let relative_path = module.starts_with(".\\")
+            || module.starts_with("..\\")
+            || module.contains("\\..\\")
+            || drive_relative;
+        if !(suspicious_dir || unc_path || relative_path) {
+            return None;
+        }
+        return Some((
+            if trusted { "critical" } else { "high" },
+            "DLL 搜索路径被设为可疑目录",
+            format!(
+                "进程 {} 通过 {} 将 DLL 搜索目录设置为可疑路径 {module}，可能用于 DLL 侧加载或搜索顺序劫持。",
+                if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                context.api_name
+            ),
+        ));
+    }
+    let leaf = leaf_name(&module);
+    let suspicious_dir = SUSPICIOUS_HOOK_PATH_PARTS
+        .iter()
+        .any(|part| module.contains(part));
+    let unc_path = module.starts_with("\\\\");
+    let current_dir_module = module.starts_with(".\\");
+    let parent_traversal = module.starts_with("..\\") || module.contains("\\..\\");
+    let relative_module = current_dir_module || parent_traversal;
     let (severity, title) = if SIDELOAD_DLL_NAMES.contains(&leaf.as_str()) {
-        (if trusted { "critical" } else { "high" },
-         "DLL 侧加载（已知可劫持模块名）")
-    } else if trusted {
+        if !(suspicious_dir || unc_path || relative_module) {
+            return None;
+        }
+        (
+            if trusted { "critical" } else { "high" },
+            if relative_module {
+                "DLL 劫持（相对路径加载已知可劫持模块）"
+            } else {
+                "DLL 侧加载（已知可劫持模块名）"
+            },
+        )
+    } else if trusted && (suspicious_dir || unc_path || parent_traversal) {
         ("critical", "可信进程从可疑目录加载 DLL")
     } else {
         return None;
@@ -4050,7 +4421,7 @@ fn dll_side_load_finding(context: &Normalized) -> Option<(&'static str, &'static
         severity,
         title,
         format!(
-            "进程 {} 通过 {} 从可疑目录加载模块 {module}。",
+            "进程 {} 通过 {} 从可疑路径加载模块 {module}。",
             if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
             context.api_name
         ),
@@ -6075,9 +6446,9 @@ fn security_service_command_finding(
             }
         }
     }
-    if (basenames.contains("taskkill")
+    if basenames.contains("taskkill")
         || basenames.contains("taskkill.exe")
-        || matches!(exe_base.as_str(), "taskkill" | "taskkill.exe"))
+        || matches!(exe_base.as_str(), "taskkill" | "taskkill.exe")
     {
         if text.contains("sysmon64.exe") && process_hit.is_empty() {
             process_hit = "sysmon64.exe".to_string();
@@ -7048,6 +7419,65 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
         "disableintrusionpreventionsystem",
         "disableblockatfirstsight",
     ];
+    // UEFI firmware environment variables (Secure Boot keys, BootOrder, boot####)
+    // are writable only with SeSystemEnvironmentPrivilege and have no legitimate
+    // reason to be modified by processes outside Windows/Program Files.
+    if context.operation == "firmware_set"
+        || matches!(
+            context.api_name.as_str(),
+            "SetFirmwareEnvironmentVariableW" | "SetFirmwareEnvironmentVariableA"
+        )
+    {
+        let var = context
+            .value_name
+            .trim()
+            .trim_matches('"')
+            .to_lowercase();
+        let caller = normalize_path_text(&context.caller_image);
+        if !is_windows_owned_path(&caller) {
+            let boot_slot = var.len() == 8
+                && var.starts_with("boot")
+                && var[4..].chars().all(|ch| ch.is_ascii_hexdigit());
+            let sensitive = matches!(
+                var.as_str(),
+                "secureboot"
+                    | "pk"
+                    | "kek"
+                    | "db"
+                    | "dbx"
+                    | "bootorder"
+                    | "bootnext"
+                    | "bootcurrent"
+                    | "setupmode"
+                    | "custommode"
+                    | "auditmode"
+                    | "deployedmode"
+                    | "osindications"
+            ) || boot_slot;
+            let severity = if sensitive { "critical" } else { "high" };
+            let title = if sensitive {
+                "UEFI 安全启动/启动变量被篡改"
+            } else {
+                "UEFI 固件变量被修改"
+            };
+            let guid = context.registry_path.trim();
+            return Some((
+                severity,
+                title,
+                format!(
+                    "进程 {} 通过 {} 修改 UEFI 固件变量 {}（GUID={}），疑似篡改安全启动信任链、启动顺序或注入 UEFI 持久化载荷。",
+                    if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                    context.api_name,
+                    if context.value_name.trim().is_empty() {
+                        "(未知变量)"
+                    } else {
+                        context.value_name.trim()
+                    },
+                    if guid.is_empty() { "未知" } else { guid }
+                ),
+            ));
+        }
+    }
     if context.operation == "registry_set" {
         let path = normalize_path_text(&context.registry_path);
         let value = context
@@ -7058,6 +7488,22 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
         let data = context.value_data.trim().to_lowercase();
         if path.is_empty() {
             return None;
+        }
+        if path.contains("\\control\\session manager\\knowndlls") {
+            let caller = normalize_path_text(&context.caller_image);
+            if !(is_windows_owned_path(&caller) && !is_suspicious_caller_path(&caller)) {
+                return Some((
+                    "critical",
+                    "KnownDlls 劫持配置被篡改",
+                    format!(
+                        "进程 {} 通过 {} 修改 KnownDlls 注册表项 {}（{}），可能将系统 DLL 加载重定向到恶意模块实施 DLL 劫持。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                        context.api_name,
+                        context.registry_path,
+                        if value.is_empty() { "默认值" } else { value.as_str() }
+                    ),
+                ));
+            }
         }
         if is_security_registry_path(&path) {
             let restored_file = normalize_path_text(&context.file_path);
@@ -7102,6 +7548,21 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
                         "critical",
                         "安全服务配置篡改",
                         format!("修改安全服务注册表配置：{}", context.registry_path),
+                    ));
+                }
+            }
+            if path.contains("\\services\\trustedinstaller")
+                && matches!(value.as_str(), "start" | "imagepath")
+            {
+                let caller = normalize_path_text(&context.caller_image);
+                if !is_windows_owned_path(&caller) {
+                    return Some((
+                        "critical",
+                        "TrustedInstaller 服务配置被篡改",
+                        format!(
+                            "进程 {} 修改 TrustedInstaller 服务的 {value} 配置，疑似借其高权限执行载荷。",
+                            if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                        ),
                     ));
                 }
             }
@@ -7160,6 +7621,25 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
         if path.is_empty() {
             return None;
         }
+        if path.contains("\\control\\session manager\\knowndlls") {
+            let caller = normalize_path_text(&context.caller_image);
+            if !(is_windows_owned_path(&caller) && !is_suspicious_caller_path(&caller)) {
+                let target = if value.is_empty() {
+                    context.registry_path.clone()
+                } else {
+                    format!("{}\\{}", context.registry_path, value)
+                };
+                return Some((
+                    "critical",
+                    "KnownDlls 劫持配置被删除",
+                    format!(
+                        "进程 {} 通过 {} 删除 KnownDlls 注册表配置 {target}，可能移除系统 DLL 重定向保护或为 DLL 劫持创造条件。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                        context.api_name
+                    ),
+                ));
+            }
+        }
         if path.contains("\\currentcontrolset\\services\\") {
             for service in SECURITY_SERVICES {
                 if path.contains(&format!("\\services\\{service}")) {
@@ -7207,6 +7687,22 @@ fn defense_tamper_finding(context: &Normalized) -> Option<(&'static str, &'stati
             context.service_action.trim().to_lowercase()
         };
         let control = context.service_control;
+        if name == "trustedinstaller"
+            && matches!(action.as_str(), "config" | "delete" | "start")
+        {
+            let caller = normalize_path_text(&context.caller_image);
+            if !is_windows_owned_path(&caller) {
+                return Some((
+                    "critical",
+                    "TrustedInstaller 服务被操控",
+                    format!(
+                        "进程 {} 通过 {} 对 TrustedInstaller 服务执行 {action} 操作，疑似借其高权限身份执行载荷。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                        context.api_name
+                    ),
+                ));
+            }
+        }
         if SECURITY_SERVICES.contains(&name.as_str()) {
             if matches!(action.as_str(), "create" | "config" | "delete") {
                 return Some((
@@ -7913,11 +8409,11 @@ impl Engine {
                     "hook" | "process_create" | "registry_set" | "service" | "token_use"
                         | "pipe_open" | "pipe_create" | "registry_delete" | "driver_load"
                         | "file_delete" | "file_move" | "file_write" | "device_open"
-                        | "device_control" | "clipboard_read"
+                        | "device_control" | "device_write" | "clipboard_read"
                         | "network_download" | "network_connect" | "module_load"
                         | "defense_evasion" | "driver_unload" | "dpapi_decrypt" | "section"
                         | "registry_query" | "lsa_query"
-                        | "credential_query" | "debug_attach"
+                        | "credential_query" | "debug_attach" | "firmware_set"
                 ))
         {
             return self.result(context, &[], Self::allow_decision(""), false, Vec::new());
@@ -8272,6 +8768,32 @@ impl Engine {
                     py_list(&exec_ops_sorted)
                 ),
             ));
+        } else if enabled(Detector::RemoteInjection)
+            && (INJECTION_SENSITIVE_PROCESSES.contains(&basename.as_str())
+                || basename.contains("dreamav"))
+            && (has_op("thread_create") || has_op("apc") || has_op("set_context"))
+        {
+            findings.push(make(
+                Detector::RemoteInjection,
+                "critical",
+                95.0,
+                "向关键进程执行远程注入",
+                format!(
+                    "同一主体在窗口内对关键进程 {basename} 执行远程线程/APC/上下文改写操作，未观察到前置内存写入，疑似利用已有内存或系统调用链实施注入。"
+                ),
+            ));
+        } else if enabled(Detector::RemoteInjection)
+            && history.iter().filter(|row| row.op == "apc").count() >= 2
+            && is_suspicious_caller_path(&normalize_path_text(&context.caller_image))
+        {
+            findings.push(make(
+                Detector::RemoteInjection,
+                "high",
+                90.0,
+                "跨进程 APC 队列注入",
+                "来自可疑/未知路径的同一主体在窗口内多次向目标进程线程排入 APC，即使未观察到前置内存写入也符合 APC 注入链。"
+                    .to_string(),
+            ));
         }
         if enabled(Detector::ThreadHijack)
             && has_op("set_context")
@@ -8287,7 +8809,7 @@ impl Engine {
         }
         if enabled(Detector::ProcessHollowing)
             && (has_op("suspend") || has_op("unmap"))
-            && has_op("write")
+            && (has_op("write") || has_op("mapview"))
             && (has_op("set_context") || has_op("resume") || has_op("thread_create"))
         {
             findings.push(make(
@@ -8295,8 +8817,58 @@ impl Engine {
                 "critical",
                 95.0,
                 "进程镂空/映像替换",
-                "挂起或卸载目标映像后写入内存并恢复/重设线程上下文，符合进程镂空 API 链。".to_string(),
+                "挂起或卸载目标映像后写入/映射内存并恢复/重设线程上下文，符合进程镂空 API 链。"
+                    .to_string(),
             ));
+        }
+        if enabled(Detector::ProcessHollowing)
+            && context.operation == "process_create"
+            && context.section_handle != 0
+            && matches!(
+                context.api_name.as_str(),
+                "NtCreateProcess" | "NtCreateProcessEx"
+            )
+        {
+            let caller = normalize_path_text(&context.caller_image);
+            let trusted = !caller.is_empty()
+                && is_windows_owned_path(&caller)
+                && !is_suspicious_caller_path(&caller);
+            if !trusted {
+                let suspicious = is_suspicious_caller_path(&caller);
+                findings.push(make(
+                    Detector::ProcessHollowing,
+                    if suspicious { "critical" } else { "high" },
+                    if suspicious { 95.0 } else { 90.0 },
+                    "从内存节区直接创建进程（进程幽灵/替身注入）",
+                    format!(
+                        "进程 {} 通过 {} 使用 SectionHandle 创建进程，绕过正常映像文件加载流程，疑似 Process Ghosting/Doppelgänging 或节区注入。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() },
+                        context.api_name
+                    ),
+                ));
+            }
+        }
+        if enabled(Detector::ProcessHollowing)
+            && context.operation == "process_create"
+            && context.api_name == "RtlCreateProcessReflection"
+        {
+            let caller = normalize_path_text(&context.caller_image);
+            let trusted = !caller.is_empty()
+                && is_windows_owned_path(&caller)
+                && !is_suspicious_caller_path(&caller);
+            if !trusted {
+                let suspicious = is_suspicious_caller_path(&caller);
+                findings.push(make(
+                    Detector::ProcessHollowing,
+                    if suspicious { "critical" } else { "high" },
+                    if suspicious { 95.0 } else { 90.0 },
+                    "进程反射克隆执行代码（Process Reflection 注入）",
+                    format!(
+                        "进程 {} 通过 RtlCreateProcessReflection 克隆进程并执行反射代码，可绕过常规远程线程/APC 注入监控，疑似进程反射注入。",
+                        if caller.is_empty() { "(未知映像)" } else { caller.as_str() }
+                    ),
+                ));
+            }
         }
         if enabled(Detector::CredentialAccess) {
             let credential_hit = basename_matches(&target_image, &self.policy.credential_targets)
@@ -8411,20 +8983,41 @@ impl Engine {
         }
         if enabled(Detector::GlobalHook)
             && context.operation == "hook"
-            && HIGH_RISK_HOOK_IDS.contains(&context.hook_id)
             && context.thread_id == 0
-            && suspicious_hook_module(&context.module)
         {
-            findings.push(make(
-                Detector::GlobalHook,
-                "high",
-                90.0,
-                "全局高风险钩子安装",
-                format!(
-                    "主体安装全局高风险钩子（hook_id={}），模块位于可疑路径或为空，可能用于键盘记录/消息劫持。",
-                    context.hook_id
-                ),
-            ));
+            let module = context.module.trim().replace('/', "\\").to_lowercase();
+            let module_has_path = !module.is_empty()
+                && (SUSPICIOUS_HOOK_PATH_PARTS
+                    .iter()
+                    .any(|part| module.contains(part))
+                    || module.contains("\\..\\")
+                    || module.starts_with(".\\")
+                    || module.starts_with("..\\"));
+            if HIGH_RISK_HOOK_IDS.contains(&context.hook_id)
+                && suspicious_hook_module(&context.module)
+            {
+                findings.push(make(
+                    Detector::GlobalHook,
+                    "high",
+                    90.0,
+                    "全局高风险钩子安装",
+                    format!(
+                        "主体安装全局高风险钩子（hook_id={}），模块位于可疑路径或为空，可能用于键盘记录/消息劫持或 DLL 注入。",
+                        context.hook_id
+                    ),
+                ));
+            } else if module_has_path {
+                findings.push(make(
+                    Detector::GlobalHook,
+                    "high",
+                    88.0,
+                    "全局钩子从可疑路径加载模块",
+                    format!(
+                        "主体安装全局钩子（hook_id={}）并从可疑路径加载模块 {module}，可能用于 DLL 注入或消息劫持。",
+                        context.hook_id
+                    ),
+                ));
+            }
         }
         if enabled(Detector::ShadowCopyAbuse)
             && context.operation == "process_create"
@@ -9424,12 +10017,13 @@ pub fn ingest_handle_rules_json(
     let mut rules_ready = true;
     let mut rule_evaluated = false;
     let mut rule_matches: Vec<Value> = Vec::new();
-    // Rules are evaluated even when the guard already produced findings: an
-    // event such as NtWriteVirtualMemory(lsass) triggers both the behavior
-    // chain (credential_access) and high-confidence API rules. Skipping rule
-    // evaluation here used to hide rule IDs, rule-based block decisions and
-    // rule statistics for those events. Deduplicated duplicates still skip.
-    if ok && !deduplicated {
+    // Rules are evaluated even when the guard already produced findings or
+    // deduplicated a repeated detector finding: an event such as
+    // NtWriteVirtualMemory(lsass) triggers both the behavior chain and API
+    // rules, and a repeated synchronous disk/boot destructive call must still
+    // return rule matches so the caller can block it every time.
+    let _ = deduplicated;
+    if ok {
         if let Some(context) = assessment.get("event").filter(|value| value.is_object()) {
             match crate::apirules::evaluate_loaded(context, limit) {
                 Some(matches) => {

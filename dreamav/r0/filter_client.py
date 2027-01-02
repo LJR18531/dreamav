@@ -665,16 +665,11 @@ class FilterClient:
         return data
 
 
-def probe_filter(port_name: str = FILTER_PORT) -> dict[str, Any]:
-    client = FilterClient(port_name)
-    try:
-        client.open()
-        return {"available": True, "port": port_name}
-    except Exception as exc:  # noqa: BLE001
-        return {"available": False, "port": port_name,
-                "error": f"{type(exc).__name__}: {exc}"}
-    finally:
-        client.close()
+def probe_filter(port_name: str = STATUS_PORT) -> dict[str, Any]:
+    """Probe without claiming the broker or resetting a live policy."""
+    if port_name not in (FILTER_PORT, STATUS_PORT):
+        return {"available": False, "port": port_name, "error": "仅允许通过状态端口探测"}
+    return {**filter_status(), "port": STATUS_PORT}
 
 
 def reset_filter_policy() -> None:
@@ -693,7 +688,7 @@ def filter_status() -> dict[str, Any]:
         client.close()
 
 
-def wait_for_filter(timeout: float = 2.0, port_name: str = FILTER_PORT) -> dict[str, Any]:
+def wait_for_filter(timeout: float = 2.0, port_name: str = STATUS_PORT) -> dict[str, Any]:
     deadline = time.monotonic() + max(0.0, timeout)
     last = probe_filter(port_name)
     while not last.get("available") and time.monotonic() < deadline:

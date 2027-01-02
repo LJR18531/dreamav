@@ -71,8 +71,10 @@ static NTSTATUS RegistryNotify(PVOID Context, PVOID Type, PVOID Data)
     case RegNtPreRestoreKey: object = ((PREG_RESTORE_KEY_INFORMATION)Data)->Object; break;
     default: return STATUS_SUCCESS;
     }
-    if (object != NULL) {
-        (VOID)CmCallbackGetKeyObjectIDEx(&g_RegistryCookie, object, NULL, &name, 0);
+    if (object != NULL &&
+        !NT_SUCCESS(CmCallbackGetKeyObjectIDEx(&g_RegistryCookie, object, NULL, &name, 0))) {
+        /* Only a successful lookup returns a name we can use and release. */
+        name = NULL;
     }
     if ((REG_NOTIFY_CLASS)(ULONG_PTR)Type == RegNtPreCreateKeyEx) {
         protectedPath = IsCombinedRegistryPath(name, child);

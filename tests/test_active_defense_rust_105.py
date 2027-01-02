@@ -139,6 +139,31 @@ def test_command_engine_uses_rust_and_splits_unsupported_rules() -> None:
     )
 
 
+def test_guardcmd_direct_c_abi_matches_json_engine() -> None:
+    assert rust_core.guardcmd_uses_direct_match()
+    assert rules_mod._guardcmd_ensure()
+    disabled_sets = (
+        frozenset(),
+        frozenset({"cmd.powershell_download", "cmd.vssadmin_shadow_delete"}),
+    )
+    for command in COMMAND_SAMPLES:
+        for disabled in disabled_sets:
+            for mode in ("first", "sensitive_first", "all"):
+                direct = rust_core.guardcmd_match_direct(command, mode, disabled)
+                assert direct is not None, (mode, command)
+                legacy = rust_core.call(
+                    "guardcmd.match", command=command, mode=mode,
+                    disabled=sorted(disabled),
+                )
+                assert direct == [m["index"] for m in legacy["matches"]], (mode, command)
+    assert rust_core.guardcmd_match_direct(r"powershell.exe -NoP -enc SQBFAFgA") == [
+        next(i for i, rule in enumerate(COMMAND_RULES) if rule.id == "cmd.powershell_encoded")
+    ]
+    assert rust_core.guardcmd_match_direct("", "all", ()) == []
+    assert rust_core.guardcmd_match_direct("benign command", "first", ()) == []
+    assert rust_core.guardcmd_match_direct("x", "invalid-mode", ()) is None
+
+
 def test_command_engine_rust_and_python_fallback_parity() -> None:
     assert rules_mod._guardcmd_ensure()
     disabled_sets = (frozenset(), frozenset({"cmd.powershell_download",

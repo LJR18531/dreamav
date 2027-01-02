@@ -210,7 +210,30 @@ html[data-theme] .panel-view[data-view="suite"][data-active-tab="privacy"] > .pa
 }
 
 /* 高级防护总览能力自检默认收起（专家模式或点击后展开） */
-html[data-theme] #adv-cards { display: flex; flex-direction: column; gap: 14px; }
+html[data-theme] .settings-adv-group { display: flex; flex-direction: column; gap: 14px; }
+/* 设置页：高级防护折叠分组容器（卡片由 advanced_suite.js 注入；wrap 不生成盒子，折叠组仍是面板直属子项） */
+html[data-theme] .settings-adv-wrap { display: contents; }
+html[data-theme] .panel-view[data-view="settings"] #adv-group-software { margin-top: 12px; }
+html[data-theme] .panel-view[data-view="settings"] #adv-group-software > .adv-card {
+  gap: 12px !important;
+  margin: 0 !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--a-line-soft, var(--r-line)) !important;
+  border-radius: 16px !important;
+  background: var(--r-surface) !important;
+  box-shadow: none !important;
+}
+html[data-theme] .panel-view[data-view="settings"] #adv-group-software .enh-card-title {
+  font-size: 14px !important;
+  font-weight: 680 !important;
+  color: var(--r-text) !important;
+}
+html[data-theme] .panel-view[data-view="settings"] #adv-group-software .enh-card-sub {
+  margin-top: 3px !important;
+  font-size: 11.3px !important;
+  line-height: 1.55 !important;
+  color: var(--r-text-3) !important;
+}
 html[data-theme] #adv-overview-card:not(.is-open) #adv-checklist { display: none !important; }
 html[data-theme] #adv-overview-card #adv-overview-toggle { margin-top: 2px; }
 

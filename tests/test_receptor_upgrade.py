@@ -501,6 +501,23 @@ def test_detect_chains_reversed_order_does_not_trigger() -> None:
     assert receptor.detect_chains(events, Counter()) == []
 
 
+def test_detect_chains_download_execute_requires_payload_or_suspicious_exec() -> None:
+    net = {"type": "network", "action": "http_request", "api": "connect",
+           "url": "https://cloud.example/setup", "detail": "setup"}
+    launcher = {"type": "process", "action": "create", "api": "Process.Start",
+                "detail": 'SetupHelper.exe "setup.exe"'}
+    # 普通安装器：联网检查后启动同目录安装器，不构成“下载 → 执行”链
+    assert "download_execute" not in {
+        c["id"] for c in receptor.detect_chains([net, launcher], Counter())
+    }
+    # 同一联网后通过命令行解释器执行脚本/命令，仍保留下载执行链
+    suspicious = {"type": "process", "action": "create", "api": "CreateProcessA",
+                  "detail": "cmd /c powershell -Command Invoke-WebRequest"}
+    assert "download_execute" in {
+        c["id"] for c in receptor.detect_chains([net, suspicious], Counter())
+    }
+
+
 def test_detect_chains_injection_mass_impact_and_antidebug() -> None:
     inj_events = [
         {"type": "injection", "api": "VirtualAllocEx", "detail": ""},
@@ -596,9 +613,9 @@ def test_network_scorer_covers_wide_variants() -> None:
     assert score == pytest.approx(0.6) and any("WinHTTP" in item for item in ev)
     score, _ = receptor._score_network(
         Counter({"InternetConnectW": 1, "HttpOpenRequestW": 1, "HttpSendRequestW": 1}), [], "")
-    assert score == pytest.approx(0.6)
+    assert score == pytest.approx(0.45)
     score, _ = receptor._score_network(Counter({"WSASocketW": 1, "sendto": 1, "getaddrinfo": 1}), [], "")
-    assert score == pytest.approx(0.35)
+    assert score == pytest.approx(0.2)
 
 
 def test_antianalysis_nt_events() -> None:
@@ -794,7 +811,7 @@ def test_dynamic_resolve_of_exec_and_inject_apis_adds_evidence() -> None:
 
     inj_events = [{"type": "resolve", "api_name": "WriteProcessMemory"}]
     score, ev = receptor._score_injection(Counter(), inj_events)
-    assert score == pytest.approx(0.35), ev
+    assert score == pytest.approx(0.08), ev
     assert any("动态解析注入" in item for item in ev)
     score, _ = receptor._score_injection(
         Counter(), [{"type": "resolve", "api_name": "LCMapStringEx"}]
@@ -807,8 +824,10 @@ def test_repeated_long_sleep_and_register_service_process_antianalysis() -> None
     score, ev = receptor._score_antianalysis(Counter(), sleeps, "", 100)
     assert score == pytest.approx(0.55), ev
     assert any("反复超长 Sleep" in item for item in ev)
-    # 仅 4 次 Sleep 不触发反复拖延加权，只累计时长 ≥60000 (+0.1)
+    # 仅 4 次 Sleep（累计 80s，不足 120s）不触发反复拖延或累计时长加权
     score, _ = receptor._score_antianalysis(Counter(), sleeps[:4], "", 100)
+    assert score == pytest.approx(0.0)
+    score, _ = receptor._score_antianalysis(Counter(), sleeps[:6], "", 100)
     assert score == pytest.approx(0.1)
     score, ev = receptor._score_antianalysis(
         Counter({"RegisterServiceProcess": 1}), [], "", 100
@@ -951,18 +970,29 @@ def test_round5_exec_alloc_without_resolve_and_core_resolve_rules() -> None:
     assert score >= 0.5 and any("动态解包特征" in x for x in ev)
 
 
-def test_dotnet_analyze_skips_emulator(monkeypatch) -> None:
+def test_dotnet_parse_failure_falls_back_to_native_emulator(monkeypatch) -> None:
     blob, _ = _build_pe32(b"\xC3", com_rva=DATA_RVA)
+    calls = []
 
-    def _boom(*args, **kwargs):
-        raise AssertionError("dotnet 样本不应构造 Emulator")
+    class _FakeEmulator:
+        def __init__(self, *args, **kwargs):
+            calls.append(True)
 
-    monkeypatch.setattr(receptor, "Emulator", _boom)
+        def run(self):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                arch="x86", insns=0, insns_lower_bound=False, api_calls=0,
+                stopped_reason="entry_returned", elapsed_ms=0.0, emulated=True,
+                behavior_events=[], unmodeled_apis={}, notes=[], api_names=[],
+            )
+
+    monkeypatch.setattr(receptor, "Emulator", _FakeEmulator)
     res = receptor.analyze(blob, budget={"max_seconds": 5.0}, name="dotnet.exe")
-    assert res.emulated is False
-    assert res.stopped_reason == "unsupported_runtime:dotnet"
+    assert calls, "CLI 解析失败后应回退构造原生 Emulator"
+    assert res.emulated is True and res.stopped_reason == "entry_returned"
     assert res.insns == 0 and res.score == 0.0 and res.categories == {}
-    assert any(".NET/CLR" in n and "托管 IL 解释器" in n for n in res.notes), res.notes
+    assert any("回退原生 x86 指令级模拟" in n for n in res.notes), res.notes
 
 
 def test_emulator_export_and_resource_parse_are_lazy() -> None:
@@ -1187,6 +1217,8 @@ def test_round7_pe_is_dll_and_generic_dll_resolver_suppression() -> None:
 
     counts = Counter({"GetProcAddress": 120, "LoadLibraryA": 6})
     exec_events = [
+        {"type": "resolve", "api_name": f"Export{i}"} for i in range(100)
+    ] + [
         {"type": "resolve", "api_name": "CreateProcessW"},
         {"type": "resolve", "api_name": "SetWindowsHookExW"},
     ]
@@ -1195,9 +1227,13 @@ def test_round7_pe_is_dll_and_generic_dll_resolver_suppression() -> None:
     assert receptor._score_execution(counts, "", exec_events, is_dll=True)[0] == 0.0
     assert receptor._score_execution(counts, "", exec_events, is_dll=False)[0] == pytest.approx(0.45)
     assert receptor._score_injection(counts, exec_events, is_dll=True)[0] == 0.0
-    assert receptor._score_injection(counts, exec_events, is_dll=False)[0] == pytest.approx(0.35)
-    # 一旦出现可执行内存操作，不再按普通 DLL 导入分发器豁免
-    mem = [{"type": "memory", "api": "VirtualAlloc", "prot": 0x40}]
+    # 仅动态解析 SetWindowsHookExW（通用线程上下文名）只记弱信号 0.08，不按强注入 0.35 计。
+    assert receptor._score_injection(counts, exec_events, is_dll=False)[0] == pytest.approx(0.08)
+    # 一旦出现可执行内存操作并真正进入动态代码执行，不再按普通 DLL 导入分发器豁免
+    mem = [
+        {"type": "memory", "api": "VirtualAlloc", "prot": 0x40},
+        {"type": "memory", "api": "exec_dynamic", "addr": 0x100000},
+    ]
     assert receptor._score_packing_evasion(counts, exec_events + mem, is_dll=True)[0] >= 0.4
 
 
@@ -1217,8 +1253,11 @@ def test_round7_packing_core_resolver_and_exec_alloc_branch_calibration() -> Non
         Counter({"GetProcAddress": 4, "VirtualAlloc": 1}), events2
     )
     assert score == pytest.approx(0.5) and any("动态解包特征" in item for item in ev)
-    # 解析 + 真正申请可执行内存：0.35 + LoadLibrary 0.08 + 高频解析 0.02 = 0.45
-    mem_rx = [{"type": "memory", "api": "VirtualAlloc", "prot": 0x40}]
+    # 解析 + 真正申请并执行可执行内存：0.35 + LoadLibrary 0.08 + 高频解析 0.02 = 0.45
+    mem_rx = [
+        {"type": "memory", "api": "VirtualAlloc", "prot": 0x40, "addr": 0x100000, "size": 0x1000},
+        {"type": "memory", "api": "exec_dynamic", "addr": 0x100000},
+    ]
     score, ev = receptor._score_packing_evasion(
         Counter({"GetProcAddress": 20, "LoadLibraryA": 1}), mem_rx
     )
@@ -1379,3 +1418,299 @@ def test_round12_dominant_wait_api_budget_spin() -> None:
         counts, events + [{"type": "file", "api": "WriteFile", "action": "write"}]
     )
     assert score == 0.0 and ev == []
+
+
+# ---------------------------------------------------------------- 第十三轮：r96 行为证据补强
+
+
+def test_round13_download_event_and_url_marker_scoring() -> None:
+    ev = [{"type": "download", "api": "URLDownloadToFileW", "url": "https://x.example/a.dll"}]
+    score, notes = receptor._score_network(Counter(), ev, "")
+    assert score >= 0.9 and any("下载" in x for x in notes)
+
+    score, notes = receptor._score_network(Counter({"InternetOpenUrlA": 1}), [], "")
+    assert score == pytest.approx(0.6) and any("WinINet" in x for x in notes)
+
+    wh_counts = Counter({
+        "WinHttpConnect": 1, "WinHttpOpenRequest": 1, "WinHttpSendRequest": 1,
+    })
+    wh_events = [{
+        "type": "network", "api": "WinHttpSendRequest",
+        "detail": "https://cdn.example/download?file=1",
+    }]
+    score, notes = receptor._score_network(wh_counts, wh_events, "")
+    assert score >= 0.6 and any("下载端点" in x for x in notes)
+
+
+def test_round13_rare_native_resolve_and_hidden_process_probe() -> None:
+    resolves = [
+        {"type": "resolve", "api": "GetProcAddress", "api_name": "NtRaiseHardError"},
+        {"type": "resolve", "api": "GetProcAddress", "api_name": "NtSetSecurityObject"},
+    ]
+    score, notes = receptor._score_privilege(Counter({"GetProcAddress": 2}), resolves)
+    assert score == pytest.approx(0.30) and any("原生 NT API" in x for x in notes)
+    score, _ = receptor._score_privilege(
+        Counter({"GetProcAddress": 1}),
+        [{"type": "resolve", "api": "GetProcAddress", "api_name": "NtRaiseHardError"}],
+    )
+    assert score == 0.0
+
+    base_counts = Counter({
+        "CreateToolhelp32Snapshot": 1, "Process32First": 1, "Process32Next": 2,
+        "InternetOpenA": 1, "GetProcAddress": 6,
+    })
+    rsp = [{
+        "type": "resolve", "api": "GetProcAddress",
+        "api_name": "RegisterServiceProcess", "detail": "RegisterServiceProcess（模块无此导出）",
+    }]
+    score, notes = receptor._score_antianalysis(base_counts, rsp, "", 100)
+    assert score >= 0.55 and any("RegisterServiceProcess" in x for x in notes)
+    score, _ = receptor._score_antianalysis(Counter({"GetProcAddress": 1}), rsp, "", 100)
+    assert score == 0.0
+
+
+def test_round13_large_inplace_exec_protect_and_exec_combos() -> None:
+    mem = [{
+        "type": "memory", "api": "VirtualProtect", "prot": 0x40,
+        "detail": "addr=0x666c9020 size=0xd5637 prot=0x40",
+    }]
+    score, notes = receptor._score_packing_evasion(Counter({"VirtualProtect": 1}), mem)
+    assert score >= 0.55 and any("≥512KB" in x for x in notes)
+    small = [{
+        "type": "memory", "api": "VirtualProtect", "prot": 0x40,
+        "detail": "addr=0x666c9020 size=0x16000 prot=0x40",
+    }]
+    score, _ = receptor._score_packing_evasion(Counter({"VirtualProtect": 1}), small)
+    assert score < 0.2
+
+    counts = Counter({
+        "CreateProcessA": 1, "CreateMutexA": 1, "GetModuleFileNameA": 1,
+    })
+    proc_events = [{
+        "type": "process", "action": "create", "api": "CreateProcessA",
+        "app": "", "cmdline": r"C:\dreamav\sYnwyXbH.exe",
+    }]
+    score, notes = receptor._score_execution(
+        counts, "", proc_events, is_dll=True, name="sample.bin"
+    )
+    assert score >= 0.55 and any("改名" in x for x in notes)
+    benign_events = [{
+        "type": "process", "action": "create", "api": "CreateProcessA",
+        "app": "", "cmdline": r'"C:\dreamav\libs\node.exe" "C:\dreamav\js\main.js"',
+    }]
+    score, _ = receptor._score_execution(
+        counts, "", benign_events, is_dll=True, name="CCXProcess.exe"
+    )
+    assert score < 0.5
+
+    empty_counts = Counter({"CreateProcessA": 1, "ResumeThread": 1})
+    empty_events = [{
+        "type": "process", "action": "create", "api": "CreateProcessA",
+        "app": "", "cmdline": "", "detail": "",
+    }]
+    score, notes = receptor._score_execution(empty_counts, "", empty_events, name="x.exe")
+    assert score >= 0.55 and any("ResumeThread" in x for x in notes)
+
+
+# ---------------------------------------------------------------- 第十四轮：r97 自适应深度指令模拟
+
+
+def _spin_gate_emu(
+    api_calls: int,
+    events: list[dict],
+    api_counts: dict | None = None,
+    dyn_ranges: dict | None = None,
+):
+    emu = core.Emulator.__new__(core.Emulator)
+    emu._api_calls = api_calls
+    emu._events = events
+    emu._api_name_calls = Counter(api_counts or {})
+    emu._dyn_exec_ranges = dyn_ranges or {}
+    return emu
+
+
+def test_round14_deep_spin_extension_gate() -> None:
+    base = [
+        {"type": "file", "api": "ReadFile"},
+        {"type": "module", "api": "LoadLibraryW"},
+        {"type": "resolve", "api": "GetProcAddress"},
+        {"type": "memory", "api": "VirtualAlloc", "prot": 4},
+        {"type": "environment", "api": "GetEnvironmentVariableW"},
+    ]
+    assert core.DEEP_STALL_EXTEND_INSNS == 200_000_000
+    # 活跃解包准备态（无强行为、无可执行内存转化）允许二次深度扩展
+    assert _spin_gate_emu(265, base)._should_deep_extend_spin()
+    # 仅准备期初始化/轮询类网络事件不算强行为；真实联网则拒绝
+    startup = base + [{"type": "network", "action": "startup", "api": "WSAStartup"}]
+    assert _spin_gate_emu(455, startup)._should_deep_extend_spin()
+    online = base + [{"type": "network", "action": "connect", "api": "InternetConnectA"}]
+    assert not _spin_gate_emu(455, online)._should_deep_extend_spin()
+    # 已产生释放载荷/进程/动态执行等强事件时不再延长
+    assert not _spin_gate_emu(265, base + [{"type": "dropper"}])._should_deep_extend_spin()
+    assert not _spin_gate_emu(265, base + [{"type": "process"}])._should_deep_extend_spin()
+    assert not _spin_gate_emu(
+        265, base + [{"type": "memory", "api": "VirtualAlloc", "prot": 0x40}]
+    )._should_deep_extend_spin()
+    # API 活动极低或过高、事件过少都不扩展，避免拖慢纯空转/已入载荷样本
+    assert not _spin_gate_emu(40, base)._should_deep_extend_spin()
+    assert not _spin_gate_emu(1000, base)._should_deep_extend_spin()
+    assert not _spin_gate_emu(265, base[:4])._should_deep_extend_spin()
+
+
+# ---------------------------------------------------------------- 第十五轮：r98 进程上下文与路径语义
+
+
+def test_round15_self_identity_path_and_drive_root() -> None:
+    emu = core.Emulator.__new__(core.Emulator)
+    emu.name = "sample.exe"
+    emu._image_path = r"C:\dreamav\sample.exe"
+    emu._virtual_dirs = set()
+    # 自身映像按规范化后的完整路径判定，接受设备路径/\\?\ 前缀
+    assert emu._is_self_path(r"C:\dreamav\sample.exe")
+    assert emu._is_self_path(r"\\?\C:\dreamav\sample.exe")
+    assert emu._is_self_path(r"\Device\HarddiskVolume1\dreamav\sample.exe")
+    # 其它目录里的同名文件不能冒充自身，避免子进程路径/文件属性误判
+    assert not emu._is_self_path(r"C:\Users\analyst\AppData\Local\Temp\sample.exe")
+    # 盘符根目录始终存在，修复 NSIS 子进程用 GetFileAttributesA("C:\\") 探测盘根
+    assert emu._is_known_dir("C:\\")
+    assert emu._is_known_dir(r"C:\Users\Lenovo\AppData\Local\Temp")
+    assert not emu._is_known_dir(r"C:\dreamav\not_created_dir")
+
+
+def test_round15_child_process_context_and_self_copy(monkeypatch) -> None:
+    child_blob, _ = _build_pe32(b"\xC3")
+    parent = core.Emulator.__new__(core.Emulator)
+    parent.name = "parent.exe"
+    parent.data = b"MZ" + b"P" * 64
+    parent._image_path = r"C:\dreamav\parent.exe"
+    parent._virtual_files = {
+        r"c:\users\analyst\appdata\local\temp\~nsu.tmp\au_.exe": child_blob,
+    }
+    parent._virtual_dirs = set()
+    parent._child_depth = 0
+    parent._child_ran = 0
+    parent._child_ran_paths = set()
+    parent._events = []
+    parent._trace = []
+    parent._notes = []
+    parent.budget = core.Budget()
+    parent.deterministic_time = False
+    # 不在虚拟文件表、也不等于自身完整路径的同名文件不得回退成自身映像
+    assert parent._resolve_child_image(r"C:\temp\parent.exe", "") == (None, r"C:\temp\parent.exe")
+
+    captured = {}
+
+    class _FakeChild:
+        def __init__(self, data, budget, **kwargs):
+            captured["data"] = data
+            captured["kwargs"] = kwargs
+            self._events = []
+            self._trace = []
+            self._child_depth = 0
+            self._elevated = False
+            self._image_path = ""
+            self._cmdline_text = ""
+            self._virtual_files = {}
+            self._virtual_dirs = set()
+            self._cwd = ""
+
+        def run(self):
+            captured["image_path"] = self._image_path
+            captured["cmdline_text"] = self._cmdline_text
+            captured["virtual_files"] = dict(self._virtual_files)
+            captured["cwd"] = self._cwd
+            captured["elevated"] = self._elevated
+
+            class _R:
+                stopped_reason = "exit_process"
+                insns = 42
+
+            return _R()
+
+    monkeypatch.setattr(core, "Emulator", _FakeChild)
+    child_path = r"C:\Users\analyst\AppData\Local\Temp\~nsu.tmp\Au_.exe"
+    parent._maybe_run_child_process("", f'"{child_path}" _?=C:\\dreamav\\', "CreateProcessA")
+    assert captured["data"] == child_blob
+    assert captured["image_path"] == child_path
+    assert "_?=C:\\dreamav\\" in captured["cmdline_text"]
+    assert captured["cwd"] == r"C:\Users\analyst\AppData\Local\Temp\~nsu.tmp"
+    assert child_path.lower() in captured["virtual_files"]
+    assert any("子进程仿真" in n for n in parent._notes)
+
+
+
+# ---------------------------------------------------------------- 第十六轮：r99 WinHTTP/WinINet 模拟响应
+
+
+def test_round16_http_response_simulation() -> None:
+    emu = core.Emulator.__new__(core.Emulator)
+    mem = bytearray(0x1000)
+
+    def _w(addr, data):
+        mem[addr:addr + len(data)] = data
+
+    def _w32(addr, val):
+        mem[addr:addr + 4] = int(val & 0xFFFFFFFF).to_bytes(4, "little")
+
+    emu._write = _w
+    emu._write_u32 = _w32
+    emu._read_u32 = lambda addr: int.from_bytes(mem[addr:addr + 4], "little")
+
+    # WinHTTP：路径从 pwszObjectName 读取，查询状态码/可用长度/分块读取 JSON
+    emu._http_sim_begin(path="/json/")
+    assert emu.api_WinHttpQueryHeaders([0, 0x20000000 | 19, 0, 0x100, 0x200, 0]) == 1
+    assert emu._read_u32(0x100) == 200 and emu._read_u32(0x200) == 4
+    assert emu.api_WinHttpQueryDataAvailable([0, 0x210]) == 1
+    total = emu._read_u32(0x210)
+    assert total > 20
+    assert emu.api_WinHttpReadData([0, 0x300, 16, 0x220]) == 1
+    assert emu._read_u32(0x220) == 16 and bytes(mem[0x300:0x310]).startswith(b'{"status"')
+    # 读到末尾后返回 0 字节，不重复投喂
+    emu._http_pos = len(emu._http_body)
+    assert emu.api_WinHttpQueryDataAvailable([0, 0x210]) == 1 and emu._read_u32(0x210) == 0
+    assert emu.api_WinHttpReadData([0, 0x300, 16, 0x220]) == 1 and emu._read_u32(0x220) == 0
+
+    # WinINet：从 URL 解析路径，按扩展名生成 XML/PE/HTML 占位响应
+    emu._http_sim_begin(url="http://example.com/api/data.xml")
+    assert emu.api_InternetQueryDataAvailable([0, 0x230]) == 1
+    n = emu._read_u32(0x230)
+    assert emu.api_InternetReadFile([0, 0x400, n, 0x240]) == 1
+    assert emu._read_u32(0x240) == n and bytes(mem[0x400:0x408]) == b"<?xml ve"
+    emu._http_sim_begin(url="http://example.com/setup.exe")
+    assert emu.api_InternetReadFile([0, 0x400, 2, 0x240]) == 1
+    assert emu._read_u32(0x240) == 2 and bytes(mem[0x400:0x402]) == b"MZ"
+    emu._http_sim_begin(url="http://example.com/")
+    assert emu._http_body.startswith(b"<!DOCTYPE html>")
+
+    # 仅有单个握手阶段记录但读过响应体时按弱信号，完整请求链仍按强联网计分
+    score, _ = receptor._score_network(
+        Counter({"WinHttpReceiveResponse": 1, "WinHttpReadData": 2}), [], ""
+    )
+    assert score == pytest.approx(0.45)
+    score, _ = receptor._score_network(
+        Counter({"WinHttpConnect": 1, "WinHttpOpenRequest": 1,
+                 "WinHttpReceiveResponse": 1, "WinHttpReadData": 1}), [], ""
+    )
+    assert score == pytest.approx(0.6)
+
+
+def test_round17_findfirstfilea_directory_self_match() -> None:
+    emu = core.Emulator.__new__(core.Emulator)
+    mem = bytearray(0x1000)
+    emu._virtual_dirs = set()
+    emu._virtual_files = {}
+    emu._last_error = 0
+    emu._is_known_dir = lambda p: p.replace("/", "\\").rstrip("\\").lower() in ("c:\\windows", "c:\\dreamav")
+    emu._norm_win_path = lambda p: p.replace("/", "\\").rstrip("\\").lower()
+    emu._event = lambda *a, **k: None
+    emu._write = lambda addr, data: mem.__setitem__(slice(addr, addr + len(data)), data)
+    emu._read_cstr = lambda addr: "C:\\Windows"
+    h = emu.api_FindFirstFileA([0x100, 0x200])
+    assert h == 0xD001
+    assert int.from_bytes(mem[0x200:0x204], "little") == 0x10
+    name = bytes(mem[0x200 + 44:0x200 + 44 + 16]).decode("mbcs", "replace").split("\0")[0]
+    assert name.lower() == "windows"
+    emu._read_cstr = lambda addr: "C:\\not_exists_dir_xyz"
+    assert emu.api_FindFirstFileA([0x100, 0x200]) == 0xFFFFFFFF
+    emu._read_cstr = lambda addr: "C:\\Windows\\*.exe"
+    assert emu.api_FindFirstFileA([0x100, 0x200]) == 0xFFFFFFFF

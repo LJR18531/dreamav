@@ -285,6 +285,51 @@ def _permissions_from_bits(bits: int) -> list[str]:
     return [name for name in ACCESS_PERM_ORDER if bits & ACCESS_PERM_BITS[name]]
 
 
+def _policy_signature(policy: Any) -> str:
+    return hashlib.sha256(json.dumps(policy, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _confirmed(result: dict[str, Any], *, network: bool = False) -> bool:
+    return (result.get("applied") is True and result.get("ok", True) is True
+            and result.get("available", True) is True and not result.get("error")
+            and not result.get("conflict") and not result.get("degraded")
+            and result.get("connected", True) is True and result.get("active", True) is True
+            and (not network or result.get("wfp_enforced") is True))
+
+
+def _adapter_status(adapter: Any) -> tuple[dict[str, Any], str]:
+    try:
+        status = dict(adapter.status())
+        # The filter's public access_status endpoint also calls adapter.status()
+        # directly. Never attach a digest of other peers' rules to that response.
+        signature = status.pop("policy_signature", getattr(adapter, "_policy_signature", ""))
+        return status, signature
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "applied": False, "error": f"{type(exc).__name__}: {exc}"}, ""
+
+
+def _matches_live(status: dict[str, Any], live_signature: str, signature: str,
+                  count: int, *, network: bool = False) -> bool:
+    return (status.get("available") is True and _confirmed(status, network=network)
+            and live_signature == signature and type(count) is int and count >= 0
+            and type(status.get("rule_count")) is int and status["rule_count"] == count)
+
+
+def _apply_confirmed(adapter: Any, result: dict[str, Any], signature: str,
+                     count: int, *, network: bool = False) -> bool:
+    if (result.get("ok") is not True or not _confirmed(result, network=network)
+            or type(count) is not int or count < 0
+            or type(result.get("rule_count")) is not int or result["rule_count"] != count):
+        return False
+    # Production adapters already read back the committed policy in apply().
+    # For adapters without a verified receipt, require a matching live snapshot.
+    if "verified_signature" in result:
+        return result["verified_signature"] == signature
+    status, live_signature = _adapter_status(adapter)
+    return _matches_live(status, live_signature, signature, count, network=network)
+
+
 # ===========================================================================
 # File-protection manager + adapters
 # ===========================================================================
@@ -313,6 +358,10 @@ class MockFileProtectAdapter:
         self.applied = False
         return {"ok": True, "cleared": True}
 
+    @property
+    def _policy_signature(self) -> str:
+        return _policy_signature(self.applied_rules)
+
     def status(self) -> dict[str, Any]:
         return {"available": True, "applied": self.applied,
                 "rule_count": len(self.applied_rules), "backend": "mock"}
@@ -327,12 +376,19 @@ class RealFileProtectAdapter:
     def __init__(self, port: str | None = None) -> None:
         self._port = port
         self._client: Any | None = None
+        self._expected: dict[str, int] = {}
+        self._policy_signature = ""
         self._lock = threading.Lock()
 
     @staticmethod
     def _is_conflict(exc: Exception) -> bool:
         text = str(exc).lower()
         return any(token in text for token in ("busy", "0x800700aa", "正在使用", "占用"))
+
+    @staticmethod
+    def _matches_snapshot(raw: dict[str, Any], expected: dict[str, int]) -> bool:
+        return bool(expected) and all(type(raw.get(key)) is int and raw[key] == value
+                                      for key, value in expected.items())
 
     def _ensure_client(self) -> Any:
         if self._client is not None:
@@ -345,6 +401,7 @@ class RealFileProtectAdapter:
 
     def apply(self, rules: list[dict[str, Any]]) -> dict[str, Any]:
         with self._lock:
+            committed = False
             try:
                 client = self._ensure_client()
                 client.access_begin()
@@ -355,16 +412,29 @@ class RealFileProtectAdapter:
                         bits = int(proc.get("permission_bits") or permission_bits(proc.get("permissions")))
                         client.access_add_process(index, proc["native_path"], permissions=bits)
                 client.access_commit()
+                committed = True
+                self._expected = {}
                 summary = client.access_status()
+                expected = {"enabled": 1, "controller_connected": 1, "controller_pid": os.getpid(),
+                            "rule_count": len(rules),
+                            "process_count": sum(len(rule.get("processes", [])) for rule in rules)}
+                generation = summary.get("generation")
+                if (not rules or type(generation) is not int or not 0 <= generation <= 0xFFFFFFFF
+                        or not self._matches_snapshot(summary, expected)):
+                    return {"ok": False, "applied": False, "committed": True, "driver": summary,
+                            "error": "DreamAVFilter did not confirm the committed policy"}
+                self._policy_signature = _policy_signature(rules)
+                self._expected = {**expected, "generation": generation}
                 return {"ok": True, "applied": True, "rule_count": len(rules),
-                        "driver": summary}
+                        "verified_signature": self._policy_signature, "driver": summary}
             except Exception as exc:  # noqa: BLE001
                 try:
                     if self._client is not None:
                         self._client.access_begin()
                 except Exception:  # noqa: BLE001
                     pass
-                return {"ok": False, "applied": False, "conflict": self._is_conflict(exc),
+                return {"ok": False, "applied": False, "committed": committed,
+                        "conflict": self._is_conflict(exc),
                         "error": f"{type(exc).__name__}: {exc}"}
 
     def clear(self) -> dict[str, Any]:
@@ -372,6 +442,7 @@ class RealFileProtectAdapter:
             try:
                 client = self._ensure_client()
                 client.access_clear()
+                self._expected = {}
                 return {"ok": True, "cleared": True}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "conflict": self._is_conflict(exc),
@@ -379,11 +450,15 @@ class RealFileProtectAdapter:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            # Opening this exclusive port would claim ownership just to query status.
+            if self._client is None:
+                return {"available": False, "applied": False, "backend": "dreamav-filter",
+                        "error": "DreamAVFilter protect port is not connected"}
             try:
-                client = self._ensure_client()
-                raw = client.access_status()
-                return {"available": True, "applied": bool(raw.get("enabled")
-                                                           or raw.get("rule_count")),
+                raw = self._client.access_status()
+                return {"available": raw.get("controller_connected") == 1,
+                        "applied": self._matches_snapshot(raw, self._expected),
+                        "rule_count": raw.get("rule_count"),
                         "driver": raw, "backend": "dreamav-filter"}
             except Exception as exc:  # noqa: BLE001
                 return {"available": False, "applied": False, "conflict": self._is_conflict(exc),
@@ -397,6 +472,7 @@ class RealFileProtectAdapter:
                 except Exception:  # noqa: BLE001
                     pass
                 self._client = None
+                self._expected = {}
 
 
 class FileProtectManager:
@@ -506,9 +582,11 @@ class FileProtectManager:
         except (OSError, json.JSONDecodeError):
             return {"applied": False}
 
-    def _save_runtime(self, applied: bool, signature: str, rule_count: int) -> None:
+    def _save_runtime(self, applied: bool, signature: str, rule_count: int, *,
+                      cleanup_pending: bool = False) -> None:
         _atomic_write_json(self.runtime_path, {
             "schema": "dreamav.partner.file_applied.v1", "applied": applied,
+            "cleanup_pending": cleanup_pending,
             "signature": signature, "rule_count": rule_count, "updated": _utc_now()})
 
     def _all_peer_ids(self) -> list[str]:
@@ -574,32 +652,35 @@ class FileProtectManager:
 
     @staticmethod
     def _signature(rules: list[dict[str, Any]]) -> str:
-        return hashlib.sha256(
-            json.dumps(rules, ensure_ascii=False, sort_keys=True,
-                       separators=(",", ":")).encode("utf-8")).hexdigest()
+        return _policy_signature(rules)
 
     def _apply_effective(self) -> dict[str, Any]:
         rules = self.compile_effective()
         signature = self._signature(rules)
         runtime = self._runtime()
         if not rules:
-            if runtime.get("applied") and hasattr(self.adapter, "clear"):
+            if (runtime.get("applied") or runtime.get("cleanup_pending")) and hasattr(self.adapter, "clear"):
                 result = self.adapter.clear()
                 if result.get("ok"):
                     self._save_runtime(False, "", 0)
                     return {"ok": True, "applied": False, "cleared": True,
                             "rule_count": 0, "apply_error": ""}
+                self._save_runtime(False, "", 0, cleanup_pending=True)
                 return {"ok": False, "applied": False, "cleared": False, "rule_count": 0,
                         "apply_error": str(result.get("error") or "clear failed"),
                         "conflict": bool(result.get("conflict"))}
             return {"ok": True, "applied": False, "cleared": False, "rule_count": 0,
                     "apply_error": "", "skipped": "no effective file-protection rules"}
         result = self.adapter.apply(copy.deepcopy(rules))
-        if result.get("ok"):
+        if _apply_confirmed(self.adapter, result, signature, len(rules)):
             self._save_runtime(True, signature, len(rules))
             return {"ok": True, "applied": True, "rule_count": len(rules),
                     "apply_error": "", "driver": result.get("driver", {}),
                     "signature": signature}
+        if runtime.get("applied") or result.get("committed") is True:
+            # An old success must not validate a failed retry of the same policy.
+            # Keep the original cleanup obligation, not an enforcement claim.
+            self._save_runtime(False, "", 0, cleanup_pending=True)
         return {"ok": False, "applied": False, "rule_count": len(rules),
                 "apply_error": str(result.get("error") or "adapter rejected policy"),
                 "conflict": bool(result.get("conflict")), "signature": signature}
@@ -736,16 +817,20 @@ class FileProtectManager:
                 layer = {"enabled": False, "items": []}
                 layer_error = exc.message
             effective_error = ""
-            effective_count = 0
+            rules: list[dict[str, Any]] = []
             try:
-                effective_count = len(self.compile_effective())
+                rules = self.compile_effective()
             except p.ProtocolError as exc:
                 effective_error = exc.message
+            effective_count = len(rules)
             runtime = self._runtime()
-            try:
-                adapter_status = dict(self.adapter.status())
-            except Exception as exc:  # noqa: BLE001
-                adapter_status = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+            adapter_status, live_signature = _adapter_status(self.adapter)
+            applied = (effective_count > 0 and not layer_error and not effective_error
+                       and runtime.get("applied") is True and not runtime.get("cleanup_pending")
+                       and type(runtime.get("rule_count")) is int and runtime["rule_count"] == effective_count
+                       and runtime.get("signature") == self._signature(rules)
+                       and _matches_live(adapter_status, live_signature, runtime["signature"], effective_count))
+            adapter_status["applied"] = applied
             builtin_public = [{
                 "id": item["id"], "path": item["path"], "kind": item["kind"],
                 "label": item.get("label", ""), "immutable": True,
@@ -759,8 +844,8 @@ class FileProtectManager:
                                "error": layer_error},
                 "effective_rule_count": effective_count,
                 "effective_error": effective_error,
-                "applied": bool(runtime.get("applied", False)),
-                "applied_rule_count": int(runtime.get("rule_count", 0) or 0),
+                "applied": applied,
+                "applied_rule_count": effective_count if applied else 0,
                 "adapter": adapter_status,
                 "limits": {"max_items_per_peer": MAX_FILE_ITEMS_PER_PEER,
                            "max_rules_total": MAX_FILE_RULES_TOTAL,
@@ -782,6 +867,7 @@ class NetworkConflictError(ValueError):
 class MockNetworkAdapter:
     def __init__(self) -> None:
         self.applied = False
+        self.applied_rule_count = 0
         self.applied_policy: dict[str, Any] | None = None
         self.fail_error = ""
         self.fail_conflict = False
@@ -793,15 +879,19 @@ class MockNetworkAdapter:
         if self.fail_error:
             return {"ok": False, "applied": False, "conflict": self.fail_conflict,
                     "error": self.fail_error}
-        self.applied_policy = copy.deepcopy(policy)
-        self.applied = True
         plan = self.preview(policy)
-        return {"ok": True, "applied": True, "rule_count": plan.get("rule_count", 0),
+        if not plan.get("ok"):
+            return {**plan, "applied": False, "wfp_enforced": False}
+        self.applied_policy = copy.deepcopy(policy)
+        self.applied_rule_count = plan["rule_count"]
+        self.applied = True
+        return {"ok": True, "applied": True, "wfp_enforced": True, "rule_count": self.applied_rule_count,
                 "warnings": plan.get("warnings", [])}
 
     def disable(self) -> dict[str, Any]:
         self.disable_calls += 1
         self.applied = False
+        self.applied_rule_count = 0
         self.applied_policy = None
         return {"ok": True, "active": False}
 
@@ -816,7 +906,9 @@ class MockNetworkAdapter:
             return {"ok": False, "rule_count": 0, "warnings": [], "error": str(exc)}
 
     def status(self) -> dict[str, Any]:
-        return {"available": True, "applied": self.applied, "backend": "mock"}
+        return {"available": True, "applied": self.applied, "backend": "mock",
+                "rule_count": self.applied_rule_count,
+                "policy_signature": _policy_signature(self.applied_policy), "wfp_enforced": self.applied}
 
     def close(self) -> None:
         return None
@@ -842,6 +934,19 @@ class RealNetworkAdapter:
             return False
         return bool(isinstance(doc, dict) and doc.get("active") and doc.get("backend") != "disabled")
 
+    @staticmethod
+    def _enforced(state: dict[str, Any]) -> bool:
+        # NetworkControl verifies the owned WFP rows against its saved fingerprint
+        # and count. An active configuration alone is not evidence of enforcement.
+        wfp = state.get("wfp") or {}
+        count = state.get("rule_count")
+        return (state.get("ok") is True and state.get("active") is True
+                and type(count) is int and count >= 0
+                and type(wfp.get("expected_rule_count")) is int and count == wfp["expected_rule_count"]
+                and type(wfp.get("owned_rule_count")) is int and count == wfp["owned_rule_count"]
+                and wfp.get("available") is True and state.get("wfp_enforced") is True
+                and not state.get("degraded") and not state.get("conflict") and not state.get("error"))
+
     def apply(self, policy: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if self._external_active():
@@ -852,12 +957,13 @@ class RealNetworkAdapter:
                 from ..network_control import NetworkControl
                 control = NetworkControl(state_path=self.state_path)
                 result = control.apply(policy)
-                ok = bool(result.get("ok"))
-                return {"ok": ok, "applied": bool(ok and result.get("wfp_enforced", False)),
-                        "rule_count": int(result.get("rule_count") or 0),
+                enforced = self._enforced(result) and result.get("policy") == policy
+                return {"ok": enforced, "applied": enforced, "committed": result.get("active") is True,
+                        "rule_count": result.get("rule_count"),
+                        "verified_signature": _policy_signature(policy) if enforced else "",
                         "warnings": list(result.get("warnings") or []),
-                        "error": str(result.get("error") or ""),
-                        "wfp_enforced": bool(result.get("wfp_enforced", False))}
+                        "error": str(result.get("error") or ("" if enforced else "WFP policy not confirmed")),
+                        "wfp_enforced": enforced}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "applied": False,
                         "error": f"{type(exc).__name__}: {exc}"}
@@ -898,9 +1004,10 @@ class RealNetworkAdapter:
                 return {"available": True, "applied": False, "backend": "dreamav-wfp"}
             from ..network_control import NetworkControl
             st = NetworkControl(state_path=self.state_path).status()
-            return {"available": bool(st.get("wfp", {}).get("available")),
-                    "applied": bool(st.get("active")),
-                    "wfp_enforced": bool(st.get("wfp_enforced")),
+            enforced = self._enforced(st)
+            return {"available": st.get("wfp", {}).get("available") is True,
+                    "applied": enforced, "wfp_enforced": enforced,
+                    "policy_signature": _policy_signature(st.get("policy")),
                     "rule_count": st.get("rule_count"),
                     "warnings": list(st.get("warnings") or []),
                     "backend": "dreamav-wfp"}
@@ -980,9 +1087,11 @@ class NetworkPolicyManager:
         except (OSError, json.JSONDecodeError):
             return {"applied": False}
 
-    def _save_runtime(self, applied: bool, signature: str, active: bool) -> None:
+    def _save_runtime(self, applied: bool, signature: str, active: bool, *,
+                      cleanup_pending: bool = False, rule_count: int = 0) -> None:
         _atomic_write_json(self.runtime_path, {
             "schema": "dreamav.partner.network_applied.v1", "applied": applied,
+            "cleanup_pending": cleanup_pending, "rule_count": rule_count,
             "signature": signature, "active": active, "updated": _utc_now()})
 
     def _all_peer_ids(self) -> list[str]:
@@ -1054,8 +1163,7 @@ class NetworkPolicyManager:
 
     @staticmethod
     def _signature(merged: dict[str, Any]) -> str:
-        return hashlib.sha256(json.dumps(merged, ensure_ascii=False, sort_keys=True,
-                                         separators=(",", ":")).encode("utf-8")).hexdigest()
+        return _policy_signature(merged)
 
     def _visible_conflicts(self, conflicts: list[dict[str, Any]], peer_layer: dict[str, Any],
                            include_builtin: bool = True) -> list[dict[str, Any]]:
@@ -1089,12 +1197,13 @@ class NetworkPolicyManager:
                     "apply_error": str(exc), "effective": None}
         runtime = self._runtime()
         if not merged.get("active"):
-            if runtime.get("applied") and hasattr(self.adapter, "disable"):
+            if (runtime.get("applied") or runtime.get("cleanup_pending")) and hasattr(self.adapter, "disable"):
                 result = self.adapter.disable()
                 if result.get("ok"):
                     self._save_runtime(False, "", False)
                     return {"ok": True, "applied": False, "active": False,
                             "disabled": True, "apply_error": "", "effective": None}
+                self._save_runtime(False, "", False, cleanup_pending=True)
                 return {"ok": False, "applied": False, "conflict": bool(result.get("conflict")),
                         "apply_error": str(result.get("error") or "disable failed"),
                         "effective": None}
@@ -1102,12 +1211,15 @@ class NetworkPolicyManager:
                     "apply_error": "", "effective": None}
         signature = self._signature(merged)
         result = self.adapter.apply(copy.deepcopy(merged["policy"]))
-        if result.get("ok"):
-            self._save_runtime(True, signature, True)
-            return {"ok": True, "applied": bool(result.get("applied", True)), "active": True,
-                    "rule_count": int(result.get("rule_count") or 0),
+        count = result.get("rule_count")
+        if _apply_confirmed(self.adapter, result, _policy_signature(merged["policy"]), count, network=True):
+            self._save_runtime(True, signature, True, rule_count=count)
+            return {"ok": True, "applied": True, "active": True,
+                    "rule_count": count,
                     "apply_error": "", "warnings": result.get("warnings") or [],
                     "signature": signature, "effective": self._summary(merged, peer_layer)}
+        if runtime.get("applied") or result.get("committed") is True:
+            self._save_runtime(False, "", True, cleanup_pending=True)
         return {"ok": False, "applied": False, "active": True,
                 "conflict": bool(result.get("conflict")),
                 "apply_error": str(result.get("error") or "adapter rejected policy"),
@@ -1194,13 +1306,16 @@ class NetworkPolicyManager:
             conflict = ""
             try:
                 merged = self._merge_layers()
-            except NetworkConflictError as exc:
+            except (NetworkConflictError, p.ProtocolError) as exc:
                 conflict = str(exc)
             runtime = self._runtime()
-            try:
-                adapter_status = dict(self.adapter.status())
-            except Exception as exc:  # noqa: BLE001
-                adapter_status = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+            adapter_status, live_signature = _adapter_status(self.adapter)
+            applied = (merged is not None and merged.get("active") is True and not layer_error
+                        and runtime.get("applied") is True and runtime.get("active") is True
+                        and not runtime.get("cleanup_pending") and runtime.get("signature") == self._signature(merged)
+                        and _matches_live(adapter_status, live_signature, _policy_signature(merged["policy"]),
+                                          runtime.get("rule_count"), network=True))
+            adapter_status["applied"] = applied
             builtin_public = None
             if self.builtin_enabled:
                 builtin_public = {"enabled": True, "policy": copy.deepcopy(self.builtin_policy)}
@@ -1217,7 +1332,7 @@ class NetworkPolicyManager:
                 },
                 "effective": self._summary(merged, layer) if merged is not None else None,
                 "effective_error": conflict,
-                "applied": bool(runtime.get("applied", False)),
+                "applied": applied,
                 "adapter": adapter_status,
                 "limits": {"max_programs": 128, "max_addresses": 128, "max_ports": 128},
             }

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-import os
+import ntpath
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -16,7 +16,7 @@ def _base(name: str) -> str:
     text = str(name or "").strip().strip('"')
     if not text:
         return ""
-    return os.path.basename(text.replace("/", "\\")).lower()
+    return ntpath.basename(text).lower()
 
 
 SHELLS = (
@@ -137,8 +137,10 @@ def match_process_behaviors(parent_name: str, child_name: str,
     child = _base(child_name)
     if not parent or not child:
         return []
-    child_norm = str(child_path or "").replace("/", "\\").lower()
+    raw_path = str(child_path or "").strip().strip('"')
+    child_norm = ntpath.normcase(ntpath.normpath(raw_path)) if raw_path and _base(raw_path) == child else ""
     found: list[ProcessBehaviorRule] = []
+    seen: set[str] = set()
     for rule in rules if rules is not None else BEHAVIOR_RULES:
         if parent not in rule.parents:
             continue
@@ -149,6 +151,7 @@ def match_process_behaviors(parent_name: str, child_name: str,
                 continue
             if not any(marker in child_norm for marker in rule.child_paths):
                 continue
-        if rule not in found:
+        if rule.id not in seen:
+            seen.add(rule.id)
             found.append(rule)
     return found

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ctypes
+import re
+from pathlib import Path
 
 import pytest
 
@@ -13,12 +15,19 @@ def test_win32_abi_struct_sizes_match_driver_headers():
     assert ctypes.sizeof(ac._Binding) == 16
     assert ctypes.sizeof(ac._Config) == 288
     assert ctypes.sizeof(ac._Status) == 72
+    assert ac._Status.driver_version.offset == 52
     assert ctypes.sizeof(ac._Event) == 56
     assert ctypes.sizeof(rc._BootGuardInput) == 48
     assert ctypes.sizeof(rc._BootGuardStatus) == 84
     assert ctypes.sizeof(rc._BootEvent) == 56
-    assert rc.DRIVER_VERSION == 0x00001100
-    assert ac.DRIVER_VERSION == 0x00010000
+    root = Path(__file__).resolve().parents[1] / "driver"
+    for header, name, expected in (
+        ("DreamAVKernel/Protocol.h", "DREAMAV_DRIVER_VERSION", rc.DRIVER_VERSION),
+        ("DreamAVArp/dreamav_arp_abi.h", "DREAMAV_ARP_DRIVER_VERSION", ac.DRIVER_VERSION),
+    ):
+        text = (root / header).read_text(encoding="utf-8")
+        match = re.search(rf"^#define {name}\s+(0x[0-9A-Fa-f]+)u", text, re.M)
+        assert match and int(match[1], 16) == expected
 
 
 def test_arp_client_normalizers_reject_bad_inputs():
@@ -41,9 +50,73 @@ def test_arp_client_normalizers_reject_bad_inputs():
         ac._mode_value("blocked")
 
 
-def test_arp_probe_absent_driver_is_graceful():
-    result = ac.probe(r"\\\\.\\DreamAVArpDefinitelyMissing")
+def test_arp_probe_absent_driver_is_graceful(monkeypatch):
+    def missing(self):
+        raise ac.ArpError("missing device", 2)
+
+    monkeypatch.setattr(ac.ArpClient, "open", missing)
+    result = ac.probe()
     assert result["available"] is False and result["error"]
+
+
+@pytest.mark.parametrize("abi,version", [(1, 0), (1, 0x10000), (2, 0x10100), (1, 0x10200)])
+def test_arp_refuses_unknown_build_before_write(monkeypatch, abi, version):
+    client = ac.ArpClient()
+    calls = []
+
+    def fake(code, *_args, **_kwargs):
+        calls.append(code)
+        return bytes(ac._Status(version=abi, driver_version=version))
+
+    monkeypatch.setattr(client, "_ioctl", fake)
+    for mode in ("monitor", "block"):
+        with pytest.raises(ac.ArpError, match="1.1.0"):
+            client.set_config(mode=mode)
+    assert calls == [ac.IOCTL_GET_STATUS] * 2
+    if abi == 1:
+        assert not client.set_config(mode="off")["ready"]
+        assert not client.clear()["ready"]
+        assert calls[-2:] == [ac.IOCTL_SET_CONFIG, ac.IOCTL_CLEAR]
+
+
+def test_arp_config_checks_same_handle_then_writes(monkeypatch):
+    client = ac.ArpClient()
+    calls = []
+
+    def fake(code, input_obj=None, output_size=0):
+        calls.append(code)
+        assert output_size == 72
+        if input_obj is not None:
+            assert input_obj.mode == ac.MODE_MONITOR and input_obj.version == 1
+        return bytes(ac._Status(version=1, driver_version=0x10100, mode=ac.MODE_MONITOR))
+
+    monkeypatch.setattr(client, "_ioctl", fake)
+    status = client.set_config(mode="monitor")
+    assert status["ready"] and status["driver_version"] == 0x10100
+    assert status["version"] == 1 and status["mode"] == "monitor"
+    assert calls == [ac.IOCTL_GET_STATUS, ac.IOCTL_SET_CONFIG]
+
+
+def test_boot_hold_prevents_writes_but_allows_diagnostics_and_disable(monkeypatch):
+    client = rc.R0Client()
+    calls = []
+
+    def fake(code, input_obj=None, output_size=0):
+        calls.append(code)
+        if code == rc.IOCTL_SET_BOOT_GUARD:
+            assert input_obj.mode == rc.BOOT_MODE_OFF
+        return bytes(rc._BootGuardStatus(last_error=0xC00000BB))
+
+    monkeypatch.setattr(client, "_ioctl", fake)
+    for mode in ("monitor", "block", 1, 2):
+        with pytest.raises(rc.R0Error, match="磁盘过滤") as caught:
+            client.set_boot_guard(mode)
+        assert caught.value.winerror == 50
+    assert calls == []
+    for state in (client.boot_guard_status(), client.set_boot_guard("off"), client.clear_boot_guard()):
+        assert not state["can_enable"] and not state["active"]
+        assert state["last_error"] == 0xC00000BB and state["disabled_reason"]
+    assert calls == [rc.IOCTL_GET_BOOT_GUARD, rc.IOCTL_SET_BOOT_GUARD, rc.IOCTL_CLEAR_BOOT_GUARD]
 
 
 def test_arp_config_validation_rules():

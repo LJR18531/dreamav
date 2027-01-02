@@ -63,6 +63,10 @@ def test_deep_config_forces_local_deep_profile() -> None:
     assert cfg.get("cloudmirror.enabled") is False
     assert cfg.get("cloudmirror.auto_submit") is False
     assert cfg.get("url_feeds.auto_update") is False
+    # 平台误报治理：辅助静态启发式 / kNN / 低精度 YARA 只记录证据，不单独抬判定。
+    assert cfg.get("heuristics.lift_verdict") is False
+    assert cfg.get("knn.lift_verdict") is False
+    assert cfg.get("yara.low_precision_lift") is False
     # BrewTotal 固定走 ONNX 资产，避免依赖 torch。
     assert cfg.get("models.cnn") == "malconv.onnx"
     assert cfg.get("vision.model") == "vision/bitremal.onnx"

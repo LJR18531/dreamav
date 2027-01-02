@@ -27,6 +27,7 @@ from .config import PROJECT_ROOT
 PROVIDER_KERNEL_PROCESS = "kernel-process"
 PROVIDER_ETW_TI = "etw-ti"
 PROVIDERS = (PROVIDER_KERNEL_PROCESS, PROVIDER_ETW_TI)
+RETIRED_PROVIDER = "旧版 self-PPL 与依赖该接口的 ETW-TI 采集已停用"
 
 # 只订阅跨进程/内核调用方的 TI 事件，过滤本地分配等高频噪声。
 # 掩码来自 provider 清单：ALLOCVM/PROTECTVM/MAPVIEW/QUEUEUSERAPC/
@@ -49,8 +50,13 @@ def normalize_provider(provider: str | None) -> str:
 
 
 def requires_self_ppl(provider: str | None) -> bool:
-    """ETW-TI is only reachable through the experimental self-PPL patch today."""
+    """Identify the unsupported provider used by legacy sidecars."""
     return normalize_provider(provider) == PROVIDER_ETW_TI
+
+
+def _retired_options(command: Sequence[str] | None) -> bool:
+    return any(str(arg).lower().split("=", 1)[0] in ("--self-ppl", "--enable-vm-logging")
+               for arg in command or ())
 
 
 @dataclass(frozen=True)
@@ -130,10 +136,11 @@ def iter_events(
 ) -> Iterator[dict[str, Any]]:
     """启动 sidecar，逐行解析 NDJSON；失败时抛 EtwSidecarError，不静默返回空。
 
-    ``provider="etw-ti"`` 会自动加 ``--self-ppl``（sidecar 强制要求），并需要
-    DreamAVKernel 已加载；没有驱动时 sidecar 以退出码 2 失败，本函数抛错。
+    依赖旧版自保护的采集路径在启动子进程前拒绝。
     """
     provider = normalize_provider(provider)
+    if self_ppl or requires_self_ppl(provider) or _retired_options(command):
+        raise EtwSidecarError(RETIRED_PROVIDER)
     if command is None:
         exe = executable or sidecar_path()
         if not exe.is_file():
@@ -142,8 +149,6 @@ def iter_events(
                "--duration", str(int(duration)), "--max-events", str(int(max_events))]
         if keywords:
             cmd.extend(["--keywords", str(keywords)])
-        if self_ppl or requires_self_ppl(provider):
-            cmd.append("--self-ppl")
     else:
         cmd = list(command)
     try:
@@ -205,8 +210,8 @@ class LiveSidecar:
         self._executable = executable
         self._keywords = keywords
         self._provider = normalize_provider(provider)
-        self._self_ppl = bool(self_ppl) or requires_self_ppl(self._provider)
-        self._enable_vm_logging = bool(enable_vm_logging) and self._provider == PROVIDER_ETW_TI
+        self._unsupported = bool(self_ppl or enable_vm_logging or requires_self_ppl(self._provider)
+                                 or _retired_options(command))
         self._startup_timeout = max(0.5, float(startup_timeout))
         self._command = list(command) if command is not None else None
         self._process: subprocess.Popen[str] | None = None
@@ -234,19 +239,20 @@ class LiveSidecar:
                 pass
 
     def _command_line(self, executable: Path) -> list[str]:
+        if self._unsupported:
+            raise EtwSidecarError(RETIRED_PROVIDER)
         if self._command is not None:
             return list(self._command)
         cmd = [str(executable), "--provider", self._provider,
                "--duration", "0", "--until-stdin", "--out", "-"]
         if self._keywords:
             cmd.extend(["--keywords", str(self._keywords)])
-        if self._self_ppl:
-            cmd.append("--self-ppl")
-        if self._enable_vm_logging:
-            cmd.append("--enable-vm-logging")
         return cmd
 
     def start(self) -> bool:
+        if self._unsupported:
+            self._set_error(RETIRED_PROVIDER)
+            return False
         with self._stop_lock:
             self._stopped = False
         self._stopping.clear()
@@ -396,8 +402,8 @@ def collect_with_fallback(
     ETW-TI 没有 logman 回退路径（普通会话拿不到 TI 事件），失败时直接返回错误。
     """
     provider = normalize_provider(provider)
-    if provider == PROVIDER_ETW_TI:
-        fallback = False
+    if provider == PROVIDER_ETW_TI or self_ppl:
+        return CollectResult(False, "rust-sidecar", error=RETIRED_PROVIDER)
     sidecar_error = "ETW sidecar not available"
     if prefer_sidecar and available():
         try:
@@ -426,4 +432,3 @@ def collect_with_fallback(
     if not stopped.get("ok"):
         error = f"{error}; logman stop 失败: {stopped.get('error', '')}".lstrip("; ")
     return CollectResult(True, "logman", events, error=error)
-

@@ -1,8 +1,11 @@
 """系统事件生命周期日志：本体启停原因、进程创建、驱动加载与防火墙变更。
 
 设计要点：
-- 事件直接写入 ``data/logs/guard.jsonl``（与 Guard 审计相同的 JSONL 格式），
+- 进程创建/驱动加载/防火墙变更/系统事件监控启停直接写入
+  ``data/logs/guard.jsonl``（与 Guard 审计相同的 JSONL 格式），
   因此日志中心“主动防御”来源无需新增解析器即可检索、按时间筛选与导出；
+- 程序本体的启动/退出（``record_app_start`` / ``record_app_exit``）属于运行
+  日志，只写 ``dreamav.log``（日志中心“运行日志”来源），不再混进主动防御日志；
 - Guard 启动时开启后台轮询：进程创建基于 psutil 快照差分，驱动加载基于
   ``EnumServicesStatusExW``（真实内核驱动服务），防火墙变更基于注册表策略与
   规则快照差分；
@@ -14,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -135,17 +139,59 @@ def record_system_event(log_path: Path | str | None, event_type: str, reason: st
     return event
 
 
-def record_app_start(log_path: Path | str | None, reason: str = "图形界面启动",
-                     **extra: Any) -> dict[str, Any]:
+def _app_log_persisted(logger: logging.Logger, level: int) -> bool:
+    """判断这条应用生命周期日志是否真的会写入运行日志（dreamav.log）。"""
+    if not logger.isEnabledFor(level):
+        return False
+    node: logging.Logger | None = logger
+    while node is not None:
+        if node.handlers:
+            return True
+        if not node.propagate:
+            break
+        node = node.parent
+    return bool(logging.getLogger().handlers)
+
+
+def _log_app_lifecycle(event_type: str, reason: str = "", **extra: Any) -> dict[str, Any]:
+    """应用本体的启动/退出只写运行日志（dreamav.log → 日志中心“运行日志”），不写主动防御日志。"""
+    event = normalize_event(event_type, reason, **extra)
+    logger = logging.getLogger("dreamav.lifecycle")
+    level = logging.ERROR if event_type.endswith("abnormal") else logging.INFO
+    verb = {
+        "app_start": "程序启动",
+        "app_exit": "程序退出",
+        "app_exit_abnormal": "程序异常退出",
+    }.get(event_type, "程序事件")
+    parts = [f"{verb}：{_short(reason, 500) or '—'}"]
+    version = extra.get("version")
+    if version:
+        parts.append(f"版本 {version}")
+    if event.get("pid"):
+        parts.append(f"PID {event['pid']}")
+    process = extra.get("process")
+    if process:
+        parts.append(str(process))
+    message = " · ".join(parts)
+    try:
+        logger.log(level, message)
+        event["_persisted"] = _app_log_persisted(logger, level)
+    except Exception:  # noqa: BLE001 - 生命周期日志失败不影响调用方
+        event["_persisted"] = False
+    event["log_target"] = "app"
+    return event
+
+
+def record_app_start(reason: str = "图形界面启动", **extra: Any) -> dict[str, Any]:
     extra.setdefault("pid", os.getpid())
-    return record_system_event(log_path, "app_start", reason, **extra)
+    return _log_app_lifecycle("app_start", reason, **extra)
 
 
-def record_app_exit(log_path: Path | str | None, reason: str = "正常退出",
-                    abnormal: bool = False, **extra: Any) -> dict[str, Any]:
+def record_app_exit(reason: str = "正常退出", abnormal: bool = False,
+                    **extra: Any) -> dict[str, Any]:
     extra.setdefault("pid", os.getpid())
     event_type = "app_exit_abnormal" if abnormal else "app_exit"
-    return record_system_event(log_path, event_type, reason, **extra)
+    return _log_app_lifecycle(event_type, reason, **extra)
 
 
 # ------------------------------------------------------------------ Windows 驱动

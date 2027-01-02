@@ -22,6 +22,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_CLEAN = 100
 _HIVE_NAMES = ("HKLM64", "HKLM32", "HKCU64", "HKCU32")
 _PARENT_PATHS: dict[str, str] = {
@@ -120,62 +122,82 @@ def _is_system_entry(values: dict[str, Any]) -> bool:
     return False
 
 
-def analyze_entry(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
-    """分析一条卸载登记项；返回带 stale/removable/incomplete 的结果。"""
+def _entry_snapshot(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    """Collect pure facts for one entry (filesystem existence only) for Rust analysis."""
     exists = path_exists or os.path.exists
     hive = _text(raw.get("hive"), 16)
     subkey = _text(raw.get("subkey"), 255)
     values = raw.get("values") if isinstance(raw.get("values"), dict) else raw
     display = _text(values.get("DisplayName"), 200)
-    result: dict[str, Any] = {
-        "key_id": _key_id(hive, subkey) if hive in _PARENT_PATHS and subkey else _text(raw.get("key_id"), 320),
-        "hive": hive, "subkey": subkey,
+    key_id = _key_id(hive, subkey) if hive in _PARENT_PATHS and subkey else _text(raw.get("key_id"), 320)
+    install_location = _expand(_text(values.get("InstallLocation"), 500))
+    uninstall_string = _text(values.get("UninstallString"), 500)
+    quiet = _text(values.get("QuietUninstallString"), 600)
+    system_entry = bool(_is_system_entry(values))
+    key_invalid = bool(key_id and _parse_key_id(key_id) is None)
+    snapshot: dict[str, Any] = {
+        "hive": hive, "subkey": subkey, "key_id": key_id,
         "display_name": display,
         "display_version": _text(values.get("DisplayVersion"), 80),
         "publisher": _text(values.get("Publisher"), 160),
-        "install_location": _expand(_text(values.get("InstallLocation"), 500)),
-        "uninstall_string": _text(values.get("UninstallString"), 500),
+        "install_location": install_location,
+        "uninstall_string": uninstall_string,
         "estimated_size_kb": max(0, _int(values.get("EstimatedSize"))),
-        "stale": False, "removable": False, "incomplete": False,
-        "reasons": [],
+        "system_entry": system_entry,
+        "key_invalid": key_invalid,
+        "install_present": bool(install_location),
+        "install_exists": False,
+        "exe_present": False,
+        "exe_exists": False,
+        "command_present": bool(uninstall_string or quiet),
+        "uninstall_msi": _is_msi_command(uninstall_string),
+        "quiet_msi": _is_msi_command(quiet),
     }
-    if not display or _is_system_entry(values):
+    if not display or system_entry or key_invalid:
+        return snapshot
+    if install_location:
+        try:
+            snapshot["install_exists"] = bool(exists(install_location))
+        except OSError:
+            snapshot["install_exists"] = False
+    exe = _extract_uninstall_exe(uninstall_string)
+    snapshot["exe_present"] = bool(exe)
+    if exe:
+        try:
+            snapshot["exe_exists"] = bool(exists(exe))
+        except OSError:
+            snapshot["exe_exists"] = False
+    return snapshot
+
+
+def _analyze_snapshot_python(snap: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "key_id": snap["key_id"], "hive": snap["hive"], "subkey": snap["subkey"],
+        "display_name": snap["display_name"], "display_version": snap["display_version"],
+        "publisher": snap["publisher"], "install_location": snap["install_location"],
+        "uninstall_string": snap["uninstall_string"],
+        "estimated_size_kb": snap["estimated_size_kb"],
+        "stale": False, "removable": False, "incomplete": False, "reasons": [],
+    }
+    if not snap["display_name"] or snap["system_entry"]:
         result["skipped"] = True
         result["skip_reason"] = "系统组件/更新/无显示名称项"
         return result
-    if result["key_id"] and _parse_key_id(result["key_id"]) is None:
+    if snap["key_id"] and snap["key_invalid"]:
         result["skipped"] = True
         result["skip_reason"] = "键名不受支持"
         return result
-
     reasons: list[str] = []
-    install_location = result["install_location"]
-    install_missing = False
-    if install_location:
-        try:
-            exists_loc = bool(exists(install_location))
-        except OSError:
-            exists_loc = False
-        if not exists_loc:
-            install_missing = True
-            reasons.append("InstallLocation 指向的目录不存在")
-    exe = _extract_uninstall_exe(result["uninstall_string"])
-    exe_missing = False
-    exe_exists = False
-    if exe:
-        try:
-            exe_exists = bool(exists(exe))
-        except OSError:
-            exe_exists = False
-        if not exe_exists:
-            exe_missing = True
-            reasons.append("卸载程序文件不存在")
-    quiet = _text(values.get("QuietUninstallString"), 600)
-    cmd_present = bool(result["uninstall_string"] or quiet)
-
-    # 宁可漏报也不误删：只有已安装痕迹确实不存在时才标为可清理残留。
+    install_location = snap["install_location"]
+    install_missing = bool(install_location) and not snap["install_exists"]
+    if install_missing:
+        reasons.append("InstallLocation 指向的目录不存在")
+    exe_missing = bool(snap["exe_present"]) and not snap["exe_exists"]
+    if exe_missing:
+        reasons.append("卸载程序文件不存在")
+    exe_exists = bool(snap["exe_exists"])
+    cmd_present = bool(snap["command_present"])
     if exe_missing and install_location and not install_missing:
-        # 安装目录仍在，仅卸载程序登记路径失效：程序文件尚未清理，不应当作残留删除登记
         result["incomplete"] = True
         result["reasons"] = ["卸载程序文件不存在，但安装目录仍存在，暂不判定为可清理残留"]
     elif exe_missing and (not install_location or install_missing):
@@ -189,15 +211,12 @@ def analyze_entry(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | N
                 result["removable"] = bool(result["key_id"])
                 result["reasons"] = reasons
             else:
-                # 无路径可验证：宁可漏报残留，也不要误删正常卸载登记
                 result["incomplete"] = True
                 result["reasons"] = ["未登记安装目录与卸载命令，无法判定是否残留"]
         elif exe_exists:
-            # 安装目录不在，但卸载程序可用：用户可通过系统卸载/修复，不提供清理
             result["incomplete"] = True
             result["reasons"] = ["安装目录不存在，但卸载程序文件仍存在，可使用系统卸载功能"]
-        elif _is_msi_command(result["uninstall_string"]) or _is_msi_command(quiet):
-            # Windows Installer 管理的登记不能仅凭 InstallLocation 缺失判为残留
+        elif snap["uninstall_msi"] or snap["quiet_msi"]:
             result["incomplete"] = True
             result["reasons"] = ["卸载命令由 Windows Installer（msiexec）管理，暂不判定为残留"]
         elif install_missing:
@@ -207,6 +226,18 @@ def analyze_entry(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | N
             result["incomplete"] = True
             result["reasons"] = ["未登记安装目录，卸载命令无法校验，无法判定是否残留"]
     return result
+
+
+def analyze_entry(raw: dict[str, Any], *, path_exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    """分析一条卸载登记项；Rust 负责规则判定，Python 采集路径存在性并同语义回退。"""
+    snap = _entry_snapshot(raw, path_exists=path_exists)
+    try:
+        rust_result = rust_core.tool_analyze("uninstall_leftover", {**snap, "single": True})
+        if isinstance(rust_result, dict) and rust_result.get("ok") is True and isinstance(rust_result.get("result"), dict):
+            return rust_result["result"]
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退 Python 同语义实现
+        pass
+    return _analyze_snapshot_python(snap)
 
 
 def _read_registry_entries() -> list[dict[str, Any]]:
@@ -307,8 +338,18 @@ def scan_uninstall_leftovers(*, entries: list[dict[str, Any]] | None = None,
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"读取卸载登记项失败：{type(exc).__name__}: {exc}",
                 "stale": [], "stale_count": 0}
-    analyzed = [analyze_entry(item, path_exists=path_exists)
-                for item in raw_entries if isinstance(item, dict)]
+    generated_at = time.time()
+    snapshots = [_entry_snapshot(item, path_exists=path_exists)
+                 for item in raw_entries if isinstance(item, dict)]
+    try:
+        rust_result = rust_core.tool_analyze(
+            "uninstall_leftover", {"entries": snapshots, "generated_at": generated_at})
+        if (isinstance(rust_result, dict) and rust_result.get("ok") is True
+                and isinstance(rust_result.get("stale"), list)):
+            return rust_result
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退 Python 同语义实现
+        pass
+    analyzed = [_analyze_snapshot_python(snap) for snap in snapshots]
     usable = [a for a in analyzed if not a.get("skipped")]
     stale = [a for a in usable if a.get("stale")]
     incomplete = [a for a in usable if a.get("incomplete")]
@@ -320,7 +361,7 @@ def scan_uninstall_leftovers(*, entries: list[dict[str, Any]] | None = None,
         "incomplete_count": len(incomplete),
         "checked_count": len(usable),
         "note": "仅删除选中的残留卸载登记项（先备份）；不删除任何磁盘文件或文件夹。",
-        "generated_at": time.time(),
+        "generated_at": generated_at,
     }
 
 

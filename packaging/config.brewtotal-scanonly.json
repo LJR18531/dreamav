@@ -34,6 +34,9 @@
     "malicious_threshold": 0.75,
     "suspicious_threshold": 0.35
   },
+  "heuristics": {
+    "lift_verdict": false
+  },
   "fusion": {
     "tree_weight": 0.8,
     "cnn_weight": 0.2,
@@ -157,6 +160,7 @@
     "hard_block": true,
     "hard_block_min_severity": "high",
     "require_model_agreement": true,
+    "low_precision_lift": false,
     "block_min_model_score": 0.5,
     "tree_override_score": 0.9,
     "high_precision_prefixes": [
@@ -235,7 +239,8 @@
     "enabled": true,
     "k": 5,
     "min_ratio": 1.0,
-    "min_similarity": 0.7
+    "min_similarity": 0.7,
+    "lift_verdict": false
   },
   "scripts": {
     "enabled": true

@@ -25,8 +25,8 @@ def test_builtin_rules_audit_clean_and_counts(tmp_path: Path) -> None:
     assert audit["findings"] and audit["findings"][0]["level"] == "ok"
 
     # 命令规则与注册表监控目标数量符合本轮增强后的基线，且 id 唯一
-    assert len(COMMAND_RULES) == 135
-    assert len({item.id for item in COMMAND_RULES}) == 135
+    assert len(COMMAND_RULES) == 139
+    assert len({item.id for item in COMMAND_RULES}) == 139
     assert len(REG_TARGETS) == 85
     assert len({item.id for item in REG_TARGETS}) == 85
 
@@ -44,6 +44,9 @@ def test_new_command_rules_match_expected_attack_samples() -> None:
         "cmd.reg_import_temp": r"reg import %TEMP%\evil.reg",
         "cmd.forensic_clean": r"del /f C:\Windows\Prefetch\*.pf",
         "cmd.uac_bypass_registry": r"reg add HKCU\Software\Classes\ms-settings\shell\open\command /ve /d cmd.exe",
+        "cmd.diskpart_inline_wipe": r'cmd /c "echo select disk 0 && echo clean | diskpart"',
+        "cmd.bootrec_repair": r"bootrec /fixmbr",
+        "cmd.bcdboot_rewrite": r"bcdboot C:\Windows /s S: /f UEFI",
     }
     for rule_id, text in samples.items():
         assert rule_id in pattern_by_id, rule_id

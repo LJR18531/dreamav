@@ -32,6 +32,7 @@ $ErrorActionPreference = 'Stop'
 $driverRoot = $PSScriptRoot
 $repoRoot = Split-Path -Parent $driverRoot
 . (Join-Path $driverRoot 'sign-helper.ps1')
+. (Join-Path $driverRoot 'kernel-package.ps1')
 if (-not $PfxPath) { $PfxPath = Join-Path $repoRoot 'dreamav.pfx' }
 if (-not $PfxPasswordFile) { $PfxPasswordFile = Join-Path $repoRoot 'dreamav.pfx.password' }
 $project = Join-Path $driverRoot 'DreamAVKernel\DreamAVKernel.vcxproj'
@@ -131,16 +132,19 @@ $info = [ordered]@{
     wdk = '10.0.26100.0'
     vs_build_tasks = $vsBuildVersion
     sys = $sys
-    driver_version = '0.20.0'
+    driver_version = (Get-DreamAVKernelVersion)
     package = $packageDir
     catalog = $cat
     size = (Get-Item $sys).Length
     sha256 = $hash
+    inf_sha256 = (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash
+    cat_sha256 = (Get-FileHash -LiteralPath $cat -Algorithm SHA256).Hash
     integrity_check = $true
     signed = (Get-AuthenticodeSignature $sys).Status.ToString()
     signing = @{ sys = $sysSigning; catalog = $catSigning }
 }
 $info | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $outDir 'build-info.json') -Encoding utf8
+$null = Assert-DreamAVKernelPackage -ReleaseDir $outDir -Configuration $Configuration
 
 Write-Host "OK $sys" -ForegroundColor Green
 Write-Host "SHA256 $hash"

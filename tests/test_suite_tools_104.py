@@ -21,6 +21,18 @@ _RUST_TOOLS = {
     "clock_sync", "platform_security", "usb_storage", "local_account",
     "connection_audit", "eventlog", "tls_security", "print_security",
     "recovery_readiness", "wifi_security", "installer_update", "exploit_mitigation",
+    "path_env_audit", "service_audit", "port_exposure", "defender_audit",
+    "uninstall_leftover", "disk_health", "cert_health",
+    "rdp_security_audit", "office_macro_audit",
+    "credential_security_audit", "app_control_audit",
+    "uac_security_audit", "smb_protocol_audit",
+    "firewall_profile_audit", "remote_access_audit",
+    "netlogon_ldap_audit", "powershell_policy_audit",
+    "attack_surface_audit", "winlogon_integrity_audit",
+    "crash_doctor_audit", "smartscreen_audit",
+    "name_resolution_audit", "network_discovery_audit",
+    "ifeo_security_audit", "proxy_security_audit",
+    "script_host_audit", "autorun_policy_audit",
 }
 
 
@@ -202,7 +214,7 @@ def test_rust_core_advertises_readonly_tools_engine() -> None:
     assert info["engine"] == "rust" and info["backend"] == "rust"
     assert info["read_only"] is True
     assert set(info["tools"]) == _RUST_TOOLS
-    assert info["tool_count"] == 12
+    assert info["tool_count"] == 39
     assert "tools.analyze" in info["ops"]
     status = rust_core.status()
     assert status["available"] is True and status["tools"]["backend"] == "rust"

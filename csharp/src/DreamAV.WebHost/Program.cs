@@ -85,33 +85,65 @@ internal static class Program
             BackColor = dark ? Color.FromArgb(11, 16, 23) : Color.White,
             StartPosition = FormStartPosition.CenterScreen,
         };
-        WindowStateStore.Apply(form);
+        var check = Environment.GetEnvironmentVariable("DREAMAV_UI_CHECK") == "1";
+        if (!check) WindowStateStore.Apply(form);
         AuxWindowHost.Configure(url, form, dark);
 
         var webView = new WebView2 { Dock = DockStyle.Fill };
         form.Controls.Add(webView);
+        var loading = new Label {
+            Dock = DockStyle.Fill, Text = "DreamAV  ·  正在打开本地扫描界面…",
+            ForeColor = dark ? Color.White : Color.FromArgb(39, 65, 110),
+            BackColor = form.BackColor, TextAlign = ContentAlignment.MiddleCenter,
+        };
+        form.Controls.Add(loading);
+        loading.BringToFront();
+        var closing = false;
+        using var deadline = new System.Windows.Forms.Timer { Interval = 30000 };
+        void Finish(int code)
+        {
+            if (closing || form.IsDisposed) return;
+            closing = true;
+            deadline.Stop();
+            Environment.ExitCode = code;
+            // Never hide a failed startup in the tray. A nonzero exit lets
+            // the original backend open the local page in the default browser.
+            form.BeginInvoke(new Action(form.Close));
+        }
+        deadline.Tick += (_, _) => Finish(2);
+        using var showEvent = OpenShowEvent();
+        using var activate = new System.Windows.Forms.Timer { Interval = 200 };
+        int activations = 0;
+        activate.Tick += (_, _) =>
+        {
+            if (!closing && showEvent?.WaitOne(0) == true)
+            {
+                TrayIcon.Show(form);
+                activations++;
+            }
+        };
+        if (showEvent is not null) activate.Start();
         TrayIcon.Install(form, webView);
         form.FormClosing += (_, e) =>
         {
             // 点关闭只收进托盘；真正退出由托盘菜单显式发起。
-            if (!TrayIcon.ExitRequested && e.CloseReason == CloseReason.UserClosing)
+            if (!closing && !TrayIcon.ExitRequested && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 form.Hide();
                 TrayIcon.NotifyBackground();
             }
         };
-        form.FormClosed += (_, _) => WindowStateStore.Save(form);
+        form.FormClosed += (_, _) => { if (!check && !closing) WindowStateStore.Save(form); };
 
         form.Load += async (_, _) =>
         {
             try
             {
-                // 只访问本机回环，显式禁用代理：宿主机系统代理会把 localhost 请求
-                // 也劫持掉（实测会返回 404）。
-                var options = new CoreWebView2EnvironmentOptions("--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI");
-                var environment = await CoreWebView2Environment.CreateAsync(null, null, options);
+                deadline.Start();
+                var environment = await AuxWindowHost.GetEnvironmentAsync();
                 await webView.EnsureCoreWebView2Async(environment);
+                if (closing || form.IsDisposed) return;
 
                 webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -120,19 +152,47 @@ internal static class Program
                 // 网页通过 chrome.webview.postMessage 与宿主通信（拖入路径 / R3 弹窗依赖它）。
                 webView.CoreWebView2.Settings.IsWebMessageEnabled = true;
                 webView.CoreWebView2.WebMessageReceived += (_, e) => OnWebMessageReceived(webView, form, e);
+                webView.CoreWebView2.ProcessFailed += (_, failure) =>
+                {
+                    if (failure.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
+                        or CoreWebView2ProcessFailedKind.RenderProcessExited
+                        or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive) Finish(3);
+                };
+                if (check) await UiCheck.ObserveAsync(webView.CoreWebView2);
+                webView.CoreWebView2.NavigationCompleted += async (_, nav) =>
+                {
+                    if (closing || form.IsDisposed) return;
+                    if (!nav.IsSuccess || nav.HttpStatusCode >= 400) { Finish(4); return; }
+                    try
+                    {
+                        var core = webView.CoreWebView2;
+                        var rendered = await core.ExecuteScriptAsync("Boolean(window.DreamAVBridge && document.querySelector('.app') && getComputedStyle(document.querySelector('.app')).display !== 'block' && !document.documentElement.dataset.bootError)");
+                        if (rendered != "true") { Finish(5); return; }
+                        deadline.Stop();
+                        loading.Hide();
+                        if (check) Finish(await UiCheck.RunAsync(core, () => activations));
+                    }
+                    catch (Exception) { Finish(6); }
+                };
                 HostTheme.Apply(form, webView, HostTheme.IsDark);
                 webView.CoreWebView2.Navigate(_baseUrl.ToString());
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                SecurePrompt.Message(
-                    $"WebView2 初始化失败：{ex.Message}\n\n请确认已安装 Microsoft Edge WebView2 运行时。",
-                    "DreamAV", warning: true);
-                form.Close();
+                Finish(7);
             }
         };
 
         Application.Run(form);
+    }
+
+    private static EventWaitHandle? OpenShowEvent()
+    {
+        var name = Environment.GetEnvironmentVariable("DREAMAV_SHOW_EVENT");
+        if (name is not (@"Local\DreamAV.Desktop.v1.Show" or @"Local\DreamAV.Desktop.v1.UiCheck.Show")) return null;
+        try { return EventWaitHandle.OpenExisting(name); }
+        catch (WaitHandleCannotBeOpenedException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>

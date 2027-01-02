@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from dreamav.guard.core import Guard
+from tests.test_guard_ppl_retired import READY, isolated_r0  # noqa: F401 - autouse fixture
 
 
 class FakeR0:
@@ -17,12 +18,15 @@ class FakeR0:
         self.protection_mode = False
         self.protected: list[int] = []
         self.cleared = False
-        self.self_protection_applied = False
+        self.legacy_calls = []
         FakeR0.instances.append(self)
 
     def open(self) -> "FakeR0":
         self.opened = True
         return self
+
+    def version(self) -> dict:
+        return {**READY, "kernel_self_protection": False}
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
@@ -50,12 +54,12 @@ class FakeR0:
         }
 
     def set_self_protection(self, enable: bool) -> dict:
-        self.self_protection_applied = bool(enable)
-        return {"ok": True}
+        self.legacy_calls.append(("set", enable))
+        raise AssertionError("旧请求不可用")
 
     def self_protection_status(self) -> dict:
-        return {"applied": self.self_protection_applied, "process_id": os.getpid(),
-                "protection_hex": "0x31", "signature_level": 7}
+        self.legacy_calls.append(("query",))
+        raise AssertionError("不应查询旧状态")
 
     def close(self) -> None:
         self.closed = True
@@ -79,36 +83,35 @@ def test_key_process_protection_registers_lsass_and_self(tmp_path, monkeypatch) 
         r0 = FakeR0.instances[-1]
         assert r0.opened is True
         assert r0.mode == ""
-        assert r0.self_protection_applied is True
+        assert not r0.legacy_calls
         assert 600 in r0.protected
         assert os.getpid() in r0.protected
         assert r0.protection_mode is True
-        status = guard.status()["key_process_protection"]
+        status = guard.key_process_status()
         assert status["enabled"] is True
         assert status["active"] is True
         assert status["object_callbacks_registered"] is True
         assert status["names"] == ["lsass.exe"]
         assert status["self_protection"] is True
         assert len(status["registered"]) == 1
-        assert guard.status()["modules"]["key_process"] is True
-        assert guard.status()["self_ppl"]["active"] is True
-        assert guard.status()["modules"]["self_ppl"] is True
+        assert guard._module_flags()["key_process"] is True
+        assert guard.self_ppl_status()["active"] is False
+        assert guard._module_flags()["self_ppl"] is False
+        assert guard._module_flags()["self_handle"] is True
         event = next(item for item in guard.events()
                      if item.get("action") == "key_process_protection")
         assert event["self_protected"] is True
 
-        result = guard._shutdown()
-        assert result == ""
+        guard._stop_r0()
         assert r0.protection_mode is False
-        assert r0.self_protection_applied is False
+        assert not r0.legacy_calls
         assert r0.cleared is True
         assert r0.protected == []
         assert r0.mode == "monitor"
         assert r0.closed is True
-        assert guard.status()["key_process_protection"]["active"] is False
+        assert guard.key_process_status()["active"] is False
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 def test_key_process_protection_can_skip_self(tmp_path, monkeypatch) -> None:
@@ -118,16 +121,15 @@ def test_key_process_protection_can_skip_self(tmp_path, monkeypatch) -> None:
     FakeR0.instances.clear()
     monkeypatch.setattr(r0_client, "R0Client", FakeR0)
     monkeypatch.setattr(system_protection, "find_system_processes", _fake_targets)
-    guard = Guard({"key_process_protection": True, "key_process_self": False},
+    guard = Guard({"key_process_protection": True, "key_process_self": False, "self_ppl": False},
                   data_dir=tmp_path)
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
         assert r0.protected == [600]
-        assert guard.status()["key_process_protection"]["self_protection"] is False
+        assert guard.key_process_status()["self_protection"] is False
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 def test_key_process_protection_reports_missing_target(tmp_path, monkeypatch) -> None:
@@ -138,28 +140,23 @@ def test_key_process_protection_reports_missing_target(tmp_path, monkeypatch) ->
     monkeypatch.setattr(r0_client, "R0Client", FakeR0)
     monkeypatch.setattr(system_protection, "find_system_processes",
                         lambda *args, **kwargs: [])
-    guard = Guard({"key_process_protection": True}, data_dir=tmp_path)
+    guard = Guard({"key_process_protection": True, "self_ppl": False}, data_dir=tmp_path)
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
         assert r0.protection_mode is False
         assert r0.protected == []
-        status = guard.status()["key_process_protection"]
+        status = guard.key_process_status()
         assert status["active"] is False
         assert "没有找到" in status["error"]
-        assert any("关键进程保护不完整" in item for item in guard.status()["warnings"])
-        assert guard.status()["modules"]["key_process"] is False
+        assert any("关键进程保护不完整" in item for item in guard._startup_warnings)
+        assert guard._module_flags()["key_process"] is False
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
 
 
 def test_invalid_key_process_name_disables_switch(tmp_path) -> None:
     guard = Guard({"key_process_protection": True, "key_process_names": ["bad*"]},
                   data_dir=tmp_path)
-    try:
-        assert guard.key_process_protection is False
-        assert any("关键进程保护名单无效" in item
-                   for item in guard.status()["warnings"])
-    finally:
-        guard.stop()
+    assert guard.key_process_protection is False
+    assert any("关键进程保护名单无效" in item for item in guard._startup_warnings)

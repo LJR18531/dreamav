@@ -24,6 +24,7 @@ pub mod logs;
 pub mod oem;
 pub mod pefeatures;
 pub mod peimports;
+pub mod peinfection;
 pub mod peinfo;
 pub mod pq;
 pub mod realtime;
@@ -113,7 +114,7 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             },
             "scan": {
                 "ops": ["scan.features", "scan.batch_features", "scan.hash"],
-                "c_abi": ["dreamav_core_call_json", "dreamav_read_file_capped", "dreamav_read_handle_bytes_alloc", "dreamav_free_bytes", "dreamav_sha256_hex", "dreamav_sha256_file_hex", "dreamav_apirules_load_json", "dreamav_pe_nonpe_features", "dreamav_pe_shared_features", "dreamav_pe_entropy_ranges", "dreamav_pe_tables_json", "dreamav_pe_tables_summary_json", "dreamav_pe_feature_tables_json", "dreamav_pe_info_json", "dreamav_core_free_string"],
+                "c_abi": ["dreamav_core_call_json", "dreamav_read_file_capped", "dreamav_read_handle_bytes_alloc", "dreamav_free_bytes", "dreamav_sha256_hex", "dreamav_sha256_file_hex", "dreamav_apirules_load_json", "dreamav_pe_nonpe_features", "dreamav_pe_shared_features", "dreamav_pe_entropy_ranges", "dreamav_pe_tables_json", "dreamav_pe_tables_summary_json", "dreamav_pe_feature_tables_json", "dreamav_pe_info_json", "dreamav_guardcmd_match_csv", "dreamav_core_free_string"],
                 "nonpe_features": true,
                 "shared_features": true,
                 "entropy_ranges": true,
@@ -128,6 +129,14 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
                 "c_abi": ["dreamav_script_scan", "dreamav_script_analyze"],
                 "fallback": "python",
                 "max_text_bytes": 8 * 1024 * 1024,
+            },
+            "pe_infection": {
+                "engine": "rust",
+                "ops": ["pe_infection.check"],
+                "c_abi": ["dreamav_pe_infection_check"],
+                "mode": "conservative_fast_precheck",
+                "fallback": "python",
+                "variants": ["A", "B", "C", "D", "E"],
             },
             "realtime": realtime::info(),
             "traffic": {
@@ -313,6 +322,10 @@ pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
             let kind = req.get("kind").and_then(Value::as_str).unwrap_or("script");
             scriptscan::scan_text(text, kind)
         }
+        "pe_infection.check" => {
+            let raw = b64_field(req, "data_b64")?;
+            Ok(peinfection::check_json(&raw))
+        }
 
         // ------------------------------------------------------------- traffic parsing
         "traffic.parse_client_hello" => {
@@ -475,6 +488,62 @@ pub unsafe extern "C" fn dreamav_core_free_string(ptr: *mut std::os::raw::c_char
         unsafe {
             let _ = CString::from_raw(ptr);
         }
+    }
+}
+
+/// Direct command-line rule matcher without JSON request/response wrapping.
+///
+/// `mode_id`: 0 = first, 1 = sensitive_first, 2 = all.  `disabled` is a
+/// newline-separated UTF-8 rule-id list (may be empty).  Returns a compact
+/// comma-separated list of matched rule indexes allocated with the same
+/// allocator as `dreamav_core_call_json` and released with
+/// `dreamav_core_free_string`; returns null on invalid input, engine-not-loaded
+/// or panic so the caller can fall back to `guardcmd.match`.
+///
+/// # Safety
+/// `command_ptr` must be null when `command_len` is 0, otherwise point to
+/// `command_len` readable UTF-8 bytes. `disabled_ptr` must be null when
+/// `disabled_len` is 0, otherwise point to `disabled_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dreamav_guardcmd_match_csv(
+    command_ptr: *const u8,
+    command_len: usize,
+    mode_id: u32,
+    disabled_ptr: *const u8,
+    disabled_len: usize,
+) -> *mut std::os::raw::c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        if command_ptr.is_null() && command_len > 0 {
+            return Err("命令行指针为空".to_string());
+        }
+        if disabled_ptr.is_null() && disabled_len > 0 {
+            return Err("禁用规则指针为空".to_string());
+        }
+        let command_bytes = if command_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(command_ptr, command_len) }
+        };
+        let disabled_bytes = if disabled_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(disabled_ptr, disabled_len) }
+        };
+        let command = std::str::from_utf8(command_bytes)
+            .map_err(|_| "命令行不是有效的 UTF-8".to_string())?;
+        let disabled_text = std::str::from_utf8(disabled_bytes)
+            .map_err(|_| "禁用规则不是有效的 UTF-8".to_string())?;
+        let disabled: Vec<&str> = disabled_text
+            .split('\n')
+            .filter(|item| !item.is_empty())
+            .collect();
+        guardcmd::match_direct_csv(command, mode_id, &disabled)
+    }));
+    match outcome {
+        Ok(Ok(csv)) => CString::new(csv)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        _ => ptr::null_mut(),
     }
 }
 
@@ -807,6 +876,39 @@ pub unsafe extern "C" fn dreamav_pe_info_json(
             unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
         };
         Ok(peinfo::parse_pe_info(data).unwrap_or(Value::Null))
+    }));
+    let response = match result {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(err)) => err_json(&err),
+        Err(_) => err_json("Rust 核心内部错误（已捕获 panic，未崩溃）"),
+    };
+    CString::new(response)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Conservative Rust PE-infection fast pre-check. Returns an envelope whose
+/// `result` is `{"action":"clean"}` or `{"action":"fallback","reason":...}`;
+/// Python runs the full repair inspector only on `fallback`, so clean PEs skip
+/// pefile/Capstone loading entirely. Released with `dreamav_core_free_string`.
+///
+/// # Safety
+/// `data_ptr` must point to `data_len` readable bytes (or be null when zero).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dreamav_pe_infection_check(
+    data_ptr: *const u8,
+    data_len: usize,
+) -> *mut std::os::raw::c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<Value, String> {
+        if data_ptr.is_null() && data_len > 0 {
+            return Err("PE 数据指针为空".to_string());
+        }
+        let data: &[u8] = if data_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+        };
+        Ok(peinfection::check_json(data))
     }));
     let response = match result {
         Ok(Ok(value)) => ok_json(value),

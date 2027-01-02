@@ -28,6 +28,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_ROWS = 2500
 _MAX_ITEMS = 200
 _MAX_FINDINGS = 200
@@ -186,6 +188,46 @@ def _normalize_cert_row(raw: dict[str, Any], now_ts: float) -> dict[str, Any] | 
 
 
 def analyze_certificates(rows: Any, *, now: float | None = None) -> dict[str, Any]:
+    """Normalize certificate metadata and build low-noise trust-store findings (Rust-first)."""
+    now_ts = float(now) if now is not None else time.time()
+    if isinstance(rows, dict):
+        raw_rows = [rows]
+    elif isinstance(rows, (list, tuple)):
+        raw_rows = list(rows)
+    else:
+        raw_rows = []
+    certificates: list[dict[str, Any]] = []
+    for raw in raw_rows[:_MAX_ROWS]:
+        if not isinstance(raw, dict):
+            continue
+        norm = _normalize_cert_row(raw, now_ts)
+        if norm is not None:
+            certificates.append(norm)
+    snapshot_certs = [{
+        "store": cert["store"],
+        "subject": cert["subject"],
+        "thumbprint": cert["thumbprint"],
+        "friendly_name": cert["friendly_name"],
+        "not_before": cert["not_before"],
+        "not_after": cert["not_after"],
+        "not_before_ts": cert["not_before_ts"],
+        "not_after_ts": cert["not_after_ts"],
+        "days_left": cert["days_left"],
+        "signature_algorithm": cert["signature_algorithm"],
+        "has_private_key": cert["has_private_key"],
+        "key": cert["_key"],
+    } for cert in certificates]
+    try:
+        rust_result = rust_core.tool_analyze(
+            "cert_health", {"now": now_ts, "certificates": snapshot_certs})
+        if isinstance(rust_result, dict) and rust_result.get("ok") is True:
+            return rust_result
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退 Python 同语义实现
+        pass
+    return _analyze_certificates_python(rows, now=now_ts)
+
+
+def _analyze_certificates_python(rows: Any, *, now: float | None = None) -> dict[str, Any]:
     """Normalize certificate metadata and build low-noise trust-store findings (pure)."""
     now_ts = float(now) if now is not None else time.time()
     if isinstance(rows, dict):

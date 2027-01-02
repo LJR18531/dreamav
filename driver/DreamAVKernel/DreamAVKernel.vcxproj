@@ -117,7 +117,7 @@
     <ClCompile Include="Memory.c" />
     <ClCompile Include="Queue.c" />
     <ClCompile Include="Registry.c" />
-    <ClCompile Include="Shred.c" />
+    <!-- No destructive file operations in the protection driver. -->
     <ClCompile Include="Process.c" />
     <ClCompile Include="Thread.c" />
     <!-- The old experiment depends on undocumented, build-specific OS internals. -->

@@ -2,7 +2,7 @@
 #pragma once
 
 #define DREAMAV_PROTOCOL_VERSION 1u
-#define DREAMAV_DRIVER_VERSION 0x00001400u /* 0.20.0: adds R0 secure overwrite+delete IOCTL 0x835 */
+#define DREAMAV_DRIVER_VERSION 0x00001401u /* 0.20.1: stability build, legacy destructive IOCTL retired */
 
 #define DREAMAV_DEVICE_NAME L"\\Device\\DreamAVKernel"
 #define DREAMAV_SYMLINK_NAME L"\\DosDevices\\DreamAVKernel"
@@ -175,9 +175,8 @@
 #define DREAMAV_IOCTL_GET_MEMORY_GUARD \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x834, METHOD_BUFFERED, FILE_READ_DATA)
 
-/* 0.20.0: R0 secure overwrite+delete for one regular file. Admin-only write
- * IOCTL; runs synchronously at PASSIVE_LEVEL and reports the detailed result
- * in DREAMAV_SHRED_OUTPUT (IOCTL status is SUCCESS once buffers are valid). */
+/* Reserved 0.20.0 wire layout. From 0.20.1 this operation always returns
+ * STATUS_NOT_SUPPORTED, with no data or filesystem side effects. */
 #define DREAMAV_IOCTL_SHRED_FILE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x835, METHOD_BUFFERED, FILE_WRITE_DATA)
 

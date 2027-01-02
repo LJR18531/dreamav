@@ -377,6 +377,7 @@ impl RegexSlot {
 struct PathPattern {
     chars: Vec<char>,
     has_component_wildcard: bool,
+    ascii_only: bool,
 }
 
 impl PathPattern {
@@ -393,9 +394,11 @@ impl PathPattern {
             return None;
         }
         let has_component_wildcard = chars.contains(&'<');
+        let ascii_only = chars.iter().all(|ch| ch.is_ascii());
         Some(Self {
             chars,
             has_component_wildcard,
+            ascii_only,
         })
     }
 
@@ -404,13 +407,68 @@ impl PathPattern {
             let text: Vec<char> = value.chars().collect();
             let mut memo: HashMap<(usize, usize), bool> = HashMap::new();
             path_match_recursive(&self.chars, &text, 0, 0, &mut memo)
+        } else if self.ascii_only && value.is_ascii() {
+            // Hot path: Windows API paths and rule patterns are almost always
+            // ASCII. Match bytes directly instead of allocating Vec<char> for
+            // every candidate rule on every event.
+            path_match_simple_ascii(&self.chars, value.as_bytes())
         } else {
-            path_match_simple(&self.chars, value)
+            path_match_simple_unicode(&self.chars, value)
         }
     }
 }
 
-fn path_match_simple(pattern: &[char], text: &str) -> bool {
+fn path_match_simple_ascii(pattern: &[char], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        if pi < pattern.len() {
+            match pattern[pi] {
+                '>' if pi + 1 == pattern.len() => {
+                    if text[ti] == b'\\' {
+                        return true;
+                    }
+                }
+                '*' => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                literal if literal.is_ascii()
+                    && (literal as u8).eq_ignore_ascii_case(&text[ti]) =>
+                {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(star) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = star + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() {
+        match pattern[pi] {
+            '*' => pi += 1,
+            '>' if pi + 1 == pattern.len() => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn path_match_simple_unicode(pattern: &[char], text: &str) -> bool {
     let text: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
@@ -555,11 +613,11 @@ impl PatternPool {
 }
 
 fn normalize_rule_path(value: &str) -> String {
-    let mut chars: Vec<char> = value.trim().replace('/', "\\").chars().collect();
-    while chars.len() > 3 && chars.last() == Some(&'\\') {
-        chars.pop();
+    let mut normalized = value.trim().replace('/', "\\");
+    while normalized.ends_with('\\') && normalized.chars().count() > 3 {
+        normalized.pop();
     }
-    chars.into_iter().collect()
+    normalized
 }
 
 fn strict_equal(left: &Value, right: &Value) -> bool {
@@ -1208,13 +1266,13 @@ impl CompiledPack {
         if let Some(bucket) = self.by_operation.get(operation) {
             seen.extend(bucket.iter().copied());
         }
+        // Both index buckets are pre-sorted by severity/score; sorting the
+        // merged candidate ids is cheaper than an O(n^2) Vec::contains dedup on
+        // large operation buckets (process_create/registry_set have >100 rules).
+        seen.sort_unstable();
+        seen.dedup();
         let mut matched: Vec<&Rule> = Vec::new();
-        let mut dedup: Vec<usize> = Vec::new();
         for index in seen {
-            if dedup.contains(&index) {
-                continue;
-            }
-            dedup.push(index);
             let rule = &self.rules[index];
             if rule.condition.matches(context) {
                 matched.push(rule);
@@ -1329,6 +1387,63 @@ mod tests {
             "event": "api_call", "api": {"operation": "open"},
             "subject": {"image": r"C:\Windows\System32\TRUSTED.exe"}
         }), 4).is_empty());
+    }
+
+    #[test]
+    fn ascii_path_fast_path_matches_unicode_reference() {
+        let patterns = [
+            "*\\temp\\*",
+            "*PhysicalDrive*",
+            "C:\\Windows\\System32\\*",
+            "*\\users\\public\\*",
+            "\\\\?\\volume{*",
+            "*",
+            "*\\a?c\\*",
+        ];
+        let values = [
+            "C:\\Temp\\a.dll",
+            "c:\\TEMP\\SUB\\b.exe",
+            "\\\\.\\PhysicalDrive0",
+            "C:\\WINDOWS\\SYSTEM32\\kernel32.dll",
+            "\\\\?\\Volume{abc}",
+            "C:\\Users\\Public\\x.exe",
+            "中文\\Temp\\文件.dll",
+            "short",
+            "",
+        ];
+        for pattern in patterns {
+            let compiled = PathPattern::new(pattern).expect("valid pattern");
+            assert!(!compiled.has_component_wildcard, "{pattern}");
+            for value in values {
+                assert_eq!(
+                    compiled.is_match(value),
+                    path_match_simple_unicode(&compiled.chars, value),
+                    "pattern={pattern} value={value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deduplicates_rule_indexed_by_both_api_and_operation() {
+        let rules = vec![json!({
+            "id": "test.both", "title": "", "severity": "critical", "score": 98.0,
+            "enforcement": "block", "api": ["NtCreateSection"], "operations": ["section"],
+            "condition": {"all": [
+                {"field": "api.operation", "op": "equals", "value": "section"},
+                {"field": "api.protection_writable", "op": "equals", "value": true}
+            ]}
+        })];
+        let pack = CompiledPack::from_rules(&rules).expect("compile");
+        let matches = pack.evaluate(&json!({
+            "event": "api_call",
+            "api": {"name": "NtCreateSection", "operation": "section",
+                    "protection_writable": true}
+        }), 8);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["rule_id"], "test.both");
+        assert_eq!(normalize_rule_path(r"C:\Temp\file\\\ "), r"C:\Temp\file");
+        assert_eq!(normalize_rule_path("\\\\?\\C:\\"), "\\\\?\\C:");
     }
 
     #[test]

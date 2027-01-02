@@ -218,6 +218,13 @@ _RISK_FACTOR_SPECS: tuple[tuple[str, str, int, bool, str], ...] = (
      r"(?:^|[\s;|'\"])&\s*(?:[\"']?\$|[\"']?\(|&|\{|\[)|"
      r"\bstart-process\b[^\n]*\s\$[a-z_]\w*\b",
      4, True, "通过变量/表达式动态调用命令（call operator / 动态 Start-Process）"),
+    ("user_path_invocation",
+     r"(?:^|[;\r\n|'\"(\s])(?:&|\.|start-process\s+(?:-filepath\s+)?)\s*[\"']?"
+     r"(?:(?:[a-z]:\\|\\)(?:users|programdata|temp|windows\\temp)\\?|"
+     r"\\\\[^\\\s]+\\|\$env:(?:temp|tmp|appdata|localappdata|userprofile|public|programdata)\b|"
+     r"%[a-z0-9_]+%)"
+     r"[^\r\n;|]*\.(?:ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|exe|com|scr|dll|msi)\b",
+     4, True, "直接调用用户可写目录/UNC/环境变量中的脚本或可执行文件"),
     ("critical_process_termination",
      r"\b(?:stop-process|taskkill|kill|terminate|pskill)(?:\.exe)?\b[^\n]*"
      r"(?:lsass|csrss|winlogon|services|smss|wininit|svchost|msmpeng|windefend)\b",
@@ -361,15 +368,16 @@ def _rust_risk_hits(
     if not isinstance(result, dict):
         _smartguard_disable()
         return None
+    if not isinstance(result.get("public_hits"), list) or not isinstance(result.get("private_hits", []), list):
+        return None
     matched: set[int] = set()
-    for item in result.get("public_hits") or []:
-        try:
-            index = int(item.get("index"))
-        except (AttributeError, TypeError, ValueError):
-            continue
-        if (0 <= index < len(_RISK_FACTOR_SPECS)
-                and item.get("id") == _RISK_FACTOR_SPECS[index][0]):
-            matched.add(index)
+    for item in result["public_hits"]:
+        index = item.get("index") if isinstance(item, dict) else None
+        if (type(index) is not int or not 0 <= index < len(_RISK_FACTOR_SPECS)
+                or item.get("id") != _RISK_FACTOR_SPECS[index][0]
+                or (safe and item["id"] not in _SAFE_ALLOWED_FACTORS)):
+            return None
+        matched.add(index)
     # 含前瞻/后顾等 Rust regex 不支持的少量规则由 Python 按原顺序补评。
     for index, pattern in _SMARTGUARD_PY_RULES:
         factor_id = _RISK_FACTOR_SPECS[index][0]
@@ -441,6 +449,15 @@ _REG_WRITE_RE = re.compile(
     r"(?:set|new|remove|rename|clear|copy|move)-item(?:property)?\b)|"
     r"\.(?:setvalue|deletevalue|createvalue|createsubkey|deletesubkey(?:tree)?|delete)\s*\()",
     re.I)
+# 相对路径调用当前目录脚本/程序（如 `& .\build.ps1`、`Start-Process .\a.exe`）。
+# 该类调用既可能是正常构建脚本（WorkBuddy 等已签名应用的构建任务），也可能是
+# 攻击者把当前目录切到投放目录后执行相对路径载荷；是否硬告警取决于父进程上下文。
+_RELATIVE_LOCAL_CALL_RE = re.compile(
+    r"(?:^|[;\r\n|'\"(\s])(?:&|\.)\s*[\"']?\.[\\/][^\r\n;|]*"
+    r"\.(?:ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|hta|exe|com|scr|dll|msi)\b|"
+    r"\bstart-process\b[^\r\n;|]*\s[\"']?\.[\\/][^\r\n;|]*"
+    r"\.(?:exe|com|scr|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|dll|msi)\b",
+    re.IGNORECASE)
 @dataclass
 class SmartDecision:
     allow: bool
@@ -754,6 +771,14 @@ def _registry_targets(command: str) -> list[dict[str, str]]:
             match.group(0).rstrip(".,:)") for match in _REG_PATH_RE.finditer(masked)]
 
     for clause in _split_statements(command):
+        # PowerShell 字符串拼接常被用来拆开敏感键名：
+        # 'HKCU:\...\CurrentVersion\' + 'Run'；仅合并显式 `' + '` 字面量，
+        # 不影响普通参数或带变量的表达式。
+        for _ in range(4):
+            joined = re.sub(r"(['\"])\s*\+\s*['\"]", "", clause)
+            if joined == clause:
+                break
+            clause = joined
         write = _REG_WRITE_RE.search(clause)
         raw_paths = [path for path in paths_in(clause) if path]
         if raw_paths:
@@ -878,7 +903,18 @@ def judge_hidden_powershell(
     factors["process_trust"] = proc_trust.summary()
     trusted_path = _norm_win(exe_text) in _canonical_powershell_paths()
     factors["canonical_powershell_path"] = bool(trusted_path)
-    if proc_trust.impostor or proc_trust.user_writable or proc_trust.level == "untrusted":
+    proc_verified = (
+        proc_trust.level in ("system", "publisher") and not proc_trust.impostor)
+    # 签名已通过校验的发布者程序（例如用户级安装的 Microsoft pwsh、AppData
+    # 下的已签名应用）不应仅因所在目录可由用户写入就当作冒牌；目录只对
+    # 未验证/无签名/冒牌的进程作为风险证据。替换文件后签名会变，缓存按
+    # (路径, 大小, mtime) 失效。
+    proc_untrusted = bool(
+        proc_trust.impostor
+        or proc_trust.level == "untrusted"
+        or (not proc_verified and (proc_trust.user_writable or not trusted_path))
+    )
+    if proc_untrusted:
         why = proc_trust.reason or ("位于用户可写目录" if proc_trust.user_writable else "签名无效/不可信")
         add(4, f"PowerShell 进程不可信：{why}", "untrusted_process")
     elif proc_trust.level == "system":
@@ -915,10 +951,14 @@ def judge_hidden_powershell(
     high_risk_parent = parent in _HIGH_RISK_PARENTS
     factors["parent_exe"] = parent_exe_text
     factors["parent_trust"] = p_trust.summary()
+    parent_verified = (
+        p_trust.level in ("system", "publisher") and not p_trust.impostor)
     parent_untrusted = bool(
         parent_exe_base and (
-            p_trust.impostor or p_trust.user_writable or p_trust.level == "untrusted"
-            or _is_user_writable(parent_exe_text)))
+            p_trust.impostor or p_trust.level == "untrusted"
+            or (not parent_verified and (
+                p_trust.user_writable or _is_user_writable(parent_exe_text)))
+        ))
     if high_risk_parent:
         add(3, f"父进程 {parent} 是 Office/浏览器/脚本宿主/代理执行器（漏洞利用链高发）",
             "high_risk_parent")
@@ -951,6 +991,26 @@ def judge_hidden_powershell(
     for factor_id, weight, hard, reason in risk_factor_hits(normalized, cmd, kind):
         factors[factor_id] = True
         add(weight, f"{reason}（+{weight}）", factor_id, hard=hard)
+    # 相对路径调用（`& .\x.ps1`、`Start-Process .\x.exe`）：只有已签名发布者
+    # 父进程（在 Program Files 中且信任预热中）或已验证安装器/服务上下文
+    # 才按正常构建/安装任务处理；explorer/cmd/脚本宿主等系统宿主不能借
+    # “系统签名父进程”直接豁免，否则快捷方式切换工作目录即可绕过。
+    if _RELATIVE_LOCAL_CALL_RE.search(normalized):
+        factors["relative_local_execution"] = True
+        parent_allows_relative = bool(
+            parent_exe_text and not high_risk_parent and not parent_untrusted
+            and (
+                p_trust.level == "publisher"
+                or (p_trust.level == "system" and parent in _SERVICE_INSTALLER_PARENTS)
+                or (not p_trust.supplied and _is_under_program_roots(parent_exe_text))
+            )
+        )
+        if parent_allows_relative:
+            add(0, "隐藏 PowerShell 以相对路径调用本地脚本/程序（父进程为已签名发布者/安装器上下文）",
+                "relative_local_execution")
+        else:
+            add(4, "隐藏 PowerShell 以相对路径调用当前目录脚本/程序（父进程上下文不足以信任）",
+                "relative_local_execution", hard=True)
     # 注册表写入通常位于 -Command 的脚本文本内；若对整条宿主命令行切分，
     # 外层双引号会让内部的 `;`/`|` 被误认为引号内文本，导致变量删除/赋值链
     # （$k = Get-Item '...Run'; $k.Delete()）漏掉。

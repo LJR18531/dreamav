@@ -20,14 +20,18 @@ $output = if ($OutputRoot) {
 $service = 'DreamAVKernel'
 $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
 $expectedImage = Join-Path $env:SystemRoot 'System32\drivers\DreamAVKernel.sys'
-$package = Join-Path $output "bin\x64\$Configuration\DreamAVKernelPackage"
+$releaseDir = Join-Path $output "bin\x64\$Configuration"
+$package = Join-Path $releaseDir 'DreamAVKernelPackage'
 $packageSys = Join-Path $package 'DreamAVKernel.sys'
 $packageInf = Join-Path $package 'DreamAVKernel.inf'
-if (Test-Path $serviceKey) {
+. (Join-Path $PSScriptRoot 'kernel-package.ps1')
+function Assert-InstalledKernelIdentity {
     $serviceItem = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction Stop
     $serviceParameters = Get-ItemProperty -LiteralPath (Join-Path $serviceKey 'Parameters') -ErrorAction Stop
+    $packageId = [string]$serviceParameters.DreamAVPackageId
+    $current = $packageId -eq ('DreamAVKernel-' + (Get-DreamAVKernelVersion))
     if ([int]$serviceItem.Type -ne 1 -or
-        [string]$serviceParameters.DreamAVPackageId -notmatch '^DreamAVKernel-0\.13\.[0-9]+$') {
+        (-not $current -and $packageId -notmatch '^DreamAVKernel-0\.13\.[0-9]+$')) {
         throw 'DreamAVKernel 名称对应的服务缺少预期内核类型或 INF 包标记；为避免删除其他驱动，已中止。'
     }
     $imagePath = [Environment]::ExpandEnvironmentVariables([string]$serviceItem.ImagePath).Trim('"')
@@ -46,11 +50,23 @@ if (Test-Path $serviceKey) {
             throw "找不到卸载所需控制驱动包文件：$required；未停止服务或卸载。"
         }
     }
-    if ((Get-FileHash -LiteralPath $expectedImage -Algorithm SHA256).Hash -ne
-        (Get-FileHash -LiteralPath $packageSys -Algorithm SHA256).Hash) {
+    if ($current) {
+        $identity = Assert-DreamAVKernelPackage -ReleaseDir $releaseDir -Configuration $Configuration
+        $expectedHash = $identity.Sha256
+    } else {
+        # Older 0.13.x packages have no full manifest. Require their exact INF marker too.
+        $markers = @(Get-Content -LiteralPath $packageInf -Encoding UTF8 | Where-Object { $_ -match '^\s*HKR,.*\bDreamAVPackageId\b' })
+        if ($markers.Count -ne 1 -or $markers[0] -ne ('HKR,"Parameters",DreamAVPackageId,0x00000000,"' + $packageId + '"')) {
+            throw '旧版控制驱动 INF 与服务包标记不一致；未执行卸载。'
+        }
+        $expectedHash = (Get-FileHash -LiteralPath $packageSys -Algorithm SHA256).Hash
+    }
+    if (!$expectedHash -or (Get-FileHash -LiteralPath $expectedImage -Algorithm SHA256).Hash -ne $expectedHash) {
         throw "已安装的 DreamAVKernel 与当前 $Configuration 包哈希不同；请使用匹配版本的包卸载。"
     }
+    return "$packageId/$expectedHash"
 }
+$kernelIdentity = if (Test-Path -LiteralPath $serviceKey) { Assert-InstalledKernelIdentity }
 
 $filterService = 'DreamAVFilter'
 $filterKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$filterService"
@@ -79,7 +95,8 @@ if (Test-Path $filterKey) {
     Write-Host "DreamAVFilter 驱动包已从 Driver Store 卸载：$($removal.PublishedInf)"
 }
 
-if (Test-Path $serviceKey) {
+if ($kernelIdentity) {
+    if ((Assert-InstalledKernelIdentity) -ne $kernelIdentity) { throw '内核服务或镜像已变化；拒绝继续。' }
     $svc = Get-Service -Name $service -ErrorAction Stop
     if ($svc.Status -eq 'Running') { Stop-Service -Name $service -Force }
     $rundll = Join-Path $env:SystemRoot 'System32\rundll32.exe'

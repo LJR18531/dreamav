@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html as _html_mod
 import io
 import json
 import logging
@@ -40,8 +41,13 @@ MAX_TITLE_CHARS = 280
 MAX_DETAIL_CHARS = 4000
 MAX_RAW_CHARS = 12000
 LEVELS = ("critical", "error", "warn", "info")
-EXPORT_FORMATS = ("txt", "json", "csv")
+EXPORT_FORMATS = ("txt", "json", "csv", "html")
 LEVEL_LABELS = {"critical": "严重", "error": "错误", "warn": "警告", "info": "信息"}
+
+
+def _html_escape(text: str) -> str:
+    """HTML 导出用的转义（防注入，日志内容当纯文本展示）。"""
+    return _html_mod.escape(str(text or ""), quote=True)
 
 # key, 标签, 说明, 解析格式, 读取预算（每行字节）
 SOURCE_SPECS: tuple[tuple[str, str, str, str, int], ...] = (
@@ -245,6 +251,11 @@ def _parse_guard(text: str) -> tuple[list[dict[str, Any]], int]:
         except (ValueError, TypeError): errors += 1; continue
         if not isinstance(item, dict): errors += 1; continue
         action, verdict = str(item.get("action") or "").strip(), str(item.get("verdict") or "").strip()
+        # 旧版会把程序本体启动/退出（source=lifecycle）写进 guard.jsonl；这类属于运行日志，
+        # 主动防御来源直接忽略，避免历史条目继续混在主动防御日志里。
+        if str(item.get("source") or "").strip().lower() == "lifecycle" and action in (
+                "app_start", "app_exit", "app_exit_abnormal"):
+            continue
         kind = str(item.get("kind") or "system").strip()
         ts = _to_float(item.get("ts"))
         time_text = str(item.get("time") or "").strip() or _fmt_ts(ts)
@@ -1103,6 +1114,55 @@ class LogCenter:
             lines_out.append("")
         return "\n".join(lines_out).encode("utf-8-sig")
 
+    def _render_html(self, *, title: str, key: str, label: str, path: str,
+                     generated: str, summary: str, records: list[dict[str, Any]],
+                     include_source: bool = False) -> bytes:
+        html_doc = [
+            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            f"<title>{_html_escape(label)} {_html_escape(title)}</title><style>",
+            "body{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#1f2937;background:#f8fafc}",
+            "h1{font-size:20px;margin:0 0 4px}p{color:#64748b;font-size:13px;margin:2px 0}",
+            "table{border-collapse:collapse;width:100%;margin-top:14px;font-size:12.5px;background:#fff}",
+            "th,td{border:1px solid #e2e8f0;padding:6px 8px;text-align:left;vertical-align:top}",
+            "th{background:#f1f5f9;position:sticky;top:0}",
+            "tr:hover td{background:#f8fafc}",
+            ".lv-error{color:#b91c1c;font-weight:600}.lv-warning{color:#b54708;font-weight:600}",
+            ".lv-info{color:#2563eb}.lv-debug{color:#64748b}",
+            "</style></head><body>",
+            f"<h1>{_html_escape(title)}</h1>",
+            f"<p>来源：{_html_escape(label)}（{_html_escape(key)}） · 文件：{_html_escape(path or '（无）')}</p>",
+            f"<p>导出时间：{_html_escape(generated)}</p>",
+            f"<p>筛选：{_html_escape(summary)} · 共 {len(records)} 条</p>",
+        ]
+        src_head = "<th>来源</th>" if include_source else ""
+        html_doc.append(
+            "<table><thead><tr>" + src_head +
+            "<th>时间</th><th>级别</th><th>分类</th><th>事件</th><th>详情</th></tr></thead><tbody>"
+        )
+        level_css_map = {"critical": "lv-error", "error": "lv-error",
+                         "warn": "lv-warning", "warning": "lv-warning",
+                         "info": "lv-info", "debug": "lv-debug"}
+        for rec in records:
+            level_text = str(rec.get("level") or "").lower()
+            css = level_css_map.get(level_text, "")
+            detail = str(rec.get("detail") or "")
+            if len(detail) > 400:
+                detail = detail[:400] + "…"
+            src_cell = (f"<td>{_html_escape(str(rec.get('source_label') or rec.get('source') or ''))}</td>"
+                        if include_source else "")
+            html_doc.append(
+                "<tr>" + src_cell +
+                f"<td>{_html_escape(str(rec.get('time') or ''))}</td>"
+                f"<td class=\"{css}\">{_html_escape(str(rec.get('level') or ''))}</td>"
+                f"<td>{_html_escape(str(rec.get('category') or ''))}</td>"
+                f"<td>{_html_escape(str(rec.get('title') or ''))}</td>"
+                f"<td style=\"max-width:520px;white-space:pre-wrap;word-break:break-all\">{_html_escape(detail)}</td>"
+                "</tr>"
+            )
+        html_doc.append("</tbody></table></body></html>")
+        return "\n".join(html_doc).encode("utf-8")
+
     def _single_doc(self, *, key: str, label: str, path: str, generated: str,
                     filter_info: dict[str, Any], stats: dict[str, Any],
                     records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1249,9 +1309,30 @@ class LogCenter:
                 break
         return {"ok": True, "items": items, "folder": str(folder)}
 
+    @staticmethod
+    def _normalize_record_ids(value: Any) -> list[str]:
+        """把 record_ids（列表或逗号分隔字符串）整理成去重后的记录 ID 列表。"""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parts: list[Any] = value.replace("\n", ",").split(",")
+        elif isinstance(value, (list, tuple, set)):
+            parts = list(value)
+        else:
+            return []
+        out: list[str] = []
+        for part in parts:
+            key = str(part or "").strip()[:160]
+            if key and key not in out:
+                out.append(key)
+            if len(out) >= 5000:
+                break
+        return out
+
     def export(self, source: str = "security", lines: int = 500, query: str = "", level: str = "",
                category: str = "", since: float = 0.0, before: float = 0.0, scan_file: str = "",
-               fmt: str = "txt") -> dict[str, Any]:
+               fmt: str = "txt", directory: str = "", record_id: str = "",
+               record_ids: Any = None) -> dict[str, Any]:
         key = self.validate_source(source)
         if not key: return {"ok": False, "error": "未知的日志来源"}
         fmt_value = str(fmt or "txt").strip().lower()
@@ -1261,19 +1342,47 @@ class LogCenter:
                              since=since, before=before, scan_file=scan_file, rev="")
         if not payload.get("ok"): return payload
         records = payload.get("records") or []
+        record_key = str(record_id or "").strip()[:160]
+        wanted = self._normalize_record_ids(record_ids)
+        if record_key and record_key not in wanted:
+            wanted.insert(0, record_key)
+        if wanted:
+            wanted_set = set(wanted)
+            records = [rec for rec in records if str(rec.get("id") or "") in wanted_set]
+            if not records:
+                return {"ok": False, "error": "未找到指定的日志记录（可能已被轮转或清空），请刷新列表后重试"}
+        single = len(wanted) == 1
         label = str(payload.get("label") or key)
         selected = str(payload.get("scan_file") or "")
         stamp = self._export_stamp()
-        folder = self.reports_dir / "log_exports"
+        raw_dir = str(directory or "").strip()
+        if raw_dir:
+            folder = Path(raw_dir)
+            if not folder.is_dir():
+                return {"ok": False, "error": "目标目录不存在，请重新选择"}
+        else:
+            folder = self.reports_dir / "log_exports"
         folder.mkdir(parents=True, exist_ok=True)
-        target = self._unique_export_path(folder, f"log_{key}_{stamp}", fmt_value)
+        if single:
+            stem = f"log_{key}_one_{stamp}"
+        elif wanted:
+            stem = f"log_{key}_selected_{stamp}"
+        else:
+            stem = f"log_{key}_{stamp}"
+        target = self._unique_export_path(folder, stem, fmt_value)
         since_f, before_f = max(0.0, _to_float(since)), max(0.0, _to_float(before))
         level_f = str(level or "").strip().lower()
-        summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, selected)
+        if single:
+            summary = f"单条记录 id={wanted[0]}"
+        elif wanted:
+            summary = f"所选 {len(records)} 条（批量导出）"
+        else:
+            summary = self._filter_summary(limit, query, level_f, category, since_f, before_f, selected)
         generated = _fmt_ts(time.time())
         filter_info = {"lines": limit, "query": str(query or "")[:MAX_QUERY_CHARS], "level": level_f,
                        "category": str(category or ""), "since": since_f, "before": before_f,
-                       "scan_file": selected}
+                       "scan_file": selected, "record_id": record_key if single else "",
+                       "record_ids": wanted}
         if fmt_value == "txt":
             data = self._render_txt(title="DreamAV 日志导出", key=key, label=label,
                                     path=str(payload.get("path") or ""), generated=generated,
@@ -1283,6 +1392,10 @@ class LogCenter:
                                    generated=generated, filter_info=filter_info,
                                    stats=payload.get("stats") or {}, records=records)
             data = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+        elif fmt_value == "html":
+            data = self._render_html(title="DreamAV 日志导出", key=key, label=label,
+                                     path=str(payload.get("path") or ""), generated=generated,
+                                     summary=summary, records=records)
         else:
             data = self._render_csv(records)
         self._atomic_write_bytes(target, data)
@@ -1402,6 +1515,19 @@ class LogCenter:
                     source_infos.append({"key": entry["key"], "label": entry["label"],
                                          "count": entry["count"], "bytes": len(raw),
                                          "sha256": hashlib.sha256(raw).hexdigest(), "file": ""})
+            elif fmt_value == "html":
+                data = self._render_html(title="DreamAV 日志批量导出", key="batch", label="批量导出",
+                                         path="", generated=generated, summary=summary,
+                                         records=merged_records, include_source=True)
+                for entry in entries:
+                    raw = self._render_html(title="DreamAV 日志导出", key=entry["key"],
+                                            label=entry["label"],
+                                            path=str(entry["payload"].get("path") or ""),
+                                            generated=generated, summary=entry["summary"],
+                                            records=entry["records"])
+                    source_infos.append({"key": entry["key"], "label": entry["label"],
+                                         "count": entry["count"], "bytes": len(raw),
+                                         "sha256": hashlib.sha256(raw).hexdigest(), "file": ""})
             else:
                 data = self._render_csv(merged_records, include_source=True)
                 for entry in entries:
@@ -1435,6 +1561,12 @@ class LogCenter:
                                              "scan_file": entry["scan_file"]},
                                 stats=entry["payload"].get("stats") or {},
                                 records=entry["records"]), ensure_ascii=False, indent=2).encode("utf-8")
+                        elif fmt_value == "html":
+                            raw = self._render_html(title="DreamAV 日志导出", key=entry["key"],
+                                                    label=entry["label"],
+                                                    path=str(entry["payload"].get("path") or ""),
+                                                    generated=generated, summary=entry["summary"],
+                                                    records=entry["records"])
                         else:
                             raw = self._render_csv(entry["records"])
                         archive.writestr(file_name, raw)

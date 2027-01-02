@@ -1,26 +1,14 @@
 /* DreamAV boot-sector / partition-table guard.
  *
- * This module attaches a lightweight WDM filter above each disk FDO
- * (\\Device\\HarddiskN\\DR0) and inspects only IRP_MJ_WRITE and the small set
- * of partition-table / SCSI / ATA pass-through controls that can rewrite the
- * boot area.  Normal disk I/O is passed straight through with no allocation
- * and no buffering.  The authorisation range is the first N bytes of each
- * disk (default 1 MiB, covering MBR, GPT primary header/table and boot
- * sectors).
+ * Safety hold: the control service does NOT register AddDevice or a disk
+ * class filter. The PnP path below is exercised with a synthetic lower stack.
+ * It must not be activated on a live machine on the strength of those tests.
+ * Policy changes never attach to, detach from, or delete storage objects.
  *
- * Design notes:
- *   - Clean-room implementation; no third-party driver code is imported.
- *   - Attach/detach only happens on PASSIVE_LEVEL under a push lock.  Each
- *     filter device owns an IO_REMOVE_LOCK so detach waits for in-flight
- *     IRPs before deleting the device.
- *   - The hot path takes one spin lock snapshot and never blocks.
- *   - Trusted PIDs are explicit allow-list entries plus the PID that enabled
- *     the guard; PID 4 (System) is always allowed so Windows boot updates do
- *     not deadlock.  Everything else is observed in monitor mode and denied
- *     in block mode.
- *   - PID values are not process-lifetime identifiers.  Callers that enable
- *     block mode must keep the enabling process alive or use the allow-list
- *     carefully; a recycled PID inherits the trust of the old entry.
+ * All dispatch and completion code is resident. Only selected PnP requests
+ * wait. Paging, power and kernel I/O bypass the user-request policy. That
+ * policy is limited to a prefix and selected controls; a PID is not a
+ * process lifetime identity. Neither monitoring nor blocking is exposed.
  */
 #include "Driver.h"
 #include <ntdddisk.h>
@@ -29,22 +17,35 @@
 
 #define DREAMAV_BOOT_REMOVE_LOCK_TAG 'touB'
 #define DREAMAV_BOOT_STATUS_VERSION 1u
+#define DREAMAV_BOOT_FILTER_SIGNATURE 0x44424631u
+
+typedef enum _DREAMAV_BOOT_STATE {
+    BootNotStarted, BootStarted, BootRemovePending, BootStopped,
+    BootSurpriseRemoved, BootRemoving
+} DREAMAV_BOOT_STATE;
 
 typedef struct _DREAMAV_BOOT_FILTER_EXTENSION {
-    PDEVICE_OBJECT LowerDevice;
-    IO_REMOVE_LOCK RemoveLock;
+    ULONG Signature;
     ULONG DiskIndex;
-    ULONG Reserved;
+    PDEVICE_OBJECT Self;
+    PDEVICE_OBJECT LowerDevice;
+    PDEVICE_OBJECT PhysicalDevice;
+    IO_REMOVE_LOCK RemoveLock;
+    volatile LONG State;
+    LONG BeforeQueryRemove;
+    KEVENT PnpGate;
+    LONG PagingCount;
+    LONG HibernationCount;
+    LONG DumpCount;
 } DREAMAV_BOOT_FILTER_EXTENSION, *PDREAMAV_BOOT_FILTER_EXTENSION;
 
 static PDRIVER_OBJECT g_BootDriverObject;
-static EX_PUSH_LOCK g_BootLifecycleLock;
 static KSPIN_LOCK g_BootStateLock;
 static ULONG g_BootMode;
 static ULONG g_BootProtectedBytes;
 static ULONG g_BootAllowCount;
 static ULONG g_BootAllowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
-static ULONG g_BootAttachedDisks;
+static volatile LONG g_BootAttachedDisks;
 static ULONG g_BootLastError;
 static ULONG g_BootObserved;
 static ULONG g_BootBlocked;
@@ -53,7 +54,6 @@ static ULONG g_BootEventHead;
 static ULONG g_BootEventCount;
 static ULONG g_BootEnablePid;
 static DREAMAV_BOOT_EVENT g_BootEvents[DREAMAV_BOOT_MAX_EVENTS];
-static PDEVICE_OBJECT g_BootFilters[DREAMAV_BOOT_MAX_DISKS];
 static BOOLEAN g_BootInitialized;
 
 static VOID DreamAVBootSnapshotPolicy(_Out_ PULONG Mode,
@@ -114,7 +114,10 @@ static BOOLEAN DreamAVBootPidAllowed(_In_ ULONG ProcessId,
                                      _In_ ULONG EnablePid)
 {
     ULONG i;
-    if (ProcessId <= 4u) {
+    if (ProcessId == 0 || ProcessId == MAXULONG) {
+        return FALSE;
+    }
+    if (ProcessId == 4u) {
         return TRUE;
     }
     if (ProcessId == EnablePid) {
@@ -261,18 +264,13 @@ static BOOLEAN DreamAVBootReadScsiCdb(_In_reads_bytes_opt_(BufferLength) const U
     *CdbLength = 0;
     *TransferLength = 0;
     if (Buffer == NULL ||
-        BufferLength < CdbLengthOffset + sizeof(UCHAR) ||
-        BufferLength < TransferOffset + sizeof(ULONG)) {
+        CdbLengthOffset >= BufferLength ||
+        TransferOffset > BufferLength || BufferLength - TransferOffset < sizeof(ULONG)) {
         return FALSE;
     }
     length = Buffer[CdbLengthOffset];
-    if (length == 0) {
-        return FALSE;
-    }
-    if (length > 16u) {
-        length = 16u;
-    }
-    if (BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
+    if (length == 0 || length > 16u ||
+        BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
         return FALSE;
     }
     RtlCopyMemory(Cdb, Buffer + CdbOffset, length);
@@ -301,20 +299,18 @@ static BOOLEAN DreamAVBootReadScsiCdbEx(_In_reads_bytes_opt_(BufferLength) const
     *CdbLength = 0;
     *TransferLength = 0;
     if (Buffer == NULL ||
-        BufferLength < CdbLengthOffset + sizeof(ULONG) ||
-        BufferLength < DataOutOffset + sizeof(ULONG) ||
-        BufferLength < DataInOffset + sizeof(ULONG)) {
+        CdbLengthOffset > BufferLength || BufferLength - CdbLengthOffset < sizeof(ULONG) ||
+        DataOutOffset > BufferLength || BufferLength - DataOutOffset < sizeof(ULONG) ||
+        DataInOffset > BufferLength || BufferLength - DataInOffset < sizeof(ULONG)) {
         return FALSE;
     }
     RtlCopyMemory(&length, Buffer + CdbLengthOffset, sizeof(length));
-    if (length == 0) {
+    /* Validate the entire declared span before copying the inspected prefix. */
+    if (length == 0 || BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
         return FALSE;
     }
     if (length > 16u) {
         length = 16u;
-    }
-    if (BufferLength < CdbOffset || BufferLength - CdbOffset < length) {
-        return FALSE;
     }
     RtlCopyMemory(Cdb, Buffer + CdbOffset, length);
     RtlCopyMemory(&outLength, Buffer + DataOutOffset, sizeof(outLength));
@@ -440,15 +436,14 @@ static BOOLEAN DreamAVBootPassThroughWrites(
     return TRUE;
 }
 
-static NTSTATUS DreamAVBootGuardWrite(_In_ PIRP Irp,
-                                      _In_ PDEVICE_OBJECT FilterDevice,
-                                      _In_ PIO_STACK_LOCATION Stack)
+/* Policy helpers never take ownership of an IRP. All local completions and
+ * all calls down the stack are centralized in DreamAVBootDispatch. */
+static BOOLEAN DreamAVBootBlockWrite(_In_ ULONG DiskIndex, _In_ PIRP Irp,
+                                     _In_ PIO_STACK_LOCATION Stack)
 {
-    PDREAMAV_BOOT_FILTER_EXTENSION extension =
-        (PDREAMAV_BOOT_FILTER_EXTENSION)FilterDevice->DeviceExtension;
     ULONG mode = 0, protectedBytes = 0, allowCount = 0, enablePid = 0;
     ULONG allowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
-    ULONG processId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    ULONG processId;
     LONGLONG offset = Stack->Parameters.Write.ByteOffset.QuadPart;
     ULONG length = Stack->Parameters.Write.Length;
     BOOLEAN overlap = FALSE;
@@ -456,14 +451,12 @@ static NTSTATUS DreamAVBootGuardWrite(_In_ PIRP Irp,
     BOOLEAN blocked;
 
     if (length == 0) {
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        return FALSE;
     }
     DreamAVBootSnapshotPolicy(&mode, &protectedBytes, &allowCount, allowPids,
                               &enablePid);
     if (mode == DREAMAV_BOOT_MODE_OFF) {
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        return FALSE;
     }
 
     if (offset == FILE_USE_FILE_POINTER_POSITION) {
@@ -479,36 +472,26 @@ static NTSTATUS DreamAVBootGuardWrite(_In_ PIRP Irp,
         overlap = (end < start) || (start < (ULONG64)protectedBytes);
     }
     if (!overlap) {
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        return FALSE;
     }
 
+    processId = IoGetRequestorProcessId(Irp);
     allowed = DreamAVBootPidAllowed(processId, allowCount, allowPids, enablePid);
     blocked = (mode == DREAMAV_BOOT_MODE_BLOCK && !allowed);
-    DreamAVBootRecordEvent(extension->DiskIndex, DREAMAV_BOOT_OP_RAW_WRITE,
+    DreamAVBootRecordEvent(DiskIndex, DREAMAV_BOOT_OP_RAW_WRITE,
                            processId, blocked,
                            offset > 0 ? (ULONG64)offset : 0, (ULONG64)length);
-    if (blocked) {
-        Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_ACCESS_DENIED;
-    }
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(extension->LowerDevice, Irp);
+    return blocked;
 }
 
-static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
-                                              _In_ PDEVICE_OBJECT FilterDevice,
-                                              _In_ PIO_STACK_LOCATION Stack)
+static BOOLEAN DreamAVBootBlockControl(_In_ ULONG DiskIndex, _In_ PIRP Irp,
+                                        _In_ PIO_STACK_LOCATION Stack)
 {
-    PDREAMAV_BOOT_FILTER_EXTENSION extension =
-        (PDREAMAV_BOOT_FILTER_EXTENSION)FilterDevice->DeviceExtension;
     ULONG code = Stack->Parameters.DeviceIoControl.IoControlCode;
     ULONG inputLength = Stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG mode = 0, protectedBytes = 0, allowCount = 0, enablePid = 0;
     ULONG allowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
-    ULONG processId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    ULONG processId;
     ULONG operation = 0;
     ULONG64 transferLength = 0;
     BOOLEAN allowed;
@@ -518,8 +501,7 @@ static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
                               &enablePid);
     UNREFERENCED_PARAMETER(protectedBytes);
     if (mode == DREAMAV_BOOT_MODE_OFF) {
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        return FALSE;
     }
 
     if (DreamAVBootIsPartitionControl(code)) {
@@ -530,134 +512,378 @@ static NTSTATUS DreamAVBootGuardDeviceControl(_In_ PIRP Irp,
         operation = DREAMAV_BOOT_OP_SCSI_PASSTHROUGH;
     }
     if (operation == 0) {
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(extension->LowerDevice, Irp);
+        return FALSE;
     }
 
+    processId = IoGetRequestorProcessId(Irp);
     allowed = DreamAVBootPidAllowed(processId, allowCount, allowPids, enablePid);
     blocked = (mode == DREAMAV_BOOT_MODE_BLOCK && !allowed);
-    DreamAVBootRecordEvent(extension->DiskIndex, operation, processId, blocked, 0,
-                           transferLength);
-    if (blocked) {
-        Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_ACCESS_DENIED;
-    }
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(extension->LowerDevice, Irp);
+    DreamAVBootRecordEvent(DiskIndex, operation, processId, blocked, 0, transferLength);
+    return blocked;
 }
 
-static NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
-{
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    PDEVICE_OBJECT filterDevice = stack->DeviceObject;
-    PDREAMAV_BOOT_FILTER_EXTENSION extension =
-        (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
-    NTSTATUS status;
+/* Deliberately not assigned to DriverExtension->AddDevice. The control-service
+ * INF does not bind disks. This entry point is for PnP lifecycle validation,
+ * not a way to enumerate or attach to devices from an IOCTL. */
+DRIVER_ADD_DEVICE DreamAVBootAddDevice;
 
-    UNREFERENCED_PARAMETER(DeviceObject);
-    status = IoAcquireRemoveLock(&extension->RemoveLock, Irp);
-    if (!NT_SUCCESS(status)) {
-        Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
-    switch (stack->MajorFunction) {
-    case IRP_MJ_WRITE:
-        status = DreamAVBootGuardWrite(Irp, filterDevice, stack);
-        break;
-    case IRP_MJ_DEVICE_CONTROL:
-        status = DreamAVBootGuardDeviceControl(Irp, filterDevice, stack);
-        break;
-    default:
-        IoSkipCurrentIrpStackLocation(Irp);
-        status = IoCallDriver(extension->LowerDevice, Irp);
-        break;
-    }
-    IoReleaseRemoveLock(&extension->RemoveLock, Irp);
-    return status;
-}
-
-static NTSTATUS DreamAVBootAttachDisk(_In_ ULONG DiskIndex)
+/* On failure the caller owns nothing. On success it receives an attached,
+ * still-initializing object to publish to PnP. */
+_Success_(return >= 0)
+static NTSTATUS DreamAVBootCreateFilter(_In_ PDRIVER_OBJECT DriverObject,
+                                      _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+                                      _Outptr_ PDEVICE_OBJECT *FilterDevice)
 {
-    WCHAR nameBuffer[64];
-    UNICODE_STRING deviceName;
-    PFILE_OBJECT fileObject = NULL;
-    PDEVICE_OBJECT targetDevice = NULL;
-    PDEVICE_OBJECT filterDevice = NULL;
-    PDEVICE_OBJECT lowerDevice;
+    PDEVICE_OBJECT device = NULL;
+    PDEVICE_OBJECT lower;
     PDREAMAV_BOOT_FILTER_EXTENSION extension;
     NTSTATUS status;
 
-    status = RtlStringCchPrintfW(nameBuffer, RTL_NUMBER_OF(nameBuffer),
-                                 L"\\Device\\Harddisk%u\\DR0", DiskIndex);
+    *FilterDevice = NULL;
+    status = IoCreateDevice(DriverObject, sizeof(DREAMAV_BOOT_FILTER_EXTENSION),
+                            NULL, FILE_DEVICE_DISK, 0, FALSE, &device);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    RtlInitUnicodeString(&deviceName, nameBuffer);
-    status = IoGetDeviceObjectPointer(&deviceName, FILE_READ_ATTRIBUTES,
-                                      &fileObject, &targetDevice);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status = IoCreateDevice(g_BootDriverObject,
-                            sizeof(DREAMAV_BOOT_FILTER_EXTENSION), NULL,
-                            targetDevice->DeviceType, 0, FALSE, &filterDevice);
-    if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(fileObject);
-        return status;
-    }
-    filterDevice->Flags |= targetDevice->Flags &
-        (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE | DO_POWER_INRUSH);
-    filterDevice->Characteristics = targetDevice->Characteristics;
-    filterDevice->AlignmentRequirement = targetDevice->AlignmentRequirement;
-    filterDevice->SectorSize = targetDevice->SectorSize;
-    filterDevice->StackSize = targetDevice->StackSize + 1u;
-    extension = (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
+    extension = (PDREAMAV_BOOT_FILTER_EXTENSION)device->DeviceExtension;
     RtlZeroMemory(extension, sizeof(*extension));
-    extension->DiskIndex = DiskIndex;
-    IoInitializeRemoveLock(&extension->RemoveLock,
-                            DREAMAV_BOOT_REMOVE_LOCK_TAG, 0, 0);
-
-    lowerDevice = IoAttachDeviceToDeviceStack(filterDevice, targetDevice);
-    if (lowerDevice == NULL) {
-        IoDeleteDevice(filterDevice);
-        ObDereferenceObject(fileObject);
-        return STATUS_DEVICE_NOT_CONNECTED;
+    extension->Signature = DREAMAV_BOOT_FILTER_SIGNATURE;
+    extension->DiskIndex = MAXULONG; /* Unknown, never guess from enumeration order. */
+    extension->Self = device; /* Ownership ends only on final PnP removal. */
+    extension->PhysicalDevice = PhysicalDeviceObject;
+    extension->State = BootNotStarted;
+    KeInitializeEvent(&extension->PnpGate, SynchronizationEvent, TRUE);
+    IoInitializeRemoveLock(&extension->RemoveLock, DREAMAV_BOOT_REMOVE_LOCK_TAG, 0, 0);
+    status = IoAttachDeviceToDeviceStackSafe(device, PhysicalDeviceObject, &extension->LowerDevice);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(device);
+        return status;
     }
-    extension->LowerDevice = lowerDevice;
-    filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
-    g_BootFilters[DiskIndex] = filterDevice;
-    ObDereferenceObject(fileObject);
+    lower = extension->LowerDevice;
+    device->Flags |= lower->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO);
+    if ((lower->Flags & (DO_POWER_PAGABLE | DO_POWER_INRUSH)) == DO_POWER_PAGABLE &&
+        !(device->Flags & DO_POWER_INRUSH)) {
+        device->Flags |= DO_POWER_PAGABLE;
+    } else {
+        device->Flags &= ~DO_POWER_PAGABLE;
+    }
+    device->Characteristics = lower->Characteristics;
+    device->AlignmentRequirement = lower->AlignmentRequirement;
+    *FilterDevice = device;
     return STATUS_SUCCESS;
 }
 
-static VOID DreamAVBootDetachAllLocked(VOID)
+_Use_decl_annotations_
+NTSTATUS DreamAVBootAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    ULONG i;
-    KIRQL oldIrql;
-    for (i = 0; i < DREAMAV_BOOT_MAX_DISKS; i++) {
-        PDEVICE_OBJECT filterDevice = g_BootFilters[i];
-        if (filterDevice != NULL) {
-            PDREAMAV_BOOT_FILTER_EXTENSION extension =
-                (PDREAMAV_BOOT_FILTER_EXTENSION)filterDevice->DeviceExtension;
-            g_BootFilters[i] = NULL;
-            /* Mark removal pending with one acquisition so ordinary dispatch
-             * calls fail fast, then wait for every in-flight IRP to release. */
-            (VOID)IoAcquireRemoveLock(&extension->RemoveLock, filterDevice);
-            IoReleaseRemoveLockAndWait(&extension->RemoveLock, filterDevice);
-            if (extension->LowerDevice != NULL) {
-                IoDetachDevice(extension->LowerDevice);
-                extension->LowerDevice = NULL;
-            }
-            IoDeleteDevice(filterDevice);
-        }
+    PDEVICE_OBJECT device;
+    NTSTATUS status = DreamAVBootCreateFilter(DriverObject, PhysicalDeviceObject, &device);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
-    g_BootAttachedDisks = 0;
-    KeReleaseSpinLock(&g_BootStateLock, oldIrql);
+    InterlockedIncrement(&g_BootAttachedDisks);
+    device->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN DreamAVBootSpecialPath(_In_ PDREAMAV_BOOT_FILTER_EXTENSION Extension)
+{
+    return Extension->PagingCount != 0 || Extension->HibernationCount != 0 ||
+           Extension->DumpCount != 0;
+}
+
+/* Only the synchronous, PASSIVE_LEVEL PnP cases below call this. TRUE means
+ * that the lower stack completed, not that the operation succeeded. */
+static NTSTATUS DreamAVBootPnpSync(_In_ PDEVICE_OBJECT Lower, _Inout_ PIRP Irp)
+{
+    if (!IoForwardIrpSynchronously(Lower, Irp)) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return Irp->IoStatus.Status;
+}
+
+static PLONG DreamAVBootUsageCount(_In_ PDREAMAV_BOOT_FILTER_EXTENSION Extension,
+                                   _In_ DEVICE_USAGE_NOTIFICATION_TYPE Type)
+{
+    switch (Type) {
+    case DeviceUsageTypePaging: return &Extension->PagingCount;
+    case DeviceUsageTypeHibernation: return &Extension->HibernationCount;
+    case DeviceUsageTypeDumpFile: return &Extension->DumpCount;
+    default: return NULL;
+    }
+}
+
+/* Serialized per device. Never hold a spin lock or a policy lock over a
+ * lower call. No allocation, logging or waits from actual paging I/O. */
+static NTSTATUS DreamAVBootUsage(_In_ PDEVICE_OBJECT DeviceObject,
+                                 _In_ PDREAMAV_BOOT_FILTER_EXTENSION Extension,
+                                 _Inout_ PIRP Irp, _Inout_ PLONG Count, _In_ BOOLEAN InPath)
+{
+    NTSTATUS status;
+    BOOLEAN last;
+    ULONG original = DeviceObject->Flags & DO_POWER_PAGABLE;
+
+    if (InPath && Extension->State != BootStarted) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if ((InPath && *Count == MAXLONG) || (!InPath && *Count <= 0)) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    last = !InPath && *Count == 1 &&
+        (Extension->PagingCount == 0 || Count == &Extension->PagingCount) &&
+        (Extension->HibernationCount == 0 || Count == &Extension->HibernationCount) &&
+        (Extension->DumpCount == 0 || Count == &Extension->DumpCount);
+    if (last && !(DeviceObject->Flags & DO_POWER_INRUSH)) {
+        DeviceObject->Flags |= DO_POWER_PAGABLE;
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    status = DreamAVBootPnpSync(Extension->LowerDevice, Irp);
+    if (!NT_SUCCESS(status)) {
+        if (original != 0) {
+            DeviceObject->Flags |= DO_POWER_PAGABLE;
+        } else {
+            DeviceObject->Flags &= ~DO_POWER_PAGABLE;
+        }
+        return status;
+    }
+    IoAdjustPagingPathCount(Count, InPath);
+    if (DreamAVBootSpecialPath(Extension) ||
+        (Extension->LowerDevice->Flags & (DO_POWER_PAGABLE | DO_POWER_INRUSH)) != DO_POWER_PAGABLE ||
+        (DeviceObject->Flags & DO_POWER_INRUSH)) {
+        DeviceObject->Flags &= ~DO_POWER_PAGABLE;
+    }
+    return status;
+}
+
+static IO_COMPLETION_ROUTINE DreamAVBootForwardComplete;
+
+_Use_decl_annotations_
+static NTSTATUS DreamAVBootForwardComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+    /* Do not change the lower driver's status or byte count, including partial
+     * transfers and cancellations. Context is inside the nonpaged extension. */
+    NT_ASSERT(Context != NULL); /* Always &extension->RemoveLock at registration. */
+    if (Context != NULL) {
+        IoReleaseRemoveLock((PIO_REMOVE_LOCK)Context, Irp);
+    }
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+static NTSTATUS DreamAVBootForward(_In_ PDREAMAV_BOOT_FILTER_EXTENSION Extension,
+                                   _Inout_ PIRP Irp)
+{
+    /* Only PnP-owned devices can reach this path. Their remove lock drains
+     * before detach/delete. Use the existing stack slot, not a fallible Ex
+     * allocation: in particular, never veto SET_POWER on memory pressure. */
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, DreamAVBootForwardComplete, &Extension->RemoveLock,
+                           TRUE, TRUE, TRUE);
+    return IoCallDriver(Extension->LowerDevice, Irp);
+}
+
+static NTSTATUS DreamAVBootPnp(_In_ PDEVICE_OBJECT DeviceObject,
+                               _In_ PDREAMAV_BOOT_FILTER_EXTENSION Extension,
+                               _Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+{
+    PDEVICE_OBJECT lower = Extension->LowerDevice;
+    UCHAR minor = Stack->MinorFunction;
+    PLONG count = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN invalidate = FALSE;
+    BOOLEAN wasSpecial;
+    LONG state;
+
+    switch (minor) {
+    case IRP_MN_START_DEVICE:
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+    case IRP_MN_QUERY_STOP_DEVICE:
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_CANCEL_STOP_DEVICE:
+    case IRP_MN_QUERY_PNP_DEVICE_STATE:
+    case IRP_MN_SURPRISE_REMOVAL:
+    case IRP_MN_REMOVE_DEVICE:
+        break;
+    case IRP_MN_DEVICE_USAGE_NOTIFICATION:
+        count = DreamAVBootUsageCount(Extension, Stack->Parameters.UsageNotification.Type);
+        if (count != NULL) {
+            break;
+        }
+        /* Other usage types are not special-file counters. */
+        return DreamAVBootForward(Extension, Irp);
+    default:
+        return DreamAVBootForward(Extension, Irp);
+    }
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    KeWaitForSingleObject(&Extension->PnpGate, Executive, KernelMode, FALSE, NULL);
+    state = Extension->State;
+    wasSpecial = DreamAVBootSpecialPath(Extension);
+    if (state == BootRemoving) {
+        status = STATUS_DELETE_PENDING;
+    } else if (minor == IRP_MN_REMOVE_DEVICE) {
+        PVOID tag = Irp;
+        InterlockedExchange(&Extension->State, BootRemoving);
+        KeSetEvent(&Extension->PnpGate, IO_NO_INCREMENT, FALSE);
+        /* Forward first: outstanding WAIT_WAKE may only finish on removal.
+         * The IRP may be freed inline; keep its address only as the lock tag. */
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(Irp);
+        status = IoCallDriver(lower, Irp);
+        IoReleaseRemoveLockAndWait(&Extension->RemoveLock, tag);
+        IoDetachDevice(lower);
+        InterlockedDecrement(&g_BootAttachedDisks);
+        IoDeleteDevice(Extension->Self);
+        return status;
+    } else if (minor == IRP_MN_SURPRISE_REMOVAL || minor == IRP_MN_STOP_DEVICE ||
+               minor == IRP_MN_CANCEL_STOP_DEVICE) {
+        if (minor == IRP_MN_SURPRISE_REMOVAL) {
+            InterlockedExchange(&Extension->State, BootSurpriseRemoved);
+        } else if (minor == IRP_MN_STOP_DEVICE && state != BootSurpriseRemoved) {
+            InterlockedExchange(&Extension->State, BootStopped);
+        }
+        KeSetEvent(&Extension->PnpGate, IO_NO_INCREMENT, FALSE);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        return DreamAVBootForward(Extension, Irp);
+    } else if (minor == IRP_MN_DEVICE_USAGE_NOTIFICATION && count != NULL) {
+        status = DreamAVBootUsage(DeviceObject, Extension, Irp, count,
+                                 Stack->Parameters.UsageNotification.InPath);
+        invalidate = NT_SUCCESS(status) && wasSpecial != DreamAVBootSpecialPath(Extension);
+    } else if (minor == IRP_MN_QUERY_PNP_DEVICE_STATE) {
+        if (wasSpecial) {
+            Irp->IoStatus.Information |= PNP_DEVICE_NOT_DISABLEABLE;
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+        }
+        KeSetEvent(&Extension->PnpGate, IO_NO_INCREMENT, FALSE);
+        return DreamAVBootForward(Extension, Irp);
+    } else if (minor == IRP_MN_QUERY_STOP_DEVICE) {
+        /* No restart queue: never promise to hold disk I/O across a stop. */
+        status = STATUS_DEVICE_BUSY;
+    } else if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        status = DreamAVBootPnpSync(lower, Irp);
+        if (NT_SUCCESS(status) && state == BootRemovePending) {
+            InterlockedExchange(&Extension->State, Extension->BeforeQueryRemove);
+        }
+    } else if (state == BootSurpriseRemoved) {
+        status = STATUS_DELETE_PENDING;
+    } else if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
+        if (wasSpecial || state == BootRemovePending) {
+            status = STATUS_DEVICE_BUSY;
+        } else {
+            Extension->BeforeQueryRemove = state;
+            InterlockedExchange(&Extension->State, BootRemovePending);
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            status = DreamAVBootPnpSync(lower, Irp);
+            if (!NT_SUCCESS(status)) {
+                InterlockedExchange(&Extension->State, state);
+            }
+        }
+    } else if (minor == IRP_MN_START_DEVICE && state != BootRemovePending) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        status = DreamAVBootPnpSync(lower, Irp);
+        if (NT_SUCCESS(status)) {
+            DeviceObject->Characteristics = lower->Characteristics;
+            DeviceObject->AlignmentRequirement = lower->AlignmentRequirement;
+            if ((lower->Flags & (DO_POWER_PAGABLE | DO_POWER_INRUSH)) != DO_POWER_PAGABLE ||
+                (DeviceObject->Flags & DO_POWER_INRUSH) || wasSpecial) {
+                DeviceObject->Flags &= ~DO_POWER_PAGABLE;
+            }
+            InterlockedExchange(&Extension->State, BootStarted);
+        }
+    } else {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+    KeSetEvent(&Extension->PnpGate, IO_NO_INCREMENT, FALSE);
+    if (invalidate) {
+        IoInvalidateDeviceState(Extension->PhysicalDevice);
+    }
+    Irp->IoStatus.Status = status;
+    IoReleaseRemoveLock(&Extension->RemoveLock, Irp);
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
+}
+
+NTSTATUS DreamAVBootDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+{
+    PDREAMAV_BOOT_FILTER_EXTENSION extension;
+    PDEVICE_OBJECT lower;
+    PIO_STACK_LOCATION stack;
+    LONG state;
+    NTSTATUS status;
+
+    extension = (PDREAMAV_BOOT_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+    if (DeviceObject->DriverObject != g_BootDriverObject || extension == NULL ||
+        extension->Signature != DREAMAV_BOOT_FILTER_SIGNATURE || extension->Self != DeviceObject) {
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        goto Complete;
+    }
+    status = IoAcquireRemoveLock(&extension->RemoveLock, Irp);
+    if (!NT_SUCCESS(status)) {
+        goto Complete;
+    }
+    /* REMOVE is sent down before the remove lock begins draining. Do not
+     * enqueue a new WAIT_WAKE or pass-through PnP request in that interval.
+     * Surprise removal is not final removal; power still passes through it. */
+    state = InterlockedCompareExchange(&extension->State, 0, 0);
+    if (state == BootRemoving) {
+        status = STATUS_DELETE_PENDING;
+        goto Release;
+    }
+    lower = extension->LowerDevice;
+    if (lower == NULL || lower == DeviceObject) {
+        status = STATUS_DEVICE_NOT_CONNECTED;
+        goto Release;
+    }
+    stack = IoGetCurrentIrpStackLocation(Irp);
+    /* Final removal reuses this slot. A changed lower StackSize must not
+     * veto teardown; only the regular forwarding path copies to a new slot. */
+    if (stack->MajorFunction == IRP_MJ_PNP && stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
+        return DreamAVBootPnp(DeviceObject, extension, Irp, stack);
+    }
+    if (lower->StackSize < 1 || DeviceObject->StackSize <= lower->StackSize) {
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        goto Release;
+    }
+    if (stack->MajorFunction == IRP_MJ_PNP) {
+        return DreamAVBootPnp(DeviceObject, extension, Irp, stack);
+    }
+    if (stack->MajorFunction == IRP_MJ_POWER) {
+        /* The lower policy owner handles all transitions, including hibernate
+         * without QUERY, resume, and outstanding WAIT_WAKE. Never wait here. */
+        return DreamAVBootForward(extension, Irp);
+    }
+    if ((state == BootRemovePending && stack->MajorFunction == IRP_MJ_CREATE) ||
+        (state == BootSurpriseRemoved &&
+         (stack->MajorFunction == IRP_MJ_CREATE || stack->MajorFunction == IRP_MJ_READ ||
+          stack->MajorFunction == IRP_MJ_WRITE || stack->MajorFunction == IRP_MJ_FLUSH_BUFFERS ||
+          stack->MajorFunction == IRP_MJ_DEVICE_CONTROL ||
+          stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL))) {
+        status = STATUS_DELETE_PENDING;
+        goto Release;
+    }
+    if ((state == BootStarted || (state == BootRemovePending && extension->BeforeQueryRemove == BootStarted)) &&
+        !(Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) &&
+        Irp->RequestorMode == UserMode &&
+        ((stack->MajorFunction == IRP_MJ_WRITE &&
+          DreamAVBootBlockWrite(extension->DiskIndex, Irp, stack)) ||
+         (stack->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+          DreamAVBootBlockControl(extension->DiskIndex, Irp, stack)))) {
+        status = STATUS_ACCESS_DENIED;
+        goto Release;
+    }
+    return DreamAVBootForward(extension, Irp);
+
+Release:
+    IoReleaseRemoveLock(&extension->RemoveLock, Irp);
+Complete:
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
 }
 
 static VOID DreamAVBootFillStatus(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
@@ -668,9 +894,9 @@ static VOID DreamAVBootFillStatus(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
     KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
     Status->Version = DREAMAV_BOOT_STATUS_VERSION;
     Status->Mode = g_BootMode;
-    Status->Active = (g_BootMode != DREAMAV_BOOT_MODE_OFF && g_BootAttachedDisks > 0) ? 1u : 0u;
+    Status->AttachedDisks = (ULONG)InterlockedCompareExchange(&g_BootAttachedDisks, 0, 0);
+    Status->Active = (g_BootMode != DREAMAV_BOOT_MODE_OFF && Status->AttachedDisks > 0) ? 1u : 0u;
     Status->ProtectedBytes = g_BootProtectedBytes;
-    Status->AttachedDisks = g_BootAttachedDisks;
     Status->MaxDisks = DREAMAV_BOOT_MAX_DISKS;
     Status->AllowCount = g_BootAllowCount;
     Status->QueuedEvents = g_BootEventCount;
@@ -688,16 +914,14 @@ static VOID DreamAVBootFillStatus(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
 VOID DreamAVBootGuardInitialize(_In_ PDRIVER_OBJECT DriverObject)
 {
     g_BootDriverObject = DriverObject;
-    ExInitializePushLock(&g_BootLifecycleLock);
     KeInitializeSpinLock(&g_BootStateLock);
     RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
     RtlZeroMemory(g_BootEvents, sizeof(g_BootEvents));
-    RtlZeroMemory(g_BootFilters, sizeof(g_BootFilters));
     g_BootMode = DREAMAV_BOOT_MODE_OFF;
     g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
     g_BootAllowCount = 0;
     g_BootAttachedDisks = 0;
-    g_BootLastError = 0;
+    g_BootLastError = (ULONG)STATUS_NOT_SUPPORTED;
     g_BootObserved = 0;
     g_BootBlocked = 0;
     g_BootDropped = 0;
@@ -707,25 +931,32 @@ VOID DreamAVBootGuardInitialize(_In_ PDRIVER_OBJECT DriverObject)
     g_BootInitialized = TRUE;
 }
 
-VOID DreamAVBootGuardShutdown(VOID)
+static VOID DreamAVBootDisablePolicy(_In_ BOOLEAN ResetEvents)
 {
     KIRQL oldIrql;
-    if (!g_BootInitialized) {
-        return;
-    }
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_BootLifecycleLock);
-    DreamAVBootDetachAllLocked();
     KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
     g_BootMode = DREAMAV_BOOT_MODE_OFF;
     g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
     RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
     g_BootAllowCount = 0;
     g_BootEnablePid = 0;
+    g_BootLastError = (ULONG)STATUS_NOT_SUPPORTED;
+    if (ResetEvents) {
+        g_BootEventHead = 0;
+        g_BootEventCount = 0;
+        g_BootDropped = 0;
+        g_BootObserved = 0;
+        g_BootBlocked = 0;
+    }
     KeReleaseSpinLock(&g_BootStateLock, oldIrql);
-    ExReleasePushLockExclusive(&g_BootLifecycleLock);
-    KeLeaveCriticalRegion();
-    g_BootInitialized = FALSE;
+}
+
+VOID DreamAVBootGuardShutdown(VOID)
+{
+    if (g_BootInitialized) {
+        DreamAVBootDisablePolicy(TRUE);
+        g_BootInitialized = FALSE;
+    }
 }
 
 NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
@@ -733,14 +964,7 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
 {
     ULONG mode;
     ULONG protectedBytes;
-    ULONG allowCount;
-    ULONG allowPids[DREAMAV_BOOT_MAX_ALLOW_PIDS];
-    ULONG i, unique = 0;
-    ULONG callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    NTSTATUS status = STATUS_SUCCESS;
-    NTSTATUS firstError = STATUS_SUCCESS;
-    ULONG attached = 0;
-    KIRQL oldIrql;
+    ULONG i;
 
     if (Input == NULL || Status == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -753,6 +977,10 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
         Input->AllowCount > DREAMAV_BOOT_MAX_ALLOW_PIDS) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* No disk binding or live validation in the control-service package. */
+    if (mode != DREAMAV_BOOT_MODE_OFF) {
+        return STATUS_NOT_SUPPORTED;
+    }
     protectedBytes = Input->ProtectedBytes;
     if (protectedBytes == 0) {
         protectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
@@ -761,90 +989,14 @@ NTSTATUS DreamAVBootGuardSet(_In_ const DREAMAV_BOOT_GUARD_INPUT *Input,
         protectedBytes > DREAMAV_BOOT_MAX_PROTECTED_BYTES) {
         return STATUS_INVALID_PARAMETER;
     }
-    protectedBytes = (protectedBytes + 511u) & ~511u;
-    if (protectedBytes > DREAMAV_BOOT_MAX_PROTECTED_BYTES) {
-        protectedBytes = DREAMAV_BOOT_MAX_PROTECTED_BYTES;
-    }
-    RtlZeroMemory(allowPids, sizeof(allowPids));
     for (i = 0; i < Input->AllowCount; i++) {
         ULONG pid = Input->AllowPids[i];
-        ULONG j;
-        BOOLEAN seen = FALSE;
         if (pid == 0 || pid == 0xFFFFFFFFu) {
             return STATUS_INVALID_PARAMETER;
         }
-        for (j = 0; j < unique; j++) {
-            if (allowPids[j] == pid) {
-                seen = TRUE;
-                break;
-            }
-        }
-        if (!seen) {
-            allowPids[unique++] = pid;
-        }
     }
-    if (mode != DREAMAV_BOOT_MODE_OFF && callerPid > 4u) {
-        BOOLEAN seen = FALSE;
-        for (i = 0; i < unique; i++) {
-            if (allowPids[i] == callerPid) {
-                seen = TRUE;
-                break;
-            }
-        }
-        if (!seen && unique < DREAMAV_BOOT_MAX_ALLOW_PIDS) {
-            allowPids[unique++] = callerPid;
-        }
-    }
-    allowCount = unique;
-
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_BootLifecycleLock);
-    if (mode == DREAMAV_BOOT_MODE_OFF) {
-        DreamAVBootDetachAllLocked();
-        KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
-        g_BootMode = DREAMAV_BOOT_MODE_OFF;
-        g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
-        RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
-        g_BootAllowCount = 0;
-        g_BootEnablePid = 0;
-        g_BootLastError = 0;
-        KeReleaseSpinLock(&g_BootStateLock, oldIrql);
-    } else {
-        for (i = 0; i < DREAMAV_BOOT_MAX_DISKS; i++) {
-            if (g_BootFilters[i] == NULL) {
-                status = DreamAVBootAttachDisk(i);
-                if (NT_SUCCESS(status)) {
-                    attached++;
-                } else if (firstError == STATUS_SUCCESS &&
-                           status != STATUS_OBJECT_NAME_NOT_FOUND &&
-                           status != STATUS_OBJECT_PATH_NOT_FOUND) {
-                    firstError = status;
-                }
-            } else {
-                attached++;
-            }
-        }
-        KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
-        g_BootMode = mode;
-        g_BootProtectedBytes = protectedBytes;
-        g_BootAllowCount = allowCount;
-        for (i = 0; i < DREAMAV_BOOT_MAX_ALLOW_PIDS; i++) {
-            g_BootAllowPids[i] = allowPids[i];
-        }
-        g_BootEnablePid = callerPid;
-        g_BootAttachedDisks = attached;
-        g_BootLastError = (ULONG)(firstError < 0 ? firstError : 0);
-        KeReleaseSpinLock(&g_BootStateLock, oldIrql);
-    }
-    ExReleasePushLockExclusive(&g_BootLifecycleLock);
-    KeLeaveCriticalRegion();
-
+    DreamAVBootDisablePolicy(FALSE);
     DreamAVBootFillStatus(Status);
-    /* Keep the IOCTL successful when at least one disk was attached; the
-     * status structure carries LastError/AttachedDisks for diagnostics. */
-    if (mode != DREAMAV_BOOT_MODE_OFF && Status->AttachedDisks == 0) {
-        return firstError != STATUS_SUCCESS ? firstError : STATUS_DEVICE_NOT_CONNECTED;
-    }
     return STATUS_SUCCESS;
 }
 
@@ -859,28 +1011,10 @@ NTSTATUS DreamAVBootGuardGet(_Out_ PDREAMAV_BOOT_GUARD_STATUS Status)
 
 NTSTATUS DreamAVBootGuardClear(VOID)
 {
-    KIRQL oldIrql;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&g_BootLifecycleLock);
-    DreamAVBootDetachAllLocked();
-    KeAcquireSpinLock(&g_BootStateLock, &oldIrql);
-    g_BootMode = DREAMAV_BOOT_MODE_OFF;
-    g_BootProtectedBytes = DREAMAV_BOOT_DEFAULT_PROTECTED_BYTES;
-    RtlZeroMemory(g_BootAllowPids, sizeof(g_BootAllowPids));
-    g_BootAllowCount = 0;
-    g_BootEnablePid = 0;
-    g_BootLastError = 0;
-    g_BootEventHead = 0;
-    g_BootEventCount = 0;
-    g_BootDropped = 0;
-    g_BootObserved = 0;
-    g_BootBlocked = 0;
-    KeReleaseSpinLock(&g_BootStateLock, oldIrql);
-    ExReleasePushLockExclusive(&g_BootLifecycleLock);
-    KeLeaveCriticalRegion();
+    DreamAVBootDisablePolicy(TRUE);
     return STATUS_SUCCESS;
 }
 

@@ -146,6 +146,10 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
         ]
         script_analyze_direct.restype = ctypes.c_void_p
+    pe_infection_check_direct = getattr(lib, "dreamav_pe_infection_check", None)
+    if pe_infection_check_direct is not None:
+        pe_infection_check_direct.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        pe_infection_check_direct.restype = ctypes.c_void_p
     realtime_scan_path = getattr(lib, "dreamav_realtime_scan_path", None)
     if realtime_scan_path is not None:
         realtime_scan_path.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]
@@ -236,6 +240,13 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
     if pe_info is not None:
         pe_info.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         pe_info.restype = ctypes.c_void_p
+    guardcmd_match_csv = getattr(lib, "dreamav_guardcmd_match_csv", None)
+    if guardcmd_match_csv is not None:
+        guardcmd_match_csv.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        guardcmd_match_csv.restype = ctypes.c_void_p
     lgbm_load_file = getattr(lib, "dreamav_lgbm_load_file", None)
     if lgbm_load_file is not None:
         lgbm_load_file.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -268,6 +279,7 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
         "free_bytes": free_bytes,
         "script_scan": script_scan_direct,
         "script_analyze": script_analyze_direct,
+        "pe_infection_check": pe_infection_check_direct,
         "realtime_scan_path": realtime_scan_path,
         "realtime_scan_handle": realtime_scan_handle,
         "apirules_load_json": apirules_load_direct,
@@ -282,6 +294,7 @@ def _bind(lib: ctypes.CDLL) -> dict[str, Any]:
         "pe_tables_summary": pe_tables_summary,
         "pe_feature_tables": pe_feature_tables,
         "pe_info": pe_info,
+        "guardcmd_match_csv": guardcmd_match_csv,
         "lgbm_load_file": lgbm_load_file,
         "lgbm_info": lgbm_info,
         "lgbm_predict": lgbm_predict,
@@ -779,6 +792,37 @@ def pe_feature_tables_available() -> bool:
     if not _ensure_loaded():
         return False
     return _functions.get("pe_feature_tables") is not None
+
+
+def pe_infection_check(data: bytes | bytearray | memoryview) -> dict[str, Any] | None:
+    """Rust PE 感染静态预检直通 C ABI。
+
+    返回 ``{"action": "clean"}`` 表示可确定无感染特征，调用方可直接结束
+    检查；返回 ``{"action": "fallback", ...}`` 表示存在结构变种或旧式入口/
+    导入/TLS 劫持前置条件，需由 Python 完整复检并生成修复计划。旧版核心
+    缺少该符号、数据为空或调用异常时返回 ``None``，由上层回退 Python。
+    """
+    if not _ensure_loaded():
+        return None
+    direct = _functions.get("pe_infection_check")
+    if direct is None:
+        return None
+    raw = data if isinstance(data, bytes) else bytes(data)
+    try:
+        ptr = direct(raw if raw else b"", len(raw))
+        if not ptr:
+            return None
+        result = _consume_c_json(ptr)
+    except Exception:  # noqa: BLE001 - 直通失败由上层回退 Python
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def pe_infection_check_available() -> bool:
+    """当前加载的 Rust 核心是否提供 PE 感染静态预检直通 C ABI。"""
+    if not _ensure_loaded():
+        return False
+    return _functions.get("pe_infection_check") is not None
 
 
 def pe_info(data: bytes | bytearray | memoryview) -> dict[str, Any] | None:
@@ -1391,6 +1435,66 @@ def guardcmd_available() -> bool:
         return False
     section = data.get("guardcmd") if isinstance(data, dict) else None
     return isinstance(section, dict) and "guardcmd.match" in (section.get("ops") or [])
+
+
+def guardcmd_uses_direct_match() -> bool:
+    """Whether the loaded Rust core exposes the direct command-match C ABI."""
+    if not _ensure_loaded():
+        return False
+    return _functions.get("guardcmd_match_csv") is not None
+
+
+def guardcmd_match_direct(
+    command: str,
+    mode: str | int = "first",
+    disabled: Any = (),
+) -> list[int] | None:
+    """Match a command line through the direct guardcmd C ABI.
+
+    Returns matched rule indexes (``[]`` when no rule matched), or ``None`` if
+    the symbol is unavailable / the call failed so the caller can fall back to
+    the JSON ``guardcmd.match`` path.  No JSON envelope or response object is
+    built on this hot path.
+    """
+    if not _ensure_loaded():
+        return None
+    direct = _functions.get("guardcmd_match_csv")
+    if direct is None:
+        return None
+    if isinstance(mode, int):
+        mode_id = mode
+    else:
+        mode_id = {"first": 0, "sensitive_first": 1, "all": 2}.get(str(mode), -1)
+    if mode_id not in (0, 1, 2):
+        return None
+    command_bytes = str(command or "").encode("utf-8")
+    disabled_bytes = (
+        "\n".join(str(item) for item in disabled if item).encode("utf-8")
+        if disabled else b""
+    )
+    command_ref = ctypes.c_char_p(command_bytes)
+    disabled_ref = ctypes.c_char_p(disabled_bytes)
+    ptr = direct(
+        ctypes.cast(command_ref, ctypes.c_void_p),
+        len(command_bytes),
+        mode_id,
+        ctypes.cast(disabled_ref, ctypes.c_void_p),
+        len(disabled_bytes),
+    )
+    if not ptr:
+        return None
+    try:
+        raw = ctypes.string_at(ptr).decode("ascii", "strict")
+    except UnicodeDecodeError:
+        return None
+    finally:
+        _functions["free"](ptr)
+    if not raw:
+        return []
+    try:
+        return [int(part) for part in raw.split(",")]
+    except ValueError:
+        return None
 
 
 def behaviorgraph_available() -> bool:

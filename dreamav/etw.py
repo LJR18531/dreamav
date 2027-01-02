@@ -1,8 +1,7 @@
 """Small ETW trace backend using logman/tracerpt.
 
-This is a real ETW capture path, but it is *file-based*, not a live PPL ETW-TI
-consumer. The secure `Microsoft-Windows-Threat-Intelligence` provider may still
-deny logman access even with test signing; that error is returned honestly.
+This is a file-based capture path for ordinary ETW providers. An installed
+ETW-TI provider is not evidence of permission to subscribe to it.
 """
 
 from __future__ import annotations
@@ -77,16 +76,13 @@ def probe() -> dict[str, Any]:
         sidecar["error"] = f"{type(exc).__name__}: {exc}"
     return {"ok": True, "admin": _is_admin(), "test_signing": _test_signing(),
             "providers": checks, "backend": "logman/tracerpt", "sidecar": sidecar,
-            "note": "ETW-TI 是受保护提供程序；logman/tracerpt 路径仍会被拒绝。"
-                    "实验性实时路径由自保护 sidecar（--provider etw-ti --self-ppl）"
-                    "提供，需要 DreamAVKernel 已加载。"}
+            "note": "检测到 ETW-TI 提供程序不代表可以订阅。ETW-TI 采集已停用。"}
 
 
 def capabilities() -> dict[str, Any]:
     """诚实的能力矩阵：文件式普通 ETW 可用；官方 ETW-TI 授权不可得。
 
-    ``etw_ti`` 表示“官方/受信任的 ETW-TI 访问”，仍为 False；``etw_ti_experimental``
-    表示自保护 sidecar 是否就绪（真正能否订阅还取决于 DreamAVKernel 是否加载）。
+    受保护提供程序不可用，普通进程监控 sidecar 的存在不代表有 TI 访问权限。
     """
     try:
         from . import etw_sidecar
@@ -97,13 +93,12 @@ def capabilities() -> dict[str, Any]:
     return {
         "etw_file": True,
         "etw_ti": False,
-        "etw_ti_experimental": live,
+        "etw_ti_experimental": False,
         "etw_live_kernel_process": live,
         "backend": "logman/tracerpt",
         "live_backend": "rust-sidecar" if live else "",
         "reason": ("ETW-TI 是 PPL/Microsoft 受保护 provider；testsigning 不会授予官方访问权限。"
-                   "本仓库的 PPL-like 自保护 + sidecar 可实验性订阅，但需要 DreamAVKernel，"
-                   "且任何内核驱动都能撤销该 patch。"),
+                   "旧版 PPL-like 采集路径已停用。"),
         "providers": sorted(PROVIDERS),
     }
 
@@ -138,6 +133,10 @@ class TraceSession:
         item = PROVIDERS.get(key)
         if item is None:
             return {"ok": False, "error": "未知 ETW provider"}
+        # Reject even legacy calls that omit the provider. Never silently
+        # substitute a different trace, request elevation or create a file.
+        if key == "etw-ti":
+            return {"ok": False, "error": "ETW-TI 采集已停用"}
         if not _is_admin():
             return {"ok": False, "error": "ETW 捕获需要管理员权限"}
         with self._lock:

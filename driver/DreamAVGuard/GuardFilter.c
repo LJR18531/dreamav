@@ -133,6 +133,14 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI PreOperation(PFLT_CALLBACK_DATA Data,
     case IRP_MJ_SET_INFORMATION:
         if (!FLT_IS_IRP_OPERATION(Data) || io->Parameters.SetFileInformation.InfoBuffer == NULL) return FLT_PREOP_SUCCESS_NO_CALLBACK;
         switch (io->Parameters.SetFileInformation.FileInformationClass) {
+        /* Handle-local I/O settings are not writes to the protected file. */
+        case FilePositionInformation:
+        case FileModeInformation:
+        case FileCompletionInformation:
+        case FileReplaceCompletionInformation:
+        case FileIoCompletionNotificationInformation:
+        case FileIoPriorityHintInformation:
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
         case FileRenameInformation:
         case FileRenameInformationEx:
         case FileLinkInformation:
@@ -145,10 +153,20 @@ static FLT_PREOP_CALLBACK_STATUS FLTAPI PreOperation(PFLT_CALLBACK_DATA Data,
             ancestors = TRUE;
             break;
         }
-        case FileDispositionInformation:
-        case FileDispositionInformationEx:
+        case FileDispositionInformation: {
+            PFILE_DISPOSITION_INFORMATION disposition = io->Parameters.SetFileInformation.InfoBuffer;
+            if (io->Parameters.SetFileInformation.Length < sizeof(*disposition) || !disposition->DeleteFile)
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
             ancestors = TRUE;
             break;
+        }
+        case FileDispositionInformationEx: {
+            PFILE_DISPOSITION_INFORMATION_EX disposition = io->Parameters.SetFileInformation.InfoBuffer;
+            if (io->Parameters.SetFileInformation.Length < sizeof(*disposition) ||
+                !FlagOn(disposition->Flags, FILE_DISPOSITION_DELETE)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            ancestors = TRUE;
+            break;
+        }
         default:
             break;
         }
@@ -260,8 +278,9 @@ static BOOLEAN ParsePath(PWCHAR Buffer, ULONG Chars, PUNICODE_STRING Path)
 
 static LONG MessageExceptionFilter(NTSTATUS Code)
 {
-    return Code == STATUS_ACCESS_VIOLATION || Code == STATUS_IN_PAGE_ERROR ||
-           Code == STATUS_DATATYPE_MISALIGNMENT ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+    return (Code == STATUS_ACCESS_VIOLATION || Code == STATUS_IN_PAGE_ERROR ||
+            Code == STATUS_GUARD_PAGE_VIOLATION || Code == STATUS_DATATYPE_MISALIGNMENT)
+        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
 static NTSTATUS FLTAPI Message(PVOID Cookie, PVOID Input, ULONG InputBytes,

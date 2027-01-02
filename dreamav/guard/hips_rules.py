@@ -991,9 +991,9 @@ _CREDENTIAL_PACK: dict[str, Any] = {
             "关闭或排除 Defender 防护",
             "Set-MpPreference 关闭实时/行为/脚本/IOAV 防护或添加排除项，Add-MpPreference 写入排除配置。",
             processes=["*powershell.exe", "*pwsh.exe", "*cmd.exe"],
-            pattern=(r"(?i)(?:set-mppreference\b.{0,140}-(?:disable(?:realtimemonitoring|"
-                     r"behaviormonitoring|ioavprotection|scriptscanning)|exclusion(?:path|process|extension))\b|"
-                     r"add-mppreference\b.{0,140}-exclusion)"),
+            pattern=(r"(?i)(?:set-mppreference\b[^;|\n]{0,140}-disable(?:realtimemonitoring|"
+                     r"behaviormonitoring|ioavprotection|scriptscanning)(?:\s+|:\s*)[\"']?(?:\$?true|1)\b|"
+                     r"(?:set|add)-mppreference\b[^;|\n]{0,140}-exclusion(?:path|process|extension)\b)"),
             folder="HIPS/凭据与完整性", tags=["hips", "integrity", "defender"],
             severity="critical", actions=_OBSERVE_NOTIFY_ASK,
             positives=[_proc_event(r"powershell.exe -Command \"Set-MpPreference -DisableRealtimeMonitoring $true\"",
@@ -1006,9 +1006,9 @@ _CREDENTIAL_PACK: dict[str, Any] = {
             "停止 Defender 服务或改其注册表",
             "sc/net 停止 windefend 服务，或 reg add/delete 修改 Windows Defender 注册表键。",
             processes=["*cmd.exe", "*sc.exe", "*net.exe", "*reg.exe", * _PS_PROCESSES],
-            pattern=(r"(?i)(?:sc(?:\.exe)?\s+(?:stop|config)\b.{0,80}\bwindefend\b|"
-                     r"net(?:\.exe)?\s+stop\s+windefend\b|"
-                     r"reg(?:\.exe)?\s+(?:add|delete)\b.{0,120}\\windows defender\b)"),
+            pattern=(r'''(?i)(?:\b(?:sc|net)(?:\.exe)?["']?\s+stop\s+["']?windefend\b|'''
+                     r'''\bsc(?:\.exe)?["']?\s+config\s+["']?windefend\b[^;|\n]{0,100}\bstart=\s*["']?disabled\b|'''
+                     r'''\breg(?:\.exe)?["']?\s+(?:add|delete)\b.{0,120}\\windows defender\b)'''),
             folder="HIPS/凭据与完整性", tags=["hips", "integrity", "defender"],
             severity="high", actions=_OBSERVE_NOTIFY_ASK,
             positives=[_proc_event(r"sc.exe stop windefend", r"C:\Windows\System32\sc.exe")],

@@ -133,7 +133,7 @@ $info = [ordered]@{
     limits = @(
         'Uses documented kernel callbacks (ObRegisterCallbacks, CmRegisterCallbackEx, PsSetCreateProcessNotifyRoutineEx); no SSDT/ntoskrnl patching',
         'No built-in rules; partner loader must upload rules via IOCTL',
-        'Fixed in-memory rule table (256 rules; 224 system tenant slots + 32 partner tenant slots) and bounded event ring (128 events)',
+        'Fixed in-memory rule table (512 rules; 480 rules per tenant with 32 reserved slots) and bounded event ring (128 events, 64 per tenant)',
         'Requires test signing or a production-signed package to load'
     )
 }

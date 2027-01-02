@@ -147,6 +147,7 @@ hiddenimports = [
     "dreamav.scan.modern",
     "dreamav.scan.fpguard",
     "dreamav.scan.scripts",
+    "dreamav.scan.script_intent",
     "dreamav.scan.openset",
     "dreamav.scan.neighbors",
     "dreamav.scan.heuristics",

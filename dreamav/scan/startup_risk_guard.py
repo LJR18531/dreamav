@@ -212,6 +212,37 @@ def _extract_script_args(arguments: str) -> list[str]:
     return result
 
 
+def _script_arg_content_clean(args: list[str]) -> bool:
+    """启动项通过脚本宿主启动用户目录脚本时，用静态脚本链复核内容是否可疑。
+
+    仅当每个用户可写脚本参数都存在、脚本链判定适用且分数低于可疑阈值时返回
+    True；文件不存在、读取失败或脚本本身可疑时一律返回 False（保持原告警）。
+    """
+    checked = 0
+    for arg in args:
+        if not _is_user_writable_path(arg):
+            continue
+        checked += 1
+        try:
+            if not os.path.isfile(arg):
+                return False
+            from . import scripts as scripts_mod
+
+            result = scripts_mod.analyze_file(arg)
+            if not getattr(result, "applicable", False):
+                return False
+            if float(getattr(result, "score", 1.0) or 0.0) >= scripts_mod.SUSPICIOUS_THRESHOLD:
+                return False
+            intent = getattr(result, "intent", None)
+            if isinstance(intent, dict) and str(intent.get("verdict") or "").lower() in (
+                "suspicious", "malicious",
+            ):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+    return checked > 0
+
+
 def analyze_startup_record(record: dict[str, Any]) -> dict[str, Any]:
     """分析一条注册表 Run/RunOnce 或启动目录项；不访问系统（存在性可用 exists 覆盖）。"""
     if not isinstance(record, dict):
@@ -319,8 +350,12 @@ def analyze_startup_record(record: dict[str, Any]) -> dict[str, Any]:
             add("critical" if is_host else "high", "suspicious_startup_remote_script",
                 f"启动项通过脚本宿主/命令解释器执行远程内容：{value[:160]}")
         elif hidden or script_arg_user_writable:
-            add("high", "suspicious_startup_script_host",
-                f"启动项通过脚本宿主/命令解释器运行隐藏命令或用户可写脚本：{value[:160]}")
+            if (not hidden) and script_arg_user_writable and _script_arg_content_clean(script_args):
+                add("medium", "startup_script_host",
+                    f"启动项通过脚本宿主运行用户可写位置脚本，但脚本内容静态分析未发现可疑行为（仅提示）：{value[:160]}")
+            else:
+                add("high", "suspicious_startup_script_host",
+                    f"启动项通过脚本宿主/命令解释器运行隐藏命令或用户可写脚本：{value[:160]}")
         else:
             add("medium", "startup_script_host",
                 f"启动项使用脚本宿主/命令解释器，请确认脚本来源与必要性：{value[:160]}")

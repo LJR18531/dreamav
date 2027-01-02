@@ -77,6 +77,7 @@ pub fn info_json() -> Value {
         "engine": "rust",
         "schema": 1,
         "ops": ["guardcmd.info", "guardcmd.load", "guardcmd.match"],
+        "c_abi": ["dreamav_guardcmd_match_csv"],
         "case_insensitive": true,
         "dot_matches_new_line": true,
         "status": loaded,
@@ -160,6 +161,35 @@ fn load(req: &Value) -> Result<Value, String> {
     Ok(summary)
 }
 
+fn collect_matches<'a>(
+    engine: &'a Engine,
+    command: &str,
+    mode: &str,
+    disabled: &HashSet<&str>,
+) -> Vec<&'a CompiledRule> {
+    let mut matches = Vec::new();
+    if command.is_empty() {
+        return matches;
+    }
+    let batch = mode == "all";
+    let sensitive_only = mode == "sensitive_first";
+    for rule in &engine.compiled {
+        if rule.id.is_empty() || disabled.contains(rule.id.as_str()) {
+            continue;
+        }
+        if sensitive_only && !rule.sensitive {
+            continue;
+        }
+        if rule.regex.is_match(command) {
+            matches.push(rule);
+            if !batch {
+                break;
+            }
+        }
+    }
+    matches
+}
+
 fn match_request(req: &Value) -> Result<Value, String> {
     let command = match req.get("command") {
         Some(Value::String(text)) => text.as_str(),
@@ -183,29 +213,56 @@ fn match_request(req: &Value) -> Result<Value, String> {
     let engine = guard
         .as_ref()
         .ok_or_else(|| "命令行规则尚未加载（请先调用 guardcmd.load）".to_string())?;
-    let mut matches: Vec<Value> = Vec::new();
-    if !command.is_empty() {
-        for rule in &engine.compiled {
-            if rule.id.is_empty() || disabled.contains(rule.id.as_str()) {
-                continue;
-            }
-            if mode == "sensitive_first" && !rule.sensitive {
-                continue;
-            }
-            if rule.regex.is_match(command) {
-                matches.push(json!({"index": rule.index, "id": rule.id}));
-                if mode != "all" {
-                    break;
-                }
-            }
-        }
-    }
+    let matches: Vec<Value> = collect_matches(engine, command, mode, &disabled)
+        .into_iter()
+        .map(|rule| json!({"index": rule.index, "id": rule.id}))
+        .collect();
     Ok(json!({
         "mode": mode,
         "rule_count": engine.rule_count,
         "supported": engine.compiled.len(),
         "matches": matches,
     }))
+}
+
+/// Direct C-ABI match used by the process-start hot path.
+///
+/// `mode_id`: 0 = first, 1 = sensitive_first, 2 = all.  `disabled` contains
+/// rule ids separated by `\n` (empty slice when none are disabled).  Returns
+/// the matched rule indexes as a compact comma-separated string, leaving JSON
+/// serialization out of the per-event path.  Engine-not-loaded and invalid
+/// input return an error so the Python caller can fall back to `guardcmd.match`.
+pub fn match_direct_csv(
+    command: &str,
+    mode_id: u32,
+    disabled: &[&str],
+) -> Result<String, String> {
+    let mode = match mode_id {
+        0 => "first",
+        1 => "sensitive_first",
+        2 => "all",
+        other => return Err(format!("未知的 guardcmd.match 模式编号：{other}")),
+    };
+    let guard = engine_slot()
+        .lock()
+        .map_err(|_| "命令行规则引擎锁不可用".to_string())?;
+    let engine = guard
+        .as_ref()
+        .ok_or_else(|| "命令行规则尚未加载（请先调用 guardcmd.load）".to_string())?;
+    let disabled: HashSet<&str> = disabled
+        .iter()
+        .copied()
+        .filter(|rid| !rid.is_empty())
+        .collect();
+    let matches = collect_matches(engine, command, mode, &disabled);
+    let mut out = String::new();
+    for (position, rule) in matches.iter().enumerate() {
+        if position > 0 {
+            out.push(',');
+        }
+        out.push_str(&rule.index.to_string());
+    }
+    Ok(out)
 }
 
 pub fn dispatch(op: &str, req: &Value) -> Result<Value, String> {
@@ -293,5 +350,18 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(multiline["matches"][0]["id"], "cmd.a");
+    }
+
+    #[test]
+    fn direct_csv_matches_json_modes_and_disabled() {
+        let _ = load(&json!({"rules": sample_rules()})).unwrap();
+        let command = "vssadmin delete shadows /all FORMAT C:";
+        assert_eq!(match_direct_csv(command, 2, &[]).unwrap(), "2,3");
+        assert_eq!(match_direct_csv(command, 0, &[]).unwrap(), "2");
+        assert_eq!(match_direct_csv(command, 1, &[]).unwrap(), "2");
+        assert_eq!(match_direct_csv(command, 1, &["cmd.c"]).unwrap(), "3");
+        assert_eq!(match_direct_csv("", 2, &[]).unwrap(), "");
+        assert_eq!(match_direct_csv("benign text", 0, &[]).unwrap(), "");
+        assert!(match_direct_csv(command, 9, &[]).is_err());
     }
 }

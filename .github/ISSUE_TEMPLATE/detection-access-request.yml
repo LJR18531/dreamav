@@ -1,0 +1,75 @@
+name: 重要检测内容获取申请
+description: 申请获取未随 DreamAV 仓库公开的检测规则、模型权重、评测数据或内部检测策略
+title: "[检测内容申请] "
+labels:
+  - detection-access
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢关注 DreamAV。请先阅读仓库根目录的 [README](https://github.com/LJR18531/dreamav/blob/main/README.md) 中的「重要检测内容获取」与 [LICENSE](https://github.com/LJR18531/dreamav/blob/main/LICENSE)。
+
+        **说明**：部分重要检测内容（部分高价值规则库、模型权重、训练/评测数据、内部检测策略等）不随仓库开源。仅提交 Issue 或收到自动回复不视为已获授权；是否提供、提供范围与条件以维护者书面回复为准。
+
+        **请勿在公开 Issue 中填写**真实恶意样本、可直接利用的漏洞细节、API token、证书私钥、本机敏感配置或未公开的商业秘密。如内容敏感，可只说明申请意向，维护者会通过 GitHub Issue 回复或 GitHub 私信联系。
+
+        联系方式：GitHub [@LJR18531](https://github.com/LJR18531)
+  - type: input
+    id: applicant
+    attributes:
+      label: 申请人 / 主体
+      description: 个人姓名或 GitHub 用户名、组织/团队名称
+      placeholder: 例如：@your-name / 某某安全研究团队
+    validations:
+      required: true
+  - type: input
+    id: contact
+    attributes:
+      label: 联系方式（GitHub 用户名 / 其他公开方式）
+      description: 请优先填写 GitHub 用户名；无需填写邮箱
+      placeholder: 例如：@your-name
+    validations:
+      required: true
+  - type: textarea
+    id: requested
+    attributes:
+      label: 希望获取的检测内容
+      description: 请写明相关模块、规则类型或文档名称；不确定具体名称时描述目标检测场景即可
+      placeholder: 例如：某类家族规则库 / 主动防御规则包 / 模型权重 / 评测数据集 / 其他检测策略
+    validations:
+      required: true
+  - type: textarea
+    id: purpose
+    attributes:
+      label: 使用目的与场景
+      description: 用于学习研究、产品集成、评测对比还是合作项目？是否涉及商业用途？
+      placeholder: 请尽量具体说明用途、使用范围与预期成果
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 使用环境与范围
+      description: 如本地隔离研究环境、企业内网、商业产品集成等
+      placeholder: 例如：隔离测试机 / 企业内网 / 商业产品
+    validations:
+      required: true
+  - type: input
+    id: organization
+    attributes:
+      label: 所属组织（可选）
+      description: 学校、研究机构或公司名称；个人申请可不填
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他说明（可选）
+      description: 期望的获取方式、保密要求、期限或其他需要维护者了解的信息
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我已阅读 README 与 LICENSE，理解本仓库为源码可见的私有许可项目，提交申请不保证获得授权，且不得公开传播未获授权的检测内容或提供给 Anthropic Claude 使用。
+          required: true
+        - label: 我确认本 Issue 中不包含真实恶意样本、漏洞利用细节、密钥、Token 或本机敏感配置。
+          required: true

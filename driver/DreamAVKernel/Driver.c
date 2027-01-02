@@ -7,12 +7,33 @@
 DRIVER_INITIALIZE DriverEntry;
 static DRIVER_UNLOAD DreamAVUnload;
 _Dispatch_type_(IRP_MJ_CREATE)
-_Dispatch_type_(IRP_MJ_CLEANUP)
+_Dispatch_type_(IRP_MJ_CREATE_NAMED_PIPE)
 _Dispatch_type_(IRP_MJ_CLOSE)
 _Dispatch_type_(IRP_MJ_READ)
 _Dispatch_type_(IRP_MJ_WRITE)
+_Dispatch_type_(IRP_MJ_QUERY_INFORMATION)
+_Dispatch_type_(IRP_MJ_SET_INFORMATION)
+_Dispatch_type_(IRP_MJ_QUERY_EA)
+_Dispatch_type_(IRP_MJ_SET_EA)
 _Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)
+_Dispatch_type_(IRP_MJ_QUERY_VOLUME_INFORMATION)
+_Dispatch_type_(IRP_MJ_SET_VOLUME_INFORMATION)
+_Dispatch_type_(IRP_MJ_DIRECTORY_CONTROL)
+_Dispatch_type_(IRP_MJ_FILE_SYSTEM_CONTROL)
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
+_Dispatch_type_(IRP_MJ_INTERNAL_DEVICE_CONTROL)
+_Dispatch_type_(IRP_MJ_SHUTDOWN)
+_Dispatch_type_(IRP_MJ_LOCK_CONTROL)
+_Dispatch_type_(IRP_MJ_CLEANUP)
+_Dispatch_type_(IRP_MJ_CREATE_MAILSLOT)
+_Dispatch_type_(IRP_MJ_QUERY_SECURITY)
+_Dispatch_type_(IRP_MJ_SET_SECURITY)
+_Dispatch_type_(IRP_MJ_POWER)
+_Dispatch_type_(IRP_MJ_SYSTEM_CONTROL)
+_Dispatch_type_(IRP_MJ_DEVICE_CHANGE)
+_Dispatch_type_(IRP_MJ_QUERY_QUOTA)
+_Dispatch_type_(IRP_MJ_SET_QUOTA)
+_Dispatch_type_(IRP_MJ_PNP)
 static DRIVER_DISPATCH DreamAVDispatch;
 static NTSTATUS DreamAVDeviceControl(_Inout_ PIRP Irp);
 
@@ -1308,16 +1329,19 @@ VOID DreamAVGetCurrentProcessPath(_Out_writes_(Cch) PWCHAR Buffer, _In_ ULONG Cc
         return;
     }
     Buffer[0] = L'\0';
-    if (NT_SUCCESS(SeLocateProcessImageName(PsGetCurrentProcess(), &name)) &&
-        name != NULL && name->Buffer != NULL) {
+    if (!NT_SUCCESS(SeLocateProcessImageName(PsGetCurrentProcess(), &name)) ||
+        name == NULL) {
+        return;
+    }
+    if (name->Buffer != NULL) {
         chars = name->Length / sizeof(WCHAR);
         if (chars >= Cch) {
             chars = Cch - 1;
         }
         RtlCopyMemory(Buffer, name->Buffer, chars * sizeof(WCHAR));
         Buffer[chars] = L'\0';
-        ExFreePool(name);
     }
+    ExFreePool(name);
 }
 
 static NTSTATUS DreamAVValidatePathInput(_In_ PDREAMAV_PATH_INPUT Input, _In_ ULONG InputLength,
@@ -1435,7 +1459,6 @@ static BOOLEAN DreamAVKernelSelfGuardedControl(_In_ ULONG Code)
     case DREAMAV_IOCTL_TERMINATE_PROCESS:
     case DREAMAV_IOCTL_TERMINATE_THREAD:
     case DREAMAV_IOCTL_SET_MEMORY_GUARD:
-    case DREAMAV_IOCTL_SHRED_FILE:
     case DREAMAV_IOCTL_SET_DRIVER_POLICY:
     case DREAMAV_IOCTL_SET_DRIVER_HASHES:
     case DREAMAV_IOCTL_BEGIN_DRIVER_HASHES:
@@ -2016,17 +2039,8 @@ static NTSTATUS DreamAVDeviceControl(_Inout_ PIRP Irp)
         break;
 
     case DREAMAV_IOCTL_SHRED_FILE:
-        if (input == NULL || inputLength < sizeof(DREAMAV_SHRED_INPUT) ||
-            output == NULL || outputLength < sizeof(DREAMAV_SHRED_OUTPUT)) {
-            status = STATUS_BUFFER_TOO_SMALL;
-        } else {
-            status = DreamAVShredFile(
-                (const DREAMAV_SHRED_INPUT *)input,
-                (PDREAMAV_SHRED_OUTPUT)output);
-            if (NT_SUCCESS(status)) {
-                information = sizeof(DREAMAV_SHRED_OUTPUT);
-            }
-        }
+        /* Do not pass aliased METHOD_BUFFERED input/output to legacy code. */
+        status = STATUS_NOT_SUPPORTED;
         break;
 
     default:
@@ -2100,14 +2114,13 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     DreamAVHandleAuditInitialize();
     DreamAVBootGuardInitialize(DriverObject);
 
-    /* Leave unsupported IRPs on the I/O manager's invalid-request handler. */
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_READ] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_WRITE] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = DreamAVDispatch;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DreamAVDispatch;
+    /* Route every storage major; the control object still has an allowlist. */
+    {
+        ULONG major;
+        for (major = 0; major <= IRP_MJ_MAXIMUM_FUNCTION; ++major) {
+            DriverObject->MajorFunction[major] = DreamAVDispatch;
+        }
+    }
     DriverObject->DriverUnload = DreamAVUnload;
     DreamAVKernelSelfProtectionInitialize();
     DreamAVProcessPplInitialize();

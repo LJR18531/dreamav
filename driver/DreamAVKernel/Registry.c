@@ -11,6 +11,7 @@
  * 会让驱动在更早的 Win10（1507~1909）上因缺导入而无法加载。 */
 #pragma warning(disable: 4996)
 
+static EX_CALLBACK_FUNCTION DreamAVRegistryCallback;
 static UNICODE_STRING g_Altitude;
 
 static VOID DreamAVInitUnicodeFromBuffer(_Out_ PUNICODE_STRING Destination,
@@ -112,8 +113,8 @@ static BOOLEAN DreamAVValueIsImagePath(_In_opt_ PCUNICODE_STRING ValueName)
     return RtlEqualUnicodeString(ValueName, &expected, TRUE);
 }
 
-NTSTATUS DreamAVRegistryCallback(_In_ PVOID CallbackContext, _In_ PVOID Argument1,
-                                 _In_ PVOID Argument2)
+_Use_decl_annotations_
+static NTSTATUS DreamAVRegistryCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2)
 {
     REG_NOTIFY_CLASS notifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)Argument1;
     PCUNICODE_STRING keyName = NULL;
@@ -283,4 +284,3 @@ VOID DreamAVRegistryShutdown(VOID)
         g_CmRegistered = FALSE;
     }
 }
-

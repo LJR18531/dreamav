@@ -3511,6 +3511,10 @@ class ScanEngine:
             and not self._modern_deterministic_evidence(modern_info)
             and not self._is_suspicious_path(label)
             and not (
+                bool(self.config.get("receptor.raise_verdict", False))
+                and float(engines.get("receptor") or 0.0) >= 0.6
+            )
+            and not (
                 isinstance(cobra_info, dict)
                 and str(cobra_info.get("native_verdict") or "clean").lower()
                 in ("suspicious", "malicious")
@@ -3798,6 +3802,20 @@ class ScanEngine:
                 # 让报告能看出「这一条是行为链证据判的」而不是静态模型判的。
                 if hvm_detection:
                     detection = hvm_detection
+                # 意图链判定：用 Intent@muyuer 品牌检测名，标注「语义行为链证据判的」。
+                # 只在脚本链本身主导判定（primary == motif）时署名，避免覆盖
+                # YARA/模型/行为沙盒的既有检测名。
+                _intent_si = script_info.get("intent") if isinstance(script_info, dict) else None
+                if (
+                    primary == "motif"
+                    and isinstance(_intent_si, dict)
+                    and str(_intent_si.get("verdict") or "clean") != "clean"
+                ):
+                    _intent_fams = [
+                        str(f) for f in (_intent_si.get("families") or [])[:3] if f
+                    ] or ["Generic"]
+                    _intent_name = "Intent@muyuer:Trojan." + ".".join(_intent_fams)
+                    detection = f"{detection} ({_intent_name})" if str(detection).startswith("Motif:") else _intent_name
             except Exception:
                 detection = ""
 

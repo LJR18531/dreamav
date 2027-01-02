@@ -16,6 +16,9 @@ SENSITIVE_CASES = {
     "cmd.bootsect_write": r"bootsect.exe /nt60 SYS /mbr",
     "cmd.format_drive": r"format C: /q /y",
     "cmd.diskpart_script": r"diskpart /s C:\Temp\wipe.txt",
+    "cmd.diskpart_inline_wipe": r'cmd /c "echo select disk 0 && echo clean | diskpart"',
+    "cmd.bootrec_repair": r"bootrec /fixmbr",
+    "cmd.bcdboot_rewrite": r"bcdboot C:\Windows /s S: /f UEFI",
     "cmd.disk_wipe_powershell": (
         r'powershell -c "Clear-Disk -Number 1 -RemoveData -Confirm:$false"'),
     "cmd.raw_disk_write": (
@@ -23,6 +26,7 @@ SENSITIVE_CASES = {
     "cmd.physicaldrive_open": (
         r"powershell -c [IO.File]::Open('\\.\PhysicalDrive0','Open','Write')"),
     "cmd.mountvol_delete": r"mountvol D: /D",
+    "cmd.mountvol_mount_efi": r"mountvol X: /S",
     "cmd.volume_dismount": r"Dismount-Volume -DriveLetter D",
     "cmd.net_user_password": r"net user alice P@ssw0rd",
     "cmd.net_accounts_policy": r"net accounts /minpwlen:12",
@@ -60,7 +64,8 @@ def test_sensitive_rule_ids_exist_and_all_match() -> None:
 
 def test_sensitive_rules_have_benign_controls() -> None:
     for command in (
-        r"bootsect /?", r"Get-Volume", r"net user alice", r"net user alice /active:yes",
+        r"bootsect /?", r"bootrec /?", r"bcdboot /?", r"diskpart", r"Get-Volume",
+        r"net user alice", r"net user alice /active:yes",
         r"vssadmin list shadows", r"format --help", r"mountvol /?", r"net accounts",
         r"Get-Partition -DriveLetter D",
         r"manage-bde -status C:", r"manage-bde -protectors -get C:",

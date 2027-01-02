@@ -351,3 +351,58 @@ def test_velocity_event_audit_and_scenario_integration() -> None:
     assert correlator.observe_signal(
         "file", "malicious", path=r"C:\Temp\evil.exe", detail="AMSI 命中") is True
     assert hits[-1].rule_id == "scenario.network_c2_chain"
+
+    blocked_http = WfpEventTracker.format_audit({
+        "action": "BLOCK", "direction": "outbound", "http_exploit": True,
+        "http_exploit_rule": "CVE-test", "url_filter": True,
+        "url_kind": "http_exploit", "url_domain": "CVE-test",
+        "app_id": "CVE-test", "protocol": "TCP", "rule_id": 17,
+        "remote_address": "203.0.113.10", "remote_port": 80,
+    })
+    permitted_http = WfpEventTracker.format_audit({
+        "action": "PERMIT", "direction": "outbound", "http_exploit": True,
+        "http_exploit_rule": "CVE-test", "url_filter": True,
+        "url_kind": "http_exploit", "url_domain": "CVE-test",
+        "app_id": "CVE-test", "protocol": "TCP", "rule_id": 17,
+        "remote_address": "203.0.113.10", "remote_port": 80,
+    })
+    assert blocked_http["signal"] == "network.wfp_http_exploit_blocked"
+    assert permitted_http["signal"] == "network.wfp_observed"
+    assert permitted_http["action"] == "wfp_observed"
+    assert permitted_http["verdict"] == "info"
+    assert permitted_http["extra"]["http_exploit_rule"] == "CVE-test"
+    assert permitted_http["extra"]["http_exploit_blocked"] is False
+    assert permitted_http["path"] == ""
+    unknown_http = WfpEventTracker.format_audit({
+        "action": "UNKNOWN", "direction": "outbound", "http_exploit": True,
+        "http_exploit_rule": "CVE-test", "url_filter": True,
+        "url_kind": "http_exploit", "url_domain": "CVE-test", "app_id": "CVE-test",
+    })
+    assert unknown_http["signal"] == "network.wfp_observed"
+    assert unknown_http["verdict"] == "info"
+    assert unknown_http["extra"]["http_exploit"] is True
+    assert unknown_http["extra"]["http_exploit_blocked"] is False
+    assert unknown_http["extra"]["enforced"] is False
+    evicted_unknown_http = WfpEventTracker.format_audit({
+        "action": "UNKNOWN", "direction": "outbound", "http_exploit": True,
+        "http_exploit_rule": "CVE-test", "flow_evicted": True,
+        "url_filter": True, "url_kind": "http_exploit", "url_domain": "CVE-test",
+    })
+    assert evicted_unknown_http["signal"] == "network.wfp_observed"
+    assert evicted_unknown_http["extra"]["enforced"] is False
+
+    hits = []
+    correlator = BehaviorCorrelator(hits.append)
+    assert correlator.observe_signal(
+        "network", blocked_http["signal"], **blocked_http["signal_payload"]) is False
+    assert correlator.observe_signal(
+        "file", "malicious", path=r"C:\Temp\http-drop.exe") is True
+    assert hits[-1].rule_id == "scenario.network_c2_chain"
+
+    hits = []
+    correlator = BehaviorCorrelator(hits.append)
+    assert correlator.observe_signal(
+        "network", permitted_http["signal"], **permitted_http["signal_payload"]) is False
+    assert correlator.observe_signal(
+        "file", "malicious", path=r"C:\Temp\http-drop.exe") is False
+    assert not hits

@@ -99,17 +99,17 @@ _FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "event.severity": ("severity",),
     "process.path": ("process_path", "image", "exe"),
     "process.name": ("process_name", "name", "proc"),
-    "process.cmdline": ("cmdline", "commandline", "process_commandline", "command"),
+    "process.cmdline": ("cmdline", "command_line", "commandline", "process_commandline", "command"),
     "process.parent": ("parent", "parent_name", "parent_path", "ppid"),
     "process.signer": ("signer", "process_signer"),
-    "process.sha256": ("sha256", "process_sha256", "file_sha256"),
-    "file.sha256": ("sha256", "file_sha256", "target_sha256"),
+    "process.sha256": ("process_sha256",),
+    "file.sha256": ("file_sha256", "target_sha256", "sha256"),
     "process.description": ("description", "file_description", "process_description"),
     "process.reputation": ("reputation", "process_reputation"),
     "target.path": ("target", "target_path", "file_path"),
     "file.name": ("file_name",),
     "file.ext": ("file_ext", "extension"),
-    "registry.key": ("registry_key", "key"),
+    "registry.key": ("registry_key", "registry_path", "key"),
     "registry.value": ("registry_value", "value_name"),
     "network.host": ("remote_ip", "remote_host", "network_host", "host", "ip", "address",
                      "remote_address"),
@@ -124,7 +124,7 @@ KNOWN_FIELDS: frozenset[str] = frozenset({
     *_FIELD_ALIASES.keys(),
     "kind", "action", "path", "verdict", "score", "detail", "severity", "rule",
     "pid", "ppid", "process_id", "process_uid", "process_path", "process_name",
-    "process_commandline", "cmdline", "commandline", "signer", "reputation",
+    "process_commandline", "cmdline", "command_line", "commandline", "registry_path", "signer", "reputation",
     "target", "remote_ip", "port", "protocol", "driver_path", "memory_protection",
     "snapshot_hash", "rule_id", "rule_name", "matched_rules", "actions",
     "entry.command", "entry.key", "entry.name", "entry.kind",
@@ -186,20 +186,8 @@ def resolve_field(event: dict[str, Any], field_name: str) -> Any:
         return None
     if name in event and not isinstance(event.get(name), dict):
         return event.get(name)
-    if name in ("process.sha256", "file.sha256"):
-        for key in _FIELD_ALIASES[name]:
-            if event.get(key) not in (None, ""):
-                return event.get(key)
-        cur: Any = event
-        for part in name.split("."):
-            if isinstance(cur, dict) and part in cur:
-                cur = cur[part]
-            else:
-                cur = None
-                break
-        return cur if cur is not None else ""
-    # 嵌套路径
-    if "." in name and name not in _FIELD_ALIASES:
+    # 点号键、显式嵌套字段、别名、最后才是按事件类型推断的字段。
+    if "." in name:
         cur: Any = event
         for part in name.split("."):
             if isinstance(cur, dict) and part in cur:
@@ -212,14 +200,20 @@ def resolve_field(event: dict[str, Any], field_name: str) -> Any:
     alias_keys = _FIELD_ALIASES.get(name)
     if alias_keys:
         for key in alias_keys:
-            if key in event and event.get(key) not in (None, ""):
+            if key in event and event.get(key) not in (None, "") and not isinstance(event[key], dict):
                 return event.get(key)
+    if name == "process.sha256":
+        kind = _text(resolve_field(event, "event.kind")).casefold()
+        return event.get("sha256") or "" if kind in ("", "process", "execution") else ""
+    if name == "file.sha256":
+        return ""
     path = _text(event.get("path") or event.get("target") or event.get("target_path"))
     if name == "process.path":
-        return _text(event.get("process_path") or event.get("image") or event.get("exe") or path)
+        kind = _text(resolve_field(event, "event.kind")).casefold()
+        return _text(event.get("path")) if kind in ("", "process", "execution") else ""
     if name == "process.name":
         raw = event.get("process_name") or event.get("name") or event.get("proc")
-        return _text(raw) if raw else _basename(path)
+        return _text(raw) if raw else _basename(resolve_field(event, "process.path"))
     if name == "process.cmdline":
         return _text(event.get("cmdline") or event.get("commandline")
                      or event.get("process_commandline") or event.get("command") or "")
@@ -237,7 +231,7 @@ def resolve_field(event: dict[str, Any], field_name: str) -> Any:
         raw = event.get("file_ext") or event.get("extension")
         return _text(raw).lower() if raw else _ext(resolve_field(event, "target.path"))
     if name in ("registry.key", "registry.value"):
-        raw = _text(event.get("target") or event.get("registry_key")
+        raw = _text(event.get("target") or event.get("registry_key") or event.get("registry_path")
                     or event.get("target_path") or path)
         key, sep, val = raw.partition("|")
         if name == "registry.key":
@@ -400,8 +394,12 @@ class Condition:
                 return (hit if op.startswith("regex") else not hit), actual
             if op in ("in", "not_in"):
                 values = expected if isinstance(expected, (list, tuple, set)) else [expected]
-                low = _text(actual).casefold()
-                hit = any(low == _text(v).casefold() for v in values)
+                text = _text(actual)
+                if self.case_sensitive:
+                    hit = any(text == _text(v) for v in values)
+                else:
+                    low = text.casefold()
+                    hit = any(low == _text(v).casefold() for v in values)
                 return (hit if op == "in" else not hit), actual
             if op in ("gt", "gte", "lt", "lte", "between"):
                 return _compare_numeric(actual, expected, op), actual
@@ -2005,7 +2003,7 @@ class BehaviorRuleStudio:
         if "event.kind" in event:
             # 极端自定义事件同时携带点号键时，直接走完整启用规则列表以保证语义一致
             return self._active_entries
-        kind_key = _text(event.get("kind")).casefold()
+        kind_key = _text(resolve_field(event, "event.kind")).casefold()
         cached = self._candidate_cache.get(kind_key)
         if cached is not None:
             # 命中后移到末尾，按 LRU 淘汰而不是清空全部已缓存事件类型

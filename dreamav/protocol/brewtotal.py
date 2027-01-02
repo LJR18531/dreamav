@@ -67,6 +67,8 @@ _PRIORITY_SUFFIXES = {
 _CONTAINER_EXEC_SUFFIXES = {
     ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx", ".drv",
     ".msi", ".msp", ".msu", ".cab", ".pyd", ".xll", ".xlam",
+    ".lnk", ".url", ".reg", ".inf", ".chm", ".vhd", ".vhdx", ".iso",
+    ".pyc", ".pyo", ".appref-ms", ".settingcontent-ms", ".scf",
 }
 
 
@@ -106,7 +108,7 @@ def _store_detail_capped(details: list[dict[str, Any]], item: dict[str, Any]) ->
 # 宏/格式/安装包链，不能按普通压缩包拆成 XML/资源文件。
 _KNOWN_CONTAINER_SUFFIXES = {
     ".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm",
-    ".pptx", ".pptm", ".potx", ".potm", ".pssx", ".odt", ".ods", ".odp",
+    ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".pssx", ".odt", ".ods", ".odp",
     ".jar", ".apk", ".aab", ".msix", ".appx", ".vsix", ".nupkg", ".whl",
     ".epub", ".cbz", ".xpi", ".crx",
 }
@@ -173,16 +175,55 @@ class _ProtocolIO:
             sys.stderr.flush()
         except Exception:  # noqa: BLE001 - 某些宿主 stdout 已被关闭
             pass
+        # 先保存原始 stdout/stderr 句柄。若重定向中途失败（例如 stderr 关闭），
+        # 必须把 stdout 恢复回协议管道，否则异常分支会一直用 sys.stdout（此时指向
+        # 日志文件）应答，平台将永远收不到帧。
+        saved_out = saved_err = None
         try:
-            self._out_fd = os.dup(1)
+            saved_out = os.dup(1)
+            saved_err = os.dup(2)
             if self.log is not None:
                 os.dup2(self.log.fileno(), 1)
                 os.dup2(self.log.fileno(), 2)
+            self._out_fd = saved_out
+            saved_out = None
         except Exception:  # noqa: BLE001
-            # 极端环境（无 fd 表 / 日志不可用）退化：直接复用 sys.stdout，至少保证协议可用
+            # 极端环境（无 fd 表 / 日志不可用）退化：恢复原句柄并复用 sys.stdout，
+            # 至少保证协议通道仍然指向平台管道。
+            if saved_out is not None:
+                try:
+                    os.dup2(saved_out, 1)
+                except Exception:  # noqa: BLE001
+                    pass
+            if saved_err is not None:
+                try:
+                    os.dup2(saved_err, 2)
+                except Exception:  # noqa: BLE001
+                    pass
             self._out_fd = -1
+        finally:
+            for fd in (saved_out, saved_err):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except Exception:  # noqa: BLE001
+                        pass
         if self._out_fd >= 0:
-            self.writer = os.fdopen(self._out_fd, "w", encoding="utf-8", newline="\n", buffering=1)
+            try:
+                self.writer = os.fdopen(
+                    self._out_fd, "w", encoding="utf-8", newline="\n", buffering=1,
+                )
+            except Exception:  # noqa: BLE001
+                try:
+                    os.dup2(self._out_fd, 1)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    os.close(self._out_fd)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._out_fd = -1
+                self.writer = sys.stdout
         else:
             self.writer = sys.stdout
 
@@ -298,6 +339,13 @@ class BrewTotalEngine:
         config.set("receptor.enabled", False)
         # 烛龙（内部 key: cobra）本次随全本地引擎一起启用：对象识别 / HVM / DNA / 感染修复。
         config.set("cobra.enabled", True)
+        # 平台误报治理（上架评测实测静态高启发误报率偏高）：所有引擎仍全开、证据仍
+        # 完整记录，但「仅结构启发式 / 仅 kNN 近邻 / 无模型共识的低精度 YARA」不再
+        # 单独把 clean 抬成 suspicious；判定以 tree/CNN/vision 融合模型和高置信规则
+        # 为主，避免平台良性文件被静态启发式扫成 Neuron 报毒。
+        config.set("heuristics.lift_verdict", False)
+        config.set("knn.lift_verdict", False)
+        config.set("yara.low_precision_lift", False)
 
     def _warm_unpack_worker(self) -> None:
         """预热 Enzyme/VM 常驻拆解 worker，避免首个壳样本吃满启动延迟。
@@ -618,6 +666,10 @@ class BrewTotalEngine:
                     return
                 except Exception as exc:  # noqa: BLE001
                     box["error"] = exc
+                except BaseException as exc:  # noqa: BLE001 - 线程异常也必须回传主线程
+                    box["error"] = RuntimeError(
+                        f"scan worker aborted: {type(exc).__name__}: {exc}"
+                    )
 
         worker = threading.Thread(target=target, daemon=True)
         worker.start()
@@ -629,35 +681,91 @@ class BrewTotalEngine:
             raise TimeoutError
         if "error" in box:
             raise box["error"]
-        return box.get("result")
+        if "result" not in box:
+            raise RuntimeError("scan worker exited without a result")
+        return box["result"]
 
     def _maybe_promote_double_extension(
         self, result: dict[str, Any], label: str,
     ) -> dict[str, Any]:
-        """顶层文件双扩展名（发票.pdf.exe）与包内口径一致，至少标 Suspicious。"""
-        if result.get("kind") != "file":
-            return result
-        res = result.get("result")
-        if not isinstance(res, ScanResult) or res.verdict in (
-            Verdict.MALICIOUS, Verdict.SUSPICIOUS,
-        ):
-            return result
+        """顶层文件/压缩包双扩展名（发票.pdf.exe / 发票.pdf.zip）至少标 Suspicious。"""
         if not self._double_extension(label):
             return result
+        kind = result.get("kind")
         threat = "HEUR:Trojan.Dropper.DoubleExtension"
-        return {
-            "result": None,
-            "details": [{
+        if kind == "file":
+            res = result.get("result")
+            if isinstance(res, ScanResult):
+                if res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                    return result
+                # 引擎分析失败必须保留 ERR_INTERNAL，不能被文件名启发式伪装成威胁。
+                if res.verdict == Verdict.ERROR:
+                    return result
+                # 显式白名单/受信任签名（Benign）不能被文件名启发式覆盖成可疑，
+                # 保持“哈希/白名单优先”的既定判定。
+                if res.verdict == Verdict.CLEAN and self._verdict_of(res) == "Benign":
+                    return result
+            return {
+                "result": None,
+                "details": [{
+                    "file_path": label,
+                    "threat_name": threat,
+                    "verdict": "Suspicious",
+                }],
+                "archive_errors": list(result.get("archive_errors") or []),
+                "kind": "archive",
+                "top_rank": _RANK["Suspicious"],
+                "top_threat": threat,
+                "limit_notes": list(result.get("limit_notes") or []),
+            }
+        if kind == "archive":
+            if int(result.get("top_rank", -1)) >= _RANK["Suspicious"]:
+                return result
+            details = list(result.get("details") or [])
+            _store_detail_capped(details, {
                 "file_path": label,
                 "threat_name": threat,
                 "verdict": "Suspicious",
-            }],
-            "archive_errors": list(result.get("archive_errors") or []),
-            "kind": "archive",
-            "top_rank": _RANK["Suspicious"],
-            "top_threat": threat,
-            "limit_notes": list(result.get("limit_notes") or []),
-        }
+            })
+            out = dict(result)
+            out["details"] = details
+            out["top_rank"] = _RANK["Suspicious"]
+            out["top_threat"] = threat
+            return out
+        return result
+
+    def _scan_top_archive(
+        self,
+        data: bytes,
+        label: str,
+        size: int,
+        sha: str,
+        max_bytes: int,
+        depth: int,
+        heuristics: bool,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """顶层压缩包先尊重整文件哈希黑白名单，再进入拆包。
+
+        旧路径对 .zip/.7z/.rar/.gz 直接拆包，永远不查 hashes 引擎的整文件
+        黑白名单：白名单里的已知安全压缩包会被包内启发式误报，黑名单里的
+        恶意压缩包则可能因解包失败/内容干净而漏报。
+        """
+        hashes = getattr(getattr(self, "engine", None), "hashes", None)
+        if hashes is not None and sha:
+            try:
+                listed = bool(hashes.is_whitelisted(sha)) or bool(hashes.is_blacklisted(sha))
+            except Exception:  # noqa: BLE001
+                listed = False
+            if listed:
+                return self._scan_blob(
+                    data, label, size_hint=size, sha=sha, heuristics=heuristics,
+                    cancel=cancel,
+                )
+        return self._scan_archive(
+            data, label, max_bytes, depth, heuristics, cancel=cancel,
+        )
 
     # ------------------------------------------------------------------ 扫描
     def _scan_path(
@@ -680,8 +788,8 @@ class BrewTotalEngine:
         archive_kind = self._archive_kind(data)
 
         if suffix in _ARCHIVE_SUFFIXES and archive_kind is not None:
-            result = self._scan_archive(
-                data, label, max_bytes, depth, heuristics, cancel=cancel,
+            result = self._scan_top_archive(
+                data, label, size, real_sha, max_bytes, depth, heuristics, cancel=cancel,
             )
         elif suffix in _ARCHIVE_SUFFIXES:
             # 后缀是压缩包但魔数不是：可能是 PE/文档改名（malware.exe -> sample.zip）
@@ -691,29 +799,35 @@ class BrewTotalEngine:
                 cancel=cancel,
             )
         elif suffix in _KNOWN_CONTAINER_SUFFIXES:
-            if archive_kind in ("7z", "gzip", "rar"):
-                # 已知容器后缀但内容其实是 7z/gzip/RAR（改后缀绕过）：
-                # 不能只当 blob 扫，按真实魔数走压缩包拆解。
-                result = self._scan_archive(
-                    data, label, max_bytes, depth, heuristics, cancel=cancel,
+            if archive_kind in ("7z", "gzip", "rar") or (
+                archive_kind == "zip" and self._content_is_archive(data, suffix)
+            ):
+                # 已知容器后缀但内容其实是 7z/gzip/RAR（改后缀绕过），或只是
+                # 普通 ZIP 改名成 .docx/.msix（没有容器结构）：不能只当 blob 扫，
+                # 按真实魔数走压缩包拆解。
+                result = self._scan_top_archive(
+                    data, label, size, real_sha, max_bytes, depth, heuristics,
+                    cancel=cancel,
                 )
             else:
-                # OOXML/JAR/APK/MSIX 等：整体交给宏/格式链，不按普通 ZIP 拆；
-                # 但容器里若带 .ps1/.vbs/.lnk/.exe/.dll 等成员，仍要单独扫描。
+                # 真实的 OOXML/JAR/APK/MSIX 等：整体交给宏/格式链，不按普通 ZIP 拆；
+                # 但容器里若带脚本/可执行成员/伪装的 PE 或嵌套包，仍要逐个补扫。
                 result = self._scan_blob(
                     data, label, size_hint=size, sha=real_sha, heuristics=heuristics,
                     cancel=cancel,
                 )
                 if archive_kind == "zip":
                     supplement = self._scan_zip_script_members(
-                        data, label, max_bytes, heuristics, cancel=cancel,
+                        data, label, max_bytes, heuristics, depth=depth,
+                        cancel=cancel,
                     )
                     result = self._merge_container_supplement(result, supplement, label)
         elif archive_kind is not None and self._content_is_archive(data):
             # 内容嗅探：Brew 的冷门样本常带 .gen-<hash> 等伪造后缀，
             # 只按扩展名会漏掉整个压缩包（实测 16 个 ZIP/2 个 7z 全部漏检）。
-            result = self._scan_archive(
-                data, label, max_bytes, depth, heuristics, cancel=cancel,
+            result = self._scan_top_archive(
+                data, label, size, real_sha, max_bytes, depth, heuristics,
+                cancel=cancel,
             )
         else:
             result = self._scan_blob(
@@ -721,10 +835,11 @@ class BrewTotalEngine:
                 cancel=cancel,
             )
             # 内容嗅探为 MSIX/PSF/OOXML/JAR 等文档型 ZIP（扩展名缺失或伪造）：
-            # 整体宏/格式链之外，仍单独扫描包内脚本成员。
+            # 整体宏/格式链之外，仍单独扫描包内脚本/可执行/嵌套包成员。
             if archive_kind == "zip" and not self._content_is_archive(data):
                 supplement = self._scan_zip_script_members(
-                    data, label, max_bytes, heuristics, cancel=cancel,
+                    data, label, max_bytes, heuristics, depth=depth,
+                    cancel=cancel,
                 )
                 result = self._merge_container_supplement(result, supplement, label)
         result = self._maybe_promote_double_extension(result, label)
@@ -829,27 +944,34 @@ class BrewTotalEngine:
     # ---- 压缩包 -------------------------------------------------------
     _SCRIPT_MEMBER_SUFFIXES = {
         ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".bat", ".cmd",
-        ".lnk", ".hta", ".wsf", ".sh", ".bash", ".py", ".pl",
+        ".lnk", ".hta", ".wsf", ".sh", ".bash", ".py", ".pl", ".pyc", ".pyo",
     }
 
     def _scan_zip_script_members(
         self, data: bytes, label: str, max_bytes: int, heuristics: bool,
-        *, cancel: threading.Event | None = None,
+        *, depth: int = 0, cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """扫描 ZIP 容器里的脚本/快捷方式/可执行成员（用于 MSIX/OOXML 等）。
+        """扫描 ZIP 容器里的脚本/快捷方式/可执行/伪装嵌套包成员（用于 MSIX/OOXML 等）。
 
-        返回 ``{"details", "top_rank", "top_threat", "limited"}``：达到 details
-        上限后仍继续扫描，保证后面的恶意成员能抬高 top_rank，不会被 64 条截断掩盖。
+        返回 ``{"details", "errors", "notes", "top_rank", "top_threat", "limited",
+        "size_limited"}``：达到上限后仍继续扫描，保证后面的恶意成员能抬高 top_rank。
+        除按后缀外还会读取成员头部魔数，识别改名成图片/XML 的 PE 或嵌套压缩包。
         """
         import zipfile
 
         out: list[dict[str, Any]] = []
+        errors: list[str] = []
+        notes: list[str] = []
         top_rank = -1
         top_threat: str | None = None
         limited = False
         size_limited = False
         scanned = 0
         cap = min(int(max_bytes), _ENTRY_SCAN_CAP)
+
+        def note(msg: str) -> None:
+            if msg not in notes:
+                notes.append(msg)
 
         def record(item: dict[str, Any]) -> None:
             nonlocal top_rank, top_threat
@@ -862,8 +984,57 @@ class BrewTotalEngine:
                 top_threat = str(threat)
             _store_detail_capped(out, item)
 
+        def record_double_extension(name: str, inner: str) -> None:
+            if self._double_extension(name):
+                record({
+                    "file_path": inner,
+                    "threat_name": "HEUR:Trojan.Dropper.DoubleExtension",
+                    "verdict": "Suspicious",
+                })
+
+        def merge_sub_details(sub: dict[str, Any]) -> None:
+            nonlocal top_rank, top_threat
+            sub_rank = int(sub.get("top_rank", -1))
+            sub_threat = sub.get("top_threat")
+            if sub_rank > top_rank:
+                top_rank = sub_rank
+                top_threat = str(sub_threat) if sub_threat else top_threat
+            elif sub_rank == top_rank and not top_threat and sub_threat:
+                top_threat = str(sub_threat)
+            for item in sub.get("details") or []:
+                record(item)
+            for sub_error in sub.get("archive_errors") or []:
+                errors.append(str(sub_error))
+            for sub_note in sub.get("limit_notes") or []:
+                note(str(sub_note))
+
+        zf = None
         try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(data))
+                try:
+                    needs_aes = any(
+                        not info.is_dir()
+                        and int(getattr(info, "compress_type", 0) or 0) == 99
+                        for info in zf.infolist()
+                    )
+                except Exception:  # noqa: BLE001
+                    needs_aes = False
+                if needs_aes:
+                    zf.close()
+                    zf = None
+            except Exception:  # noqa: BLE001
+                zf = None
+            if zf is None:
+                try:
+                    import pyzipper
+
+                    zf = pyzipper.AESZipFile(io.BytesIO(data))
+                    zf.setpassword(b"infected")
+                except Exception as exc:  # noqa: BLE001
+                    zf = None
+                    errors.append(f"container zip open failed: {type(exc).__name__}")
+            if zf is not None:
                 try:
                     infos = sorted(zf.infolist(), key=self._zip_member_priority)
                 except Exception:  # noqa: BLE001
@@ -872,35 +1043,85 @@ class BrewTotalEngine:
                     _check_cancel(cancel)
                     if info.is_dir():
                         continue
-                    name = info.filename.replace("\\", "/")
-                    suffix = _name_suffix(name)
-                    if (
-                        suffix not in self._SCRIPT_MEMBER_SUFFIXES
-                        and suffix not in _CONTAINER_EXEC_SUFFIXES
-                        and not self._double_extension(name)
-                    ):
-                        continue
                     if scanned >= MAX_ENTRIES:
                         limited = True
                         break
+                    name = info.filename.replace("\\", "/")
+                    suffix = _name_suffix(name)
+                    obvious = (
+                        suffix in self._SCRIPT_MEMBER_SUFFIXES
+                        or suffix in _CONTAINER_EXEC_SUFFIXES
+                        or self._double_extension(name)
+                    )
                     scanned += 1
+                    pwd = (
+                        b"infected"
+                        if int(getattr(info, "flag_bits", 0) or 0) & 0x1
+                        else None
+                    )
+                    if not obvious:
+                        # 非候选后缀（如 word/media/image1.png、附件 .dat）也可能
+                        # 实际是 MZ/PE 或 ZIP/7z/RAR；读前 8 字节做魔数嗅探。
+                        try:
+                            with zf.open(info, pwd=pwd) as fh:
+                                head = fh.read(8)
+                        except Exception as exc:  # noqa: BLE001
+                            if int(getattr(info, "flag_bits", 0) or 0) & 0x1:
+                                errors.append(f"{name}: {type(exc).__name__}")
+                            continue
+                        _check_cancel(cancel)
+                        if head[:2] != b"MZ" and self._archive_kind(head) is None:
+                            continue
                     full_size = int(info.file_size or 0)
                     limit = cap if full_size > cap else None
                     if limit is not None:
                         size_limited = True
                     try:
-                        with zf.open(info) as fh:
+                        with zf.open(info, pwd=pwd) as fh:
                             raw = fh.read(limit) if limit is not None else fh.read()
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"{name}: {type(exc).__name__}")
                         continue
                     _check_cancel(cancel)
                     inner = f"{label}/{name}"
+                    kind = self._archive_kind(raw)
+                    real_container = (
+                        kind == "zip"
+                        and suffix in _KNOWN_CONTAINER_SUFFIXES
+                        and not self._content_is_archive(raw, suffix)
+                    )
+                    if kind is not None and not real_container:
+                        if depth > 0:
+                            sub = self._scan_archive(
+                                raw, inner, max_bytes, depth - 1, heuristics, cancel=cancel,
+                            )
+                            merge_sub_details(sub)
+                            if int(sub.get("top_rank", -1)) < _RANK["Suspicious"]:
+                                record_double_extension(name, inner)
+                        else:
+                            note(
+                                f"max archive depth reached; nested archive scanned as file: {name}"
+                            )
+                            sub = self._scan_blob(
+                                raw, inner, size_hint=full_size or len(raw),
+                                heuristics=heuristics, cancel=cancel,
+                            )
+                            res: ScanResult = sub["result"]
+                            if res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                                record({
+                                    "file_path": inner,
+                                    "threat_name": self._threat_name(res, inner),
+                                    "verdict": self._verdict_of(res),
+                                })
+                            elif self._double_extension(name):
+                                record_double_extension(name, inner)
+                        continue
                     sub = self._scan_blob(
                         raw, inner, size_hint=full_size or len(raw),
                         heuristics=heuristics, cancel=cancel,
                     )
                     _check_cancel(cancel)
-                    res: ScanResult = sub["result"]
+                    res = sub["result"]
                     if res.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
                         record({
                             "file_path": inner,
@@ -908,17 +1129,52 @@ class BrewTotalEngine:
                             "verdict": self._verdict_of(res),
                         })
                     elif self._double_extension(name):
-                        record({
-                            "file_path": inner,
-                            "threat_name": "HEUR:Trojan.Dropper.DoubleExtension",
-                            "verdict": "Suspicious",
-                        })
+                        record_double_extension(name, inner)
+                    # 真实的嵌套文档容器（例如 docx 里嵌 docx）：再补扫一层成员。
+                    if real_container and depth > 0:
+                        nested_supp = self._scan_zip_script_members(
+                            raw, inner, max_bytes, heuristics, depth=depth - 1,
+                            cancel=cancel,
+                        )
+                        nested_rank = int(nested_supp.get("top_rank", -1))
+                        nested_threat = nested_supp.get("top_threat")
+                        if nested_rank > top_rank:
+                            top_rank = nested_rank
+                            top_threat = str(nested_threat) if nested_threat else top_threat
+                        elif nested_rank == top_rank and not top_threat and nested_threat:
+                            top_threat = str(nested_threat)
+                        for item in nested_supp.get("details") or []:
+                            record(item)
+                        errors.extend(str(e) for e in nested_supp.get("errors") or [])
+                        for msg in nested_supp.get("notes") or []:
+                            note(str(msg))
+                        if nested_supp.get("limited"):
+                            note(f"container member entry cap reached in {name}")
+                        if nested_supp.get("size_limited"):
+                            note(
+                                f"container member size cap reached in {name}; "
+                                "scanned by truncated prefix"
+                            )
         except _ScanCancelled:
             raise
-        except Exception:  # noqa: BLE001
-            pass
-        return {"details": out, "top_rank": top_rank, "top_threat": top_threat,
-                "limited": limited, "size_limited": size_limited}
+        except Exception as exc:  # noqa: BLE001
+            # 容器目录本身损坏/截断：不静默吞掉，交由响应按 ERR_EXTRACTION 报告。
+            errors.append(f"container zip parse failed: {type(exc).__name__}")
+        finally:
+            if zf is not None:
+                try:
+                    zf.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return {
+            "details": out,
+            "errors": errors,
+            "notes": notes,
+            "top_rank": top_rank,
+            "top_threat": top_threat,
+            "limited": limited,
+            "size_limited": size_limited,
+        }
 
     def _merge_container_supplement(
         self, blob_result: dict[str, Any], supplement: dict[str, Any], label: str,
@@ -926,11 +1182,28 @@ class BrewTotalEngine:
         """把脚本成员检出合并进容器整体的 blob 扫描结果（不能直接替换，否则
         blob 扫描已判 Malware 的结论可能被仅 Suspicious 的脚本成员覆盖降级）。"""
         supp_details = supplement.get("details") or []
+        supp_errors = [str(e) for e in (supplement.get("errors") or []) if e]
+        supp_notes = [str(n) for n in (supplement.get("notes") or []) if n]
+        # 整个容器字节命中白名单/受信任签名时保持 Benign 优先，避免包内普通
+        # 脚本/资源被额外补扫启发式抬成 Suspicious。
+        blob_res = blob_result.get("result")
+        if isinstance(blob_res, ScanResult) and blob_res.verdict == Verdict.CLEAN:
+            if self._verdict_of(blob_res) == "Benign":
+                return blob_result
+        if (
+            isinstance(blob_res, ScanResult)
+            and blob_res.verdict == Verdict.ERROR
+            and int(supplement.get("top_rank", -1)) < _RANK["Suspicious"]
+        ):
+            # 容器主扫描失败且补扫未发现威胁：保留 ERROR，不能因 limit note 变成 SUCCESS。
+            return blob_result
         if (
             not supp_details
             and int(supplement.get("top_rank", -1)) < 0
             and not supplement.get("limited")
             and not supplement.get("size_limited")
+            and not supp_errors
+            and not supp_notes
         ):
             return blob_result
 
@@ -972,10 +1245,13 @@ class BrewTotalEngine:
             limit_notes.append("container member entry cap reached")
         if supplement.get("size_limited"):
             limit_notes.append("container member size cap reached; scanned by truncated prefix")
+        for msg in supp_notes:
+            if msg not in limit_notes:
+                limit_notes.append(msg)
         return {
             "result": None,
             "details": details,
-            "archive_errors": list(blob_result.get("archive_errors") or []),
+            "archive_errors": list(blob_result.get("archive_errors") or []) + supp_errors,
             "kind": "archive",
             "top_rank": top_rank,
             "top_threat": top_threat,
@@ -996,8 +1272,13 @@ class BrewTotalEngine:
         return None
 
     @staticmethod
-    def _content_is_archive(data: bytes) -> bool:
-        """按魔数判断是否需要拆包，并排除 OOXML/JAR/APK 等“文档型 ZIP”。"""
+    def _content_is_archive(data: bytes, suffix: str | None = None) -> bool:
+        """按魔数判断是否需要拆包，并排除 OOXML/JAR/APK 等“文档型 ZIP”。
+
+        ``suffix`` 仅在已知容器分支传入：用于识别没有通用 OOXML 标记的合法
+        容器（wheel/xpi/crx/cbz），避免正常容器被误当普通压缩包全量拆解；
+        普通 ZIP 只是改后缀成 .docx/.msix 时仍返回 True，按真实压缩包扫描。
+        """
         if data.startswith(_SEVENZ_MAGIC) or data.startswith(b"Rar!") or data.startswith(b"\x1f\x8b"):
             return True
         if not data.startswith(_ZIP_MAGIC):
@@ -1006,13 +1287,13 @@ class BrewTotalEngine:
             import zipfile
 
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                names = [n.replace("\\", "/").lower() for n in zf.namelist()[:64]]
+                names = [n.replace("\\", "/").lower().lstrip("./") for n in zf.namelist()[:64]]
         except Exception:
             # 打不开就先按普通 ZIP 试一次；真正的损坏包由 _read_zip 记录错误。
             return True
         joined = "\n".join(names)
         if (
-            "[content_types].xml" in joined
+            any(n.rsplit("/", 1)[-1] == "[content_types].xml" for n in names)
             or "androidmanifest.xml" in joined
             or "appxmanifest.xml" in joined
             or "meta-inf/manifest.mf" in joined
@@ -1021,6 +1302,22 @@ class BrewTotalEngine:
             or "\nword/" in joined
             or "\nxl/" in joined
             or "\nppt/" in joined
+        ):
+            return False
+        low_suffix = (suffix or "").lower()
+        if low_suffix == ".whl" and any(
+            n.endswith(".dist-info") or ".dist-info/" in n for n in names
+        ):
+            return False
+        if low_suffix in (".xpi", ".crx") and (
+            "manifest.json" in names or any(n.endswith("/manifest.json") for n in names)
+        ):
+            return False
+        if low_suffix == ".cbz" and any(
+            _name_suffix(n) in {
+                ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".avif", ".jxl",
+            }
+            for n in names
         ):
             return False
         return True
@@ -1083,16 +1380,16 @@ class BrewTotalEngine:
             elif rank == state["top_rank"] and not state["top_threat"] and threat:
                 state["top_threat"] = str(threat)
 
-        def handle(name: str, blob: bytes, size_hint: int | None = None) -> None:
+        def handle(name: str, blob: bytes, size_hint: int | None = None) -> bool:
             _check_cancel(cancel)
             if state["scanned"] >= MAX_ENTRIES:
                 note_limit(
                     f"archive entry cap reached ({MAX_ENTRIES}); remaining entries not scanned"
                 )
-                return
+                return False
             if state["total"] >= max_bytes * 8:
                 note_limit("archive total decompressed size cap reached")
-                return
+                return False
             state["scanned"] += 1
             state["total"] += len(blob)
             if size_hint and int(size_hint) > len(blob):
@@ -1101,12 +1398,15 @@ class BrewTotalEngine:
             suffix = _name_suffix(name)
             kind = self._archive_kind(blob)
 
-            # 先按魔数判断嵌套压缩包（后缀不可信）；已知容器后缀只有真实 ZIP
-            # 才算文档容器，若魔数是 7z/gzip/RAR（改后缀绕过）仍按压缩包递归拆。
-            is_nested_archive = (
-                kind is not None
-                and (suffix not in _KNOWN_CONTAINER_SUFFIXES or kind != "zip")
+            # 先按魔数判断嵌套压缩包（后缀不可信）；已知容器后缀只有“结构
+            # 确实匹配该容器”的 ZIP 才算文档容器。普通 ZIP 改名成 .docx/.msix
+            # （没有 OOXML/MSIX/JAR 等标记）或魔数为 7z/gzip/RAR 时仍按压缩包递归拆。
+            real_container = (
+                kind == "zip"
+                and suffix in _KNOWN_CONTAINER_SUFFIXES
+                and not self._content_is_archive(blob, suffix)
             )
+            is_nested_archive = kind is not None and not real_container
             if is_nested_archive:
                 if depth > 0:
                     sub = self._scan_archive(
@@ -1118,7 +1418,16 @@ class BrewTotalEngine:
                     merge_top(int(sub.get("top_rank", -1)), sub.get("top_threat"))
                     for msg in sub.get("limit_notes") or []:
                         note_limit(str(msg))
-                    return
+                    if (
+                        int(sub.get("top_rank", -1)) < _RANK["Suspicious"]
+                        and self._double_extension(name)
+                    ):
+                        record({
+                            "file_path": inner_label,
+                            "threat_name": "HEUR:Trojan.Dropper.DoubleExtension",
+                            "verdict": "Suspicious",
+                        })
+                    return True
                 note_limit(
                     f"max archive depth reached; nested archive scanned as file: {name}"
                 )
@@ -1143,20 +1452,24 @@ class BrewTotalEngine:
                     "verdict": "Suspicious",
                 })
 
-            # 压缩包内的 OOXML/MSIX/JAR 等已知容器：与顶层一致，补扫脚本/双扩展名成员。
-            if suffix in _KNOWN_CONTAINER_SUFFIXES and kind == "zip":
+            # 压缩包内的 OOXML/MSIX/JAR 等真实已知容器：与顶层一致，补扫成员。
+            if real_container:
                 supplement = self._scan_zip_script_members(
-                    blob, inner_label, max_bytes, heuristics, cancel=cancel,
+                    blob, inner_label, max_bytes, heuristics, depth=depth, cancel=cancel,
                 )
                 for item in supplement.get("details") or []:
                     record(item)
+                state["errors"].extend(str(e) for e in supplement.get("errors") or [])
                 merge_top(int(supplement.get("top_rank", -1)), supplement.get("top_threat"))
+                for msg in supplement.get("notes") or []:
+                    note_limit(str(msg))
                 if supplement.get("limited"):
                     note_limit(f"container member entry cap reached in {name}")
                 if supplement.get("size_limited"):
                     note_limit(
                         f"container member size cap reached in {name}; scanned by truncated prefix"
                     )
+            return True
 
         kind = self._archive_kind(data)
         suffix = Path(label).suffix.lower()
@@ -1250,7 +1563,7 @@ class BrewTotalEngine:
 
     @staticmethod
     def _gunzip_name(label: str) -> str:
-        base = Path(str(label)).name or "gunzip.bin"
+        base = (Path(str(label)).name or "gunzip.bin").rstrip(" .") or "gunzip.bin"
         low = base.lower()
         if low.endswith(".tgz") and len(base) > 4:
             return base[:-4] + ".tar"
@@ -1347,7 +1660,8 @@ class BrewTotalEngine:
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{name}: {type(exc).__name__}")
                     continue
-                handle(name, raw, full_size or len(raw))
+                if handle(name, raw, full_size or len(raw)) is False:
+                    break
         finally:
             try:
                 zf.close()
@@ -1560,7 +1874,8 @@ class BrewTotalEngine:
                     except OSError as exc:
                         errors.append(f"{name}: {type(exc).__name__}")
                         continue
-                    handle(name, raw, size or len(raw))
+                    if handle(name, raw, size or len(raw)) is False:
+                        break
         except _ScanCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1581,6 +1896,15 @@ class BrewTotalEngine:
         try:
             with py7zr.SevenZipFile(io.BytesIO(data), mode="r", password="infected") as zf:
                 names = [str(n).replace("\\", "/") for n in zf.getnames()]
+                for raw_name in names:
+                    parts = raw_name.split("/")
+                    if (
+                        raw_name.startswith("/")
+                        or re.match(r"^[A-Za-z]:", raw_name)
+                        or ".." in parts
+                    ):
+                        errors.append("7z unsafe path")
+                        return
                 # 与 ZIP 一致按优先级扫描；否则 1024 个普通文件垫满上限后
                 # 排在后面的恶意可执行成员会被 MAX_ENTRIES 截断漏掉。
                 scan_names = sorted(names, key=self._member_priority_name)
@@ -1617,7 +1941,8 @@ class BrewTotalEngine:
                         except OSError as exc:
                             errors.append(f"{name}: {type(exc).__name__}")
                             continue
-                        handle(name, raw, size or len(raw))
+                        if handle(name, raw, size or len(raw)) is False:
+                            break
         except _ScanCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1700,7 +2025,7 @@ class BrewTotalEngine:
         threat_name = self._threat_name(res, path.name) if verdict in ("Malware", "Suspicious") else None
         category = _category_for(f"{res.detection} {' '.join(res.reasons[:6])}", verdict)
         rules = [str(r) for r in (res.reasons or [])][:20]
-        for hit in res.yara_hits[:10]:
+        for hit in (res.yara_hits or [])[:10]:
             rule = hit.get("rule") if isinstance(hit, dict) else str(hit)
             if rule:
                 rules.append(str(rule))
@@ -1747,6 +2072,10 @@ class BrewTotalEngine:
     @staticmethod
     def _confidence(res: ScanResult, verdict: str) -> float:
         score = max(0.0, min(1.0, _safe_float(res.score, 0.0)))
+        if verdict == "Undetected":
+            # 规范语义：Undetected 没有可信的“安全置信度”，与压缩包路径
+            # （_archive_confidence 返回 0.0）保持一致，不能输出 100.0。
+            return 0.0
         if verdict in ("Malware", "Suspicious"):
             out = score * 100.0
         else:

@@ -75,6 +75,12 @@ for rel in MODEL_FILES:
     else:
         missing.append(rel)
 
+# Only the distributable DNA database and attribution, never cleaned copies.
+for name in ("dna.json", "THIRD_PARTY_NOTICES.md"):
+    datas.append((str(DATA / "cobra" / name), "data/cobra"))
+for notice in sorted((DATA / "cobra" / "licenses").glob("*.txt")):
+    datas.append((str(notice), "data/cobra/licenses"))
+
 # 规则：内置 PEiD 库 + 用户 YARA 规则（随包复制到 data/rules_external）
 if (DATA / "rules").exists():
     datas.append((str(DATA / "rules"), "data/rules"))
@@ -85,7 +91,8 @@ for intel_name in ("dreamav_intel.sqlite3", "dreamav_intel_manifest.json"):
         datas.append((str(intel_src), "data/intel"))
 external_rules = Path(r"E:\le\rules")
 if external_rules.exists():
-    datas.append((str(external_rules), "data/rules_external"))
+    for rule in sorted(external_rules.glob("*.yar")):
+        datas.append((str(rule), "data/rules_external"))
 
 # UPX 去壳（Enzyme 第 1 层用；缺了只是不能给 UPX 脱壳，不阻塞扫描）
 upx_exe = ROOT / "tools" / "upx" / "upx-5.3.0-win64" / "upx.exe"
@@ -110,7 +117,8 @@ if unpack_tools_dir.exists():
 # 缺 DLL 时扫描自动退回 pyahocorasick，不阻塞；分发该二进制必须带 MINT 许可。
 sams_dir = ROOT / "tools" / "anvil-sams"
 if sams_dir.exists():
-    datas.append((str(sams_dir), "tools/anvil-sams"))
+    for dll in sorted(sams_dir.glob("anvil-sams*.dll")):
+        datas.append((str(dll), "tools/anvil-sams"))
 anvil_notices = ROOT / "third_party" / "anvil-sams"
 if anvil_notices.exists():
     for name in ("LICENSE-MINT", "LICENSE-MINT-CODE", "MINT-COMPONENTS.toml", "README.md"):
@@ -123,32 +131,23 @@ webui = ROOT / "dreamav" / "gui_web" / "webui"
 if webui.exists():
     datas.append((str(webui), "dreamav/gui_web/webui"))
 
-# 实时 ETW sidecar（可选）：Guard 在管理员且该文件存在时才尝试启用，
-# 失败自动回退 psutil 轮询。二进制与 ferrisetw 许可证一起随包。
-etw_exe = ROOT / "rust" / "dreamav-etw" / "target" / "release" / "dreamav-etw.exe"
-if etw_exe.exists():
-    datas.append((str(etw_exe), "rust/dreamav-etw"))
-    for name in ("THIRD_PARTY_NOTICES.md", "README.md"):
-        notice = ROOT / "rust" / "dreamav-etw" / name
-        if notice.exists():
-            datas.append((str(notice), "rust/dreamav-etw"))
-    ferrisetw_license = ROOT / "rust" / "dreamav-etw" / "vendor" / "ferrisetw" / "License.md"
-    if ferrisetw_license.exists():
-        datas.append((str(ferrisetw_license), "rust/dreamav-etw/vendor/ferrisetw"))
+# Do not redistribute the legacy experimental self-PPL sidecar. Ordinary
+# process monitoring retains its user-mode fallback.
 
 # DreamAV Rust 核心（后量子密码 + 扫描加速）：DLL 随包，Python 通过 ctypes 进程内加载；
 # CLI 一并带上便于诊断与离线证书/哈希操作。缺 DLL 时后量子与扫描自动回退 Python。
 core_dir = ROOT / "rust" / "dreamav-core"
-core_dll = core_dir / "target" / "release" / ("dreamav_core.dll" if os.name == "nt" else "libdreamav_core.so")
+core_release = Path(os.environ.get("DREAMAV_CORE_RELEASE_DIR") or core_dir / "target" / "release")
+core_dll = core_release / ("dreamav_core.dll" if os.name == "nt" else "libdreamav_core.so")
 if core_dll.exists():
     datas.append((str(core_dll), "rust/dreamav-core"))
     for cli_name in ("dreamav-core-cli.exe", "dreamav-core-cli") if os.name == "nt" else ("dreamav-core-cli",):
-        core_cli = core_dir / "target" / "release" / cli_name
+        core_cli = core_release / cli_name
         if core_cli.exists():
             datas.append((str(core_cli), "rust/dreamav-core"))
             break
     realtime_name = "dreamav-realtime.exe" if os.name == "nt" else "dreamav-realtime"
-    realtime_exe = core_dir / "target" / "release" / realtime_name
+    realtime_exe = core_release / realtime_name
     if realtime_exe.exists():
         datas.append((str(realtime_exe), "rust/dreamav-core"))
     for name in ("README.md", "THIRD_PARTY_NOTICES.md"):
@@ -157,6 +156,9 @@ if core_dll.exists():
             datas.append((str(notice), "rust/dreamav-core"))
 
 hiddenimports = [
+    "dreamav.cobra",
+    "dreamav.gui_web.app",
+    "dreamav.gui_web.instance",
     "dreamav.cli.__main__",
     "dreamav.gui_web.api",
     "dreamav.gui_web.server",

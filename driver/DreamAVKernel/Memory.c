@@ -360,6 +360,15 @@ static ULONG DreamAVDistinctBytes(_In_reads_bytes_(Length) const UCHAR *Data,
     return count;
 }
 
+/* A successful probe does not pin the user pages. Handle only faults
+ * expected from probing and copying them, not unrelated exceptions. */
+static LONG DreamAVMemoryExceptionFilter(_In_ NTSTATUS Code)
+{
+    return (Code == STATUS_ACCESS_VIOLATION || Code == STATUS_IN_PAGE_ERROR ||
+            Code == STATUS_GUARD_PAGE_VIOLATION || Code == STATUS_DATATYPE_MISALIGNMENT)
+        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
 /* Caller must already be attached to the target address space at
  * PASSIVE_LEVEL. Keeping the attach around the whole region (up to four
  * chunks) avoids repeated KeStackAttachProcess teardown on deep scans. */
@@ -378,7 +387,7 @@ static NTSTATUS DreamAVReadProcessMemoryAttached(_In_ PVOID Address,
         ProbeForRead(Address, Size, 1);
         RtlCopyMemory(Buffer, Address, Size);
         *Read = Size;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (DreamAVMemoryExceptionFilter(GetExceptionCode())) {
         status = GetExceptionCode();
         *Read = 0;
     }

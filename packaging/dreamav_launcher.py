@@ -103,11 +103,15 @@ def main() -> int:
     multiprocessing.freeze_support()
 
     root = app_root()
-    os.environ.setdefault("DREAMAV_ROOT", str(root))
+    if getattr(sys, "frozen", False):
+        os.environ["DREAMAV_ROOT"] = str(root)
+    else:
+        os.environ.setdefault("DREAMAV_ROOT", str(root))
 
     # 平台常驻引擎：同一份 exe 复制成 DreamAV.BrewTotal.exe 即可按 BrewTotal
     # 规范通过 stdin/stdout 提供 NDJSON 服务（不需要图形界面/参数）。
     if getattr(sys, "frozen", False) and "brewtotal" in Path(sys.executable).name.lower():
+        _ensure_worker_streams()
         from dreamav.protocol.brewtotal import run_server
 
         return int(run_server())
@@ -119,8 +123,14 @@ def main() -> int:
 
         return int(wesp_worker(argv[1:]))
 
+    check = argv == ["--ui-check"]
+    if check:
+        # Keep diagnostics independent of the live desktop, user profile and devices.
+        os.environ["DREAMAV_NPU_ACCEL"] = "cpu"
+        os.environ["DREAMAV_AI_WORKER"] = "0"
+        argv = []
     _ensure_streams(attach_console=bool(argv))
-    from dreamav.elevation import is_admin, request_elevation, should_request_elevation
+    from dreamav.elevation import is_admin, request_elevation
 
     if argv:
         # 显式提权：先以管理员重启，再跑原来的命令
@@ -134,36 +144,45 @@ def main() -> int:
                 _safe_print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限继续。",
                             flush=True)
             argv = stripped
-        from dreamav.cli.__main__ import main as cli_main
+        if argv and argv != ["gui"]:
+            from dreamav.cli.__main__ import main as cli_main
 
-        return int(cli_main(argv))
-
-    # ---- 图形界面启动时自动申请一次管理员（取消则降级运行）----
-    if should_request_elevation():
-        result = request_elevation([])
-        if result["ok"]:
-            _safe_print("已请求管理员权限，请在新出现的 DreamAV 窗口继续（本窗口可关闭）。", flush=True)
-            return 0
-        _safe_print(f"[提示] 管理员权限请求失败或被取消（{result['error']}），以普通权限启动；"
-                    "主动防御的 HKLM 自启动处置与部分进程操作不可用。", flush=True)
+            return int(cli_main(argv))
 
     # ---- 图形界面：优先原生 WebView2 窗口，宿主要是不在/起不来就退回浏览器 ----
-    from dreamav.gui_web.app import run as run_gui
-
     banner = f"""
   DreamAV  {root}
   ────────────────────────────────────────────────
-  正在启动桌面窗口（找不到 WebView2 宿主时改用浏览器）；关闭窗口即退出。
+  正在启动桌面窗口（找不到 WebView2 宿主时改用浏览器）；关闭窗口收至托盘。
 """
     _safe_print(banner, flush=True)
     try:
-        return int(run_gui())
+        from dreamav.gui_web.instance import single_desktop
+
+        with single_desktop(check=check) as instance:
+            if instance is None:
+                return 0
+            from dreamav.gui_web.app import run as run_gui
+
+            return int(run_gui(instance=instance, check=check))
     except KeyboardInterrupt:
         _safe_print("\n  已退出。", flush=True)
         return 0
     except Exception as exc:
         _safe_print(f"\n[错误] 界面启动失败: {type(exc).__name__}: {exc}", flush=True)
         _safe_print("        可改用命令行: DreamAV.exe scan <文件或目录>", flush=True)
+        if os.name == "nt" and not check:
+            import ctypes
+
+            detail = f"{type(exc).__name__}: {exc}".strip()
+            if isinstance(exc, PermissionError):
+                hint = "请确认安装目录可写，或是否已有管理员实例正在运行。"
+            elif isinstance(exc, (ImportError, OSError)):
+                hint = "部分运行库或文件未能加载，请重新完整解压发布包后再试。"
+            else:
+                hint = "请查看应用日志后重试。"
+            ctypes.windll.user32.MessageBoxW(None, f"无法启动 DreamAV：\n{detail}\n\n{hint}",
+                                            "DreamAV", 0x10)
         return 1
 
 

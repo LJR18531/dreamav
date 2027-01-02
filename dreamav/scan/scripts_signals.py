@@ -61,7 +61,7 @@ _SIGNALS: dict[str, _SignalDef] = {
         "出现 IEX / Invoke-Expression 动态执行",
     ),
     "ps_hidden": _SignalDef(
-        0.10, "powershell", "support",
+        0.05, "powershell", "support",
         "PowerShell 隐藏窗口/绕过执行策略（-w hidden、-nop、-ep bypass）",
     ),
     "ps_assembly_load": _SignalDef(
@@ -103,7 +103,7 @@ _SIGNALS: dict[str, _SignalDef] = {
     ),
     "vbs_ie_auto": _SignalDef(
         0.20, "download", "primary",
-        "VBS/JS 通过 InternetExplorer.Application/Shell.Application 自动化下载或执行",
+        "VBS/JS 通过 InternetExplorer.Application 自动化下载/执行，或 Shell.Application 启动远程/脚本宿主载荷",
     ),
     "vbs_obf_createobject": _SignalDef(
         0.26, "obfuscation", "primary",
@@ -187,6 +187,10 @@ _SIGNALS: dict[str, _SignalDef] = {
         0.06, "persistence", "support",
         "启动项同时设置隐藏属性或隐藏扩展名",
     ),
+    "persist_shortcut_lnk": _SignalDef(
+        0.38, "persistence", "primary",
+        "通过 WScript.Shell/CreateShortcut 创建快捷方式（.lnk）且目标为脚本宿主/编码参数/临时目录/远程地址",
+    ),
     "persist_service_create": _SignalDef(
         0.26, "persistence", "primary",
         "sc create / New-Service 创建指向可疑路径的服务",
@@ -243,6 +247,18 @@ _SIGNALS: dict[str, _SignalDef] = {
     "credential_dump": _SignalDef(
         0.36, "credential", "primary",
         "转储 LSASS 内存或导出 SAM/SYSTEM/SECURITY/NTDS 凭据（comsvcs MiniDump、MiniDumpWriteDump、procdump、reg save、ntdsutil、Mimikatz）",
+    ),
+    "reverse_shell": _SignalDef(
+        0.42, "remote_access", "primary",
+        "脚本建立交互式远程 Shell 通道（.NET TcpClient/GetStream、原始 Socket Connect+Send/Receive、/dev/tcp、netcat/socat exec）",
+    ),
+    "spyware_keylogger": _SignalDef(
+        0.38, "credential", "primary",
+        "脚本通过 GetAsyncKeyState / SetWindowsHookEx 持续记录键盘输入",
+    ),
+    "spyware_screen_capture": _SignalDef(
+        0.36, "credential", "primary",
+        "脚本截取屏幕内容并保存/编码外传（CopyFromScreen / BitBlt + Bitmap.Save/MemoryStream）",
     ),
     "credential_browser_steal": _SignalDef(
         0.24, "credential", "primary",

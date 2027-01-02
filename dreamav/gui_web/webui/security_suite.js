@@ -962,19 +962,6 @@
     setShredExecEnabled(true);
   }
 
-  async function refreshShredEngine() {
-    const info = $('#suite-shred-engine-info');
-    if (!info) return;
-    const res = await api('file_shred_r0_status');
-    if (res && res.available) {
-      info.textContent = `R0 引擎可用（驱动 ${res.driver_version || '0.20.0+'}）：随机覆写、截断与删除在驱动内完成。`;
-    } else if (res && res.connected && res.reason && res.reason.includes('0.20.0')) {
-      info.textContent = `R0 驱动版本过旧${res.driver_version ? `（当前 ${res.driver_version}）` : ''}：将回退 R3 用户态覆写删除。`;
-    } else {
-      info.textContent = `R0 引擎不可用（${(res && res.reason) || '驱动未加载'}）：将回退 R3 用户态覆写删除，结果会标注所用引擎。`;
-    }
-  }
-
   async function loadShredHistory() {
     const list = $('#suite-shred-history');
     const info = $('#suite-shred-history-info');
@@ -1036,12 +1023,12 @@
       const plan = shredPlan.plan;
       const detail = `即将不可恢复地粉碎：${plan.path}\n` +
         `类型：${plan.kind === 'directory' ? '目录（递归）' : '文件'}；文件数：${plan.file_count || 0}；大小：${plan.total_size_text || '0 B'}；覆写遍数：${plan.passes || 3}。\n` +
-        '优先使用 R0 内核随机覆写 + 截断 + 删除；驱动不可用时回退 R3 用户态覆写删除。\n' +
+        '仅使用用户态引擎。旧版内核粉碎已停用。\n' +
         '执行后将无法恢复。请再次确认这是你要永久删除的内容。';
       const ok = await secureConfirm('确认永久粉碎', detail, '确认粉碎', true);
       if (!ok) return;
       if (pill) pill.textContent = '粉碎中…';
-      if (info) info.textContent = '正在执行粉碎（R0 内核优先，必要时回退 R3）…';
+      if (info) info.textContent = '正在执行粉碎（用户态）…';
       const res = await api('file_shred_execute', plan.path, true, form.recursive, form.passes);
       shredPlan = null;
       setShredExecEnabled(false);
@@ -1062,7 +1049,6 @@
         toast(`粉碎失败：${(res && (res.error || res.message)) || '未知错误'}`, 'error');
       }
       void loadShredHistory();
-      void refreshShredEngine();
     });
   }
 
@@ -2583,6 +2569,1002 @@
     $('#suite-mitigation-scan')?.addEventListener('click', scanExploitMitigation);
   }
 
+  /* ------------------------------------------------------------ Microsoft Defender 配置与排除项体检 */
+  function renderDefenderAudit(res) {
+    const pill = $('#suite-defender-pill');
+    const summary = $('#suite-defender-summary');
+    const list = $('#suite-defender-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 Defender 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 Defender 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '配置正常');
+    if (summary) {
+      const present = res.defender_present === false ? '未检测到 Defender 主配置' : '已检测到 Defender 配置';
+      summary.textContent = `只读检查：${present} · WinDefend 服务：${res.service_start_label || '未知'} · 排除项 ${res.exclusion_count || 0} 条 · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 Defender 配置风险线索</div>';
+  }
+
+  async function scanDefenderAudit() {
+    const pill = $('#suite-defender-pill');
+    const scanBtn = $('#suite-defender-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderDefenderAudit(await api('defender_audit_scan'));
+    } catch (error) {
+      renderDefenderAudit({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindDefenderAudit() {
+    $('#suite-defender-scan')?.addEventListener('click', scanDefenderAudit);
+  }
+
+  /* ------------------------------------------------------------ 远程桌面（RDP）安全配置体检 */
+  function renderRdpSecurity(res) {
+    const pill = $('#suite-rdp-pill');
+    const summary = $('#suite-rdp-summary');
+    const list = $('#suite-rdp-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 RDP 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 RDP 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (res.rdp_enabled === false) {
+      if (pill) pill.textContent = '未启用';
+    } else if (res.rdp_enabled === null || res.rdp_enabled === undefined) {
+      if (pill) pill.textContent = need ? `${need} 项需关注` : '状态未知';
+    } else {
+      if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '配置正常');
+    }
+    if (summary) {
+      const enabled = res.rdp_enabled === false ? '未启用' : (res.rdp_enabled === true ? '已启用' : '状态未知');
+      const nla = res.nla_required === true ? '已要求' : (res.nla_required === false ? '未要求' : '未配置/未知');
+      summary.textContent = `只读检查：远程桌面${enabled} · 端口 ${res.port || 3389}（${res.port_source === 'configured' ? '已配置' : '默认'}）· NLA ${nla} · 安全层 ${res.security_layer_label || '未知'} · 最小加密 ${res.min_encryption_label || '未知'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 RDP 弱配置风险线索</div>';
+  }
+
+  async function scanRdpSecurity() {
+    const pill = $('#suite-rdp-pill');
+    const scanBtn = $('#suite-rdp-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderRdpSecurity(await api('rdp_security_scan'));
+    } catch (error) {
+      renderRdpSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindRdpSecurity() {
+    $('#suite-rdp-scan')?.addEventListener('click', scanRdpSecurity);
+  }
+
+  /* ------------------------------------------------------------ Microsoft Office 宏安全体检 */
+  function renderOfficeMacro(res) {
+    const pill = $('#suite-officemacro-pill');
+    const summary = $('#suite-officemacro-summary');
+    const list = $('#suite-officemacro-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 Office 宏安全失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 Office 宏安全失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const settings = res.settings || [];
+    const locations = res.trusted_locations || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '宏安全配置正常');
+    if (summary) {
+      const versions = (res.versions || []).join('、') || '未检测到';
+      summary.textContent = `只读检查：Office 版本 ${versions} · 配置项 ${settings.length} 个 · 受信任位置 ${res.trusted_location_count || 0} 个${res.truncated ? '（已截断）' : ''} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    settings.slice(0, 12).forEach((s) => {
+      const internet = s.block_internet === 0 ? '放行' : (s.block_internet === 1 ? '阻止' : '默认');
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(s.version || '')} ${esc(s.app || '')} <span class="enh-chip">宏：${esc(s.vba_warnings_label || '未配置')}</span></div>` +
+        `<div class="enh-row-sub">Internet 宏：${esc(internet)} · 程序化访问 VBA：${s.access_vbom === 1 ? '允许' : '未开启'} · 来源：${esc(s.vba_warnings_source || 'default')}</div></div></div>`);
+    });
+    locations.slice(0, 8).forEach((loc) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">受信任位置 ${esc(loc.version || '')}/${esc(loc.app || '')} <span class="enh-chip">${esc(loc.scope === 'policy' ? '策略' : '用户')}</span></div>` +
+        `<div class="enh-row-sub">${esc(loc.path || '')}${loc.allow_subfolders ? ' · 含子目录' : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 Office 宏安全风险线索</div>';
+  }
+
+  async function scanOfficeMacro() {
+    const pill = $('#suite-officemacro-pill');
+    const scanBtn = $('#suite-officemacro-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderOfficeMacro(await api('office_macro_scan'));
+    } catch (error) {
+      renderOfficeMacro({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindOfficeMacro() {
+    $('#suite-officemacro-scan')?.addEventListener('click', scanOfficeMacro);
+  }
+
+  /* ------------------------------------------------------------ Windows 凭据保护配置体检 */
+  function renderCredentialSecurity(res) {
+    const pill = $('#suite-credential-pill');
+    const summary = $('#suite-credential-summary');
+    const list = $('#suite-credential-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描凭据保护配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描凭据保护配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '凭据配置正常');
+    if (summary) {
+      const tri = (v) => (v === null || v === undefined ? '未配置/默认' : String(v));
+      const wd = res.wdigest_use_logon_credential === 1 ? '开启（明文缓存）' : tri(res.wdigest_use_logon_credential);
+      const ppl = res.lsa_ppl === null || res.lsa_ppl === undefined ? '未配置/默认' : String(res.lsa_ppl);
+      const auto = res.autologon_enabled === 1 ? '已启用' : (res.autologon_enabled === 0 ? '未启用' : '未配置/默认');
+      const credssp = res.credssp_oracle === null || res.credssp_oracle === undefined ? '未配置/默认' : String(res.credssp_oracle);
+      summary.textContent = `WDigest 明文缓存：${wd} · LSA PPL：${ppl}${res.lsa_ppl_boot !== null && res.lsa_ppl_boot !== undefined ? ` / Boot ${res.lsa_ppl_boot}` : ''} · 自动登录：${auto}${res.default_password_present ? '（检测到 DefaultPassword 存在值）' : ''} · CredSSP Oracle：${credssp} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现凭据保护弱配置风险线索</div>';
+  }
+
+  async function scanCredentialSecurity() {
+    const pill = $('#suite-credential-pill');
+    const scanBtn = $('#suite-credential-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderCredentialSecurity(await api('credential_security_scan'));
+    } catch (error) {
+      renderCredentialSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindCredentialSecurity() {
+    $('#suite-credential-scan')?.addEventListener('click', scanCredentialSecurity);
+  }
+
+  /* ------------------------------------------------------------ AppLocker / WDAC 与漏洞驱动阻止列表体检 */
+  function renderAppControl(res) {
+    const pill = $('#suite-appcontrol-pill');
+    const summary = $('#suite-appcontrol-summary');
+    const list = $('#suite-appcontrol-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描应用控制配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描应用控制配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const types = res.applocker_types || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '应用控制正常');
+    if (summary) {
+      const applocker = res.applocker_configured
+        ? types.map((t) => `${t.type}：${t.mode_label || '未知'}`).join('、')
+        : '未配置';
+      const vdb = res.vulnerable_driver_blocklist === 0
+        ? '已关闭'
+        : (res.vulnerable_driver_blocklist === 1 ? '已启用' : '未配置/默认');
+      summary.textContent = `AppLocker：${applocker} · WDAC 活动策略 ${res.wdac_active_policy_count || 0} 个 · AppIDSvc ${res.app_idsvc_label || '未知'} · 漏洞驱动阻止列表：${vdb} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    types.slice(0, 8).forEach((t) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">AppLocker ${esc(t.type || '')} <span class="enh-chip">${esc(t.mode_label || '未知')}</span></div>` +
+        `<div class="enh-row-sub">EnforcementMode=${t.enforcement_mode === null || t.enforcement_mode === undefined ? '未配置' : esc(String(t.enforcement_mode))}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现应用控制弱配置风险线索</div>';
+  }
+
+  async function scanAppControl() {
+    const pill = $('#suite-appcontrol-pill');
+    const scanBtn = $('#suite-appcontrol-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderAppControl(await api('app_control_scan'));
+    } catch (error) {
+      renderAppControl({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindAppControl() {
+    $('#suite-appcontrol-scan')?.addEventListener('click', scanAppControl);
+  }
+
+  /* ------------------------------------------------------------ UAC 与管理员令牌策略体检 */
+  function renderUacSecurity(res) {
+    const pill = $('#suite-uac-pill');
+    const summary = $('#suite-uac-summary');
+    const list = $('#suite-uac-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 UAC 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 UAC 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : 'UAC 配置正常');
+    if (summary) {
+      const tri = (v) => (v === null || v === undefined ? '未配置/默认' : String(v));
+      const uac = res.enable_lua === 1 ? '已开启' : (res.enable_lua === 0 ? '已关闭' : '未配置/默认');
+      const prompt = res.consent_prompt_behavior_admin_label || '未配置/默认';
+      const desktop = res.prompt_on_secure_desktop === 1 ? '已启用' : (res.prompt_on_secure_desktop === 0 ? '已关闭' : '未配置/默认');
+      const token = res.local_account_token_filter_policy === 1 ? '已启用（1）' : tri(res.local_account_token_filter_policy);
+      summary.textContent = `UAC：${uac} · 管理员提升提示：${prompt} · 安全桌面：${desktop} · 远程令牌过滤策略：${token} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 UAC 与管理员令牌策略弱配置风险线索</div>';
+  }
+
+  async function scanUacSecurity() {
+    const pill = $('#suite-uac-pill');
+    const scanBtn = $('#suite-uac-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderUacSecurity(await api('uac_security_scan'));
+    } catch (error) {
+      renderUacSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindUacSecurity() {
+    $('#suite-uac-scan')?.addEventListener('click', scanUacSecurity);
+  }
+
+  /* ------------------------------------------------------------ SMB 协议、签名与空会话安全体检 */
+  function renderSmbProtocol(res) {
+    const pill = $('#suite-smb-pill');
+    const summary = $('#suite-smb-summary');
+    const list = $('#suite-smb-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 SMB 协议配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 SMB 协议配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : 'SMB 配置正常');
+    if (summary) {
+      const sig = (v) => (v === 1 ? '要求签名' : (v === 0 ? '未要求签名' : '未配置/默认'));
+      const guest = res.allow_insecure_guest_auth === 1
+        ? `允许（来源：${res.allow_insecure_guest_auth_source || '默认'}）`
+        : (res.allow_insecure_guest_auth === 0 ? '已禁用' : '未配置/默认');
+      const smb1Server = res.server_smb1_enabled === 1 ? '已启用' : '未启用/未配置';
+      const smb1Client = res.smb1_client_start === null || res.smb1_client_start === undefined
+        ? '未配置/未知'
+        : `${res.smb1_client_label || '未知'}（Start=${res.smb1_client_start}）`;
+      summary.textContent = `服务端 SMB 签名：${sig(res.server_require_signature)} · 客户端 SMB 签名：${sig(res.workstation_require_signature)} · 不安全的来宾登录：${guest} · SMB1 服务端：${smb1Server} · SMB1 客户端：${smb1Client} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 SMB 协议与签名弱配置风险线索</div>';
+  }
+
+  async function scanSmbProtocol() {
+    const pill = $('#suite-smb-pill');
+    const scanBtn = $('#suite-smb-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderSmbProtocol(await api('smb_protocol_scan'));
+    } catch (error) {
+      renderSmbProtocol({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindSmbProtocol() {
+    $('#suite-smb-scan')?.addEventListener('click', scanSmbProtocol);
+  }
+
+  /* ------------------------------------------------------------ Windows 防火墙配置文件开关体检 */
+  function renderFirewallProfile(res) {
+    const pill = $('#suite-firewallprofile-pill');
+    const summary = $('#suite-firewallprofile-summary');
+    const list = $('#suite-firewallprofile-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描防火墙配置文件失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描防火墙配置文件失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '防火墙配置正常');
+    if (summary) {
+      const state = (row) => {
+        if (row.firewall_enabled === 1) return '已启用';
+        if (row.firewall_enabled === 0) return `已关闭（来源：${row.firewall_enabled_source || '未知'}）`;
+        return '未配置/默认';
+      };
+      const parts = (res.profiles || []).map((row) => `${row.label || row.profile}：${state(row)}`);
+      summary.textContent = `${parts.join(' · ') || '未读取到配置文件'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现防火墙配置文件弱配置风险线索</div>';
+  }
+
+  async function scanFirewallProfile() {
+    const pill = $('#suite-firewallprofile-pill');
+    const scanBtn = $('#suite-firewallprofile-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderFirewallProfile(await api('firewall_profile_scan'));
+    } catch (error) {
+      renderFirewallProfile({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindFirewallProfile() {
+    $('#suite-firewallprofile-scan')?.addEventListener('click', scanFirewallProfile);
+  }
+
+  /* ------------------------------------------------------------ 远程访问服务与 WinRM 配置体检 */
+  function renderRemoteAccess(res) {
+    const pill = $('#suite-remoteaccess-pill');
+    const summary = $('#suite-remoteaccess-summary');
+    const list = $('#suite-remoteaccess-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描远程访问配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描远程访问配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? '仅提示项' : '远程访问配置正常');
+    if (summary) {
+      const svc = (present, label) => (present ? (label || '未知') : '未安装');
+      summary.textContent = `WinRM：${svc(res.winrm_present, res.winrm_start_label)} · RemoteRegistry：${svc(res.remote_registry_present, res.remote_registry_start_label)} · Telnet：${svc(res.telnet_present, res.telnet_start_label)} · sshd：${svc(res.sshd_present, res.sshd_start_label)} · WSMan：${res.wsman_accessible ? '可读' : '不可访问/默认'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现非 RDP 远程访问服务弱配置风险线索</div>';
+  }
+
+  async function scanRemoteAccess() {
+    const pill = $('#suite-remoteaccess-pill');
+    const scanBtn = $('#suite-remoteaccess-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderRemoteAccess(await api('remote_access_scan'));
+    } catch (error) {
+      renderRemoteAccess({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindRemoteAccess() {
+    $('#suite-remoteaccess-scan')?.addEventListener('click', scanRemoteAccess);
+  }
+
+  /* ------------------------------------------------------------ Netlogon 安全通道与域控 LDAP 体检 */
+  function renderNetlogonLdap(res) {
+    const pill = $('#suite-netlogonldap-pill');
+    const summary = $('#suite-netlogonldap-summary');
+    const list = $('#suite-netlogonldap-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 Netlogon/LDAP 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 Netlogon/LDAP 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : 'Netlogon/LDAP 配置正常';
+    if (summary) {
+      const flag = (v) => (v === null || v === undefined ? '未配置' : String(v));
+      summary.textContent = `Netlogon：签名/加密=${flag(res.require_sign_or_seal)}/${flag(res.sign_secure_channel)}/${flag(res.seal_secure_channel)} · 强密钥=${flag(res.require_strong_key)} · 禁止改密=${flag(res.disable_password_change)} · 域控 NTDS：${res.ntds_present ? `LDAP 签名=${flag(res.ldap_server_integrity)}、通道绑定=${flag(res.ldap_enforce_channel_binding)}` : '未检测到'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 Netlogon 安全通道与域控 LDAP 加固风险线索</div>';
+  }
+
+  async function scanNetlogonLdap() {
+    const pill = $('#suite-netlogonldap-pill');
+    const scanBtn = $('#suite-netlogonldap-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderNetlogonLdap(await api('netlogon_ldap_scan'));
+    } catch (error) {
+      renderNetlogonLdap({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindNetlogonLdap() {
+    $('#suite-netlogonldap-scan')?.addEventListener('click', scanNetlogonLdap);
+  }
+
+  /* ------------------------------------------------------------ PowerShell 日志与执行策略体检 */
+  function renderPowershellPolicy(res) {
+    const pill = $('#suite-powershellpolicy-pill');
+    const summary = $('#suite-powershellpolicy-summary');
+    const list = $('#suite-powershellpolicy-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 PowerShell 策略失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 PowerShell 策略失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    if (pill) pill.textContent = (res.medium_count || 0) ? `${res.medium_count} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : 'PowerShell 策略正常');
+    if (summary) {
+      const mark = (v) => (v === 1 ? '开' : (v === 0 ? '关' : '—'));
+      const products = (res.products || []).map((p) => {
+        const name = p.product === 'WindowsPowerShell' ? 'WinPS 5.1' : 'PS 7';
+        return `${name}[脚本块:${mark(p.script_block_logging)} 模块:${mark(p.module_logging)} 转录:${mark(p.transcription)}]`;
+      });
+      const ep = res.execution_policy_effective
+        ? `${res.execution_policy_effective}（来源：${res.execution_policy_source}）`
+        : '未显式配置';
+      summary.textContent = `${products.join(' · ')} · 执行策略：${ep} · 需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 PowerShell 日志策略与执行策略弱配置风险线索</div>';
+  }
+
+  async function scanPowershellPolicy() {
+    const pill = $('#suite-powershellpolicy-pill');
+    const scanBtn = $('#suite-powershellpolicy-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderPowershellPolicy(await api('powershell_policy_scan'));
+    } catch (error) {
+      renderPowershellPolicy({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindPowershellPolicy() {
+    $('#suite-powershellpolicy-scan')?.addEventListener('click', scanPowershellPolicy);
+  }
+
+  /* ------------------------------------------------------------ Defender 攻击面缩减体检 */
+  function renderAttackSurface(res) {
+    const pill = $('#suite-attacksurface-pill');
+    const summary = $('#suite-attacksurface-summary');
+    const list = $('#suite-attacksurface-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描攻击面缩减配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描攻击面缩减配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '攻击面缩减配置正常');
+    if (summary) {
+      const val = (v) => (v === null || v === undefined ? '未配置' : (v === 0 ? '关闭(0)' : (v === 1 ? '阻止(1)' : (v === 2 ? '审核(2)' : String(v)))));
+      const src = (s) => (s === 'policy' ? '策略' : (s === 'local' ? '本地' : '—'));
+      summary.textContent = `受控文件夹访问：${val(res.cfa_effective)}（${src(res.cfa_source)}） · 网络保护：${val(res.network_protection_effective)}（${src(res.network_protection_source)}） · ASR 全局=${res.asr_global === null || res.asr_global === undefined ? '未配置' : res.asr_global}、规则 ${res.asr_rule_count || 0} 条（禁用 ${res.asr_disabled_count || 0}、仅审核 ${res.asr_audit_count || 0}） · 需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 Defender 攻击面缩减配置风险线索</div>';
+  }
+
+  async function scanAttackSurface() {
+    const pill = $('#suite-attacksurface-pill');
+    const scanBtn = $('#suite-attacksurface-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderAttackSurface(await api('attack_surface_scan'));
+    } catch (error) {
+      renderAttackSurface({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindAttackSurface() {
+    $('#suite-attacksurface-scan')?.addEventListener('click', scanAttackSurface);
+  }
+
+  /* ------------------------------------------------------------ Winlogon 登录链完整性体检 */
+  function renderWinlogonIntegrity(res) {
+    const pill = $('#suite-winlogonintegrity-pill');
+    const summary = $('#suite-winlogonintegrity-summary');
+    const list = $('#suite-winlogonintegrity-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 Winlogon 登录链失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 Winlogon 登录链失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : 'Winlogon 登录链正常';
+    if (summary) {
+      summary.textContent = `Shell=${res.shell || '未配置'} · Userinit=${res.userinit || '未配置'} · Notify 子键 ${res.notify_count || 0} 个 · 高关注 ${res.high_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 Winlogon 登录链篡改线索</div>';
+  }
+
+  async function scanWinlogonIntegrity() {
+    const pill = $('#suite-winlogonintegrity-pill');
+    const scanBtn = $('#suite-winlogonintegrity-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderWinlogonIntegrity(await api('winlogon_integrity_scan'));
+    } catch (error) {
+      renderWinlogonIntegrity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindWinlogonIntegrity() {
+    $('#suite-winlogonintegrity-scan')?.addEventListener('click', scanWinlogonIntegrity);
+  }
+
+  /* ------------------------------------------------------------ SmartScreen 与 Web 内容信誉体检 */
+  function renderSmartscreen(res) {
+    const pill = $('#suite-smartscreen-pill');
+    const summary = $('#suite-smartscreen-summary');
+    const list = $('#suite-smartscreen-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 SmartScreen 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 SmartScreen 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : 'SmartScreen 配置正常');
+    if (summary) {
+      const state = (v) => ({ disabled: '已关闭', block: '阻止', warn: '仅警告', enabled: '已启用', unknown: '未配置/未知' }[v] || String(v || '未知'));
+      const src = (s) => ({ policy: '策略', explorer: 'Explorer', apphost: 'AppHost' }[s] || '—');
+      const flag = (v) => (v === null || v === undefined ? '未配置' : String(v));
+      summary.textContent = `生效状态：${state(res.effective_state)}（${src(res.effective_source)}） · 策略 EnableSmartScreen=${flag(res.policy_enable_smartscreen)}、级别=${res.policy_shell_level || '未配置'} · Explorer=${res.explorer_smartscreen_enabled || '未配置'} · AppHost=${flag(res.apphost_enable_web_content_evaluation)} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 SmartScreen 配置风险线索</div>';
+  }
+
+  async function scanSmartscreen() {
+    const pill = $('#suite-smartscreen-pill');
+    const scanBtn = $('#suite-smartscreen-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderSmartscreen(await api('smartscreen_scan'));
+    } catch (error) {
+      renderSmartscreen({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindSmartscreen() {
+    $('#suite-smartscreen-scan')?.addEventListener('click', scanSmartscreen);
+  }
+
+  /* ------------------------------------------------------------ 名称解析安全体检 */
+  function renderNameResolution(res) {
+    const pill = $('#suite-nameresolution-pill');
+    const summary = $('#suite-nameresolution-summary');
+    const list = $('#suite-nameresolution-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描名称解析配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描名称解析配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '名称解析配置正常');
+    if (summary) {
+      const st = (v) => ({ disabled: '已禁用', enabled: '已启用', invalid: '取值异常', not_configured: '未配置' }[v] || String(v || '未知'));
+      summary.textContent = `LLMNR：${st(res.llmnr_state)} · mDNS：${st(res.mdns_state)} · NetBIOS 接口：显式启用 ${res.netbios_enabled_count || 0}、禁用 ${res.netbios_disabled_count || 0}、默认 ${res.netbios_default_count || 0} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现名称解析配置风险线索</div>';
+  }
+
+  async function scanNameResolution() {
+    const pill = $('#suite-nameresolution-pill');
+    const scanBtn = $('#suite-nameresolution-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderNameResolution(await api('name_resolution_scan'));
+    } catch (error) {
+      renderNameResolution({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindNameResolution() {
+    $('#suite-nameresolution-scan')?.addEventListener('click', scanNameResolution);
+  }
+
+  /* ------------------------------------------------------------ 网络发现与 WebDAV 客户端服务体检 */
+  function renderNetworkDiscovery(res) {
+    const pill = $('#suite-networkdiscovery-pill');
+    const summary = $('#suite-networkdiscovery-summary');
+    const list = $('#suite-networkdiscovery-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描网络发现服务失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描网络发现服务失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '网络发现服务正常');
+    if (summary) {
+      const st = (v) => ({ automatic: '自动', manual: '手动', disabled: '已禁用', absent: '未安装/未配置', unexpected: '异常取值', invalid: '非法值' }[v] || String(v || '未知'));
+      const flag = (v) => (v === null || v === undefined ? '未配置' : String(v));
+      summary.textContent = `WebClient：${st(res.webclient_state)}（Start=${flag(res.webclient_start)}） · SSDP=${flag(res.ssdpsrv_start)}、UPnP=${flag(res.upnphost_start)}、FDResPub=${flag(res.fdrespub_start)}、fdPHost=${flag(res.fdphost_start)} · 自动发现服务 ${res.discovery_auto_count || 0} 个 · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现网络发现服务风险线索</div>';
+  }
+
+  async function scanNetworkDiscovery() {
+    const pill = $('#suite-networkdiscovery-pill');
+    const scanBtn = $('#suite-networkdiscovery-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderNetworkDiscovery(await api('network_discovery_scan'));
+    } catch (error) {
+      renderNetworkDiscovery({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindNetworkDiscovery() {
+    $('#suite-networkdiscovery-scan')?.addEventListener('click', scanNetworkDiscovery);
+  }
+
+  /* ------------------------------------------------------------ IFEO 与 SilentProcessExit 劫持配置体检 */
+  function renderIfeoSecurity(res) {
+    const pill = $('#suite-ifeosecurity-pill');
+    const summary = $('#suite-ifeosecurity-summary');
+    const list = $('#suite-ifeosecurity-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描 IFEO 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描 IFEO 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : 'IFEO 配置正常');
+    if (summary) {
+      summary.textContent = `已配置映像 ${res.entry_count || 0} 个（Debugger ${res.debugger_count || 0}、VerifierDlls ${res.verifier_dll_count || 0}、SilentProcessExit ${res.silent_exit_count || 0}） · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现 IFEO 劫持配置风险线索</div>';
+  }
+
+  async function scanIfeoSecurity() {
+    const pill = $('#suite-ifeosecurity-pill');
+    const scanBtn = $('#suite-ifeosecurity-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderIfeoSecurity(await api('ifeo_security_scan'));
+    } catch (error) {
+      renderIfeoSecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindIfeoSecurity() {
+    $('#suite-ifeosecurity-scan')?.addEventListener('click', scanIfeoSecurity);
+  }
+
+  /* ------------------------------------------------------------ WinINET 代理与 PAC 自动配置体检 */
+  function renderProxySecurity(res) {
+    const pill = $('#suite-proxysecurity-pill');
+    const summary = $('#suite-proxysecurity-summary');
+    const list = $('#suite-proxysecurity-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描代理与 PAC 配置失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描代理与 PAC 配置失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '代理与 PAC 配置正常');
+    if (summary) {
+      const src = (v) => ({ policy_hklm: 'HKLM 组策略', policy_hkcu: 'HKCU 组策略', user: '用户级', machine: '机器级' }[v] || String(v || '未配置'));
+      const enabled = res.proxy_enable === null || res.proxy_enable === undefined ? '未配置' : String(res.proxy_enable);
+      summary.textContent = `ProxyEnable：${enabled} · PAC：${res.auto_config_url || '未配置'}（来源：${src(res.auto_config_url_source)}） · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现代理与 PAC 配置风险线索</div>';
+  }
+
+  async function scanProxySecurity() {
+    const pill = $('#suite-proxysecurity-pill');
+    const scanBtn = $('#suite-proxysecurity-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderProxySecurity(await api('proxy_security_scan'));
+    } catch (error) {
+      renderProxySecurity({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindProxySecurity() {
+    $('#suite-proxysecurity-scan')?.addEventListener('click', scanProxySecurity);
+  }
+
+  /* ------------------------------------------------------------ Windows 脚本宿主与脚本文件关联体检 */
+  function renderScriptHost(res) {
+    const pill = $('#suite-scripthost-pill');
+    const summary = $('#suite-scripthost-summary');
+    const list = $('#suite-scripthost-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描脚本宿主关联失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描脚本宿主关联失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '脚本宿主配置正常');
+    if (summary) {
+      summary.textContent = `已识别脚本扩展名 ${res.extension_count || 0} 个（命令 ${res.command_count || 0} 个、用户级覆盖 ${res.user_override_count || 0} 个） · WSH ${res.wsh_disabled ? '已禁用' : '未禁用'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现脚本宿主与文件关联风险线索</div>';
+  }
+
+  async function scanScriptHost() {
+    const pill = $('#suite-scripthost-pill');
+    const scanBtn = $('#suite-scripthost-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderScriptHost(await api('script_host_scan'));
+    } catch (error) {
+      renderScriptHost({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindScriptHost() {
+    $('#suite-scripthost-scan')?.addEventListener('click', scanScriptHost);
+  }
+
+  /* ------------------------------------------------------------ 自动播放与自动运行策略体检 */
+  function renderAutorunPolicy(res) {
+    const pill = $('#suite-autorunpolicy-pill');
+    const summary = $('#suite-autorunpolicy-summary');
+    const list = $('#suite-autorunpolicy-list');
+    if (!list) return;
+    if (!res || res.ok === false) {
+      if (pill) pill.textContent = '扫描失败';
+      if (summary) summary.textContent = (res && res.error) || '扫描自动播放策略失败';
+      list.innerHTML = `<div class="enh-empty">${esc((res && res.error) || '扫描自动播放策略失败')}</div>`;
+      return;
+    }
+    const findings = res.findings || [];
+    const need = (res.high_count || 0) + (res.medium_count || 0);
+    if (pill) pill.textContent = need ? `${need} 项需关注` : ((res.low_count || 0) ? `提示 ${res.low_count} 项` : '自动播放策略正常');
+    if (summary) {
+      const fmt = (v) => (v === null || v === undefined ? '未配置' : String(v));
+      summary.textContent = `NoAutorun：${fmt(res.no_autorun)} · NoDriveTypeAutoRun：${fmt(res.no_drive_type_autorun)} · 可移动介质自动运行：${res.autorun_removable_disabled ? '已禁用' : '未禁用'} · 自动播放加固：${res.autoplay_policy_disabled ? '已配置' : '未配置'} · 高关注 ${res.high_count || 0} 项、需关注 ${res.medium_count || 0} 项、提示 ${res.low_count || 0} 项。`;
+    }
+    const rows = [];
+    (res.warnings || []).slice(0, 5).forEach((w) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">读取提示 <span class="enh-chip">注意</span></div><div class="enh-row-sub">${esc(w)}</div></div></div>`);
+    });
+    findings.slice(0, 15).forEach((f) => {
+      rows.push(`<div class="enh-row"><div class="enh-row-main"><div class="enh-row-title">${esc(f.title || '')} <span class="enh-chip">${esc(f.severity_label || f.severity || '')}</span></div>` +
+        `<div class="enh-row-sub">${esc(f.detail || '')}${f.advice ? ' 建议：' + esc(f.advice) : ''}</div></div></div>`);
+    });
+    list.innerHTML = rows.join('') || '<div class="enh-empty">未发现自动播放与自动运行策略风险线索</div>';
+  }
+
+  async function scanAutorunPolicy() {
+    const pill = $('#suite-autorunpolicy-pill');
+    const scanBtn = $('#suite-autorunpolicy-scan');
+    if (pill) pill.textContent = '扫描中…';
+    if (scanBtn) scanBtn.disabled = true;
+    try {
+      renderAutorunPolicy(await api('autorun_policy_scan'));
+    } catch (error) {
+      renderAutorunPolicy({ ok: false, error: (error && error.message) || String(error) });
+    }
+    if (scanBtn) scanBtn.disabled = false;
+  }
+
+  function bindAutorunPolicy() {
+    $('#suite-autorunpolicy-scan')?.addEventListener('click', scanAutorunPolicy);
+  }
+
   /* ------------------------------------------------------------ 总刷新/入口 */
   async function refreshAll() {
     const status = await api('security_center_status', true);
@@ -2596,7 +3578,7 @@
       const mc = $('#suite-mail-clients');
       if (mc) mc.textContent = '支持的邮件客户端：' + (mailClients.map((c) => `${c.name}${c.detected ? '（已检测到）' : ''}`).join('、') || '—');
     }
-    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine(), loadShredHistory(), refreshShredEngine(), refreshPopupRules()]);
+    await Promise.all([refreshVault(), refreshUnlockerTemp(), refreshMailQuarantine(), loadShredHistory(), refreshPopupRules()]);
   }
 
   function bindOnce() {
@@ -2634,6 +3616,26 @@
     bindWifiSecurity();
     bindInstallerUpdate();
     bindExploitMitigation();
+    bindDefenderAudit();
+    bindRdpSecurity();
+    bindOfficeMacro();
+    bindCredentialSecurity();
+    bindAppControl();
+    bindUacSecurity();
+    bindSmbProtocol();
+    bindFirewallProfile();
+    bindRemoteAccess();
+    bindNetlogonLdap();
+    bindPowershellPolicy();
+    bindAttackSurface();
+    bindWinlogonIntegrity();
+    bindSmartscreen();
+    bindNameResolution();
+    bindNetworkDiscovery();
+    bindIfeoSecurity();
+    bindProxySecurity();
+    bindScriptHost();
+    bindAutorunPolicy();
   }
 
   window.DreamAVSecuritySuite = {

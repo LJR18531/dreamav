@@ -1,14 +1,7 @@
 """ETW-TI（Microsoft-Windows-Threat-Intelligence）行为源。
 
-ETW-TI 是内核 provider，普通会话无权订阅；DreamAV 通过实验性的自保护
-（PPL-like EPROCESS patch）让 sidecar 自己获得订阅权限。本模块只做两件事：
-
-- 把 TI 事件映射成跨进程高危行为（远程分配/写入/读内存、APC、线程上下文等）；
-- 通过 ``LiveSidecar`` 常驻消费（sidecar 打开每进程 VmLogging、只订阅跨进程
-  关键字），失败时明确报告，不假装已启用。
-
-这不是微软 PPL/ELAM 授权：任何内核驱动都能撤销该 patch，事件也可能被
-BYOVD/内核漏洞关闭。检测结果只是告警，不是内核拦截。
+普通会话无权订阅该受保护提供程序。旧采集器已停用，保留已有事件的
+映射及模拟输入。检测结果只是告警，不是内核拦截。
 """
 
 from __future__ import annotations
@@ -80,7 +73,9 @@ def _field(fields: dict[str, Any], *names: str) -> str:
 
 def _pid(value: str) -> int:
     try:
-        return int(value, 0)
+        raw = str(value).strip().lower()
+        pid = int(raw, 16 if raw.startswith("0x") else 10)
+        return pid if 0 < pid <= 0xFFFFFFFF else 0
     except (TypeError, ValueError):
         return 0
 
@@ -165,8 +160,7 @@ class ThreatIntelWatcher:
         self.error = ""
         self.backend = "etw-ti"
         self._lock = threading.Lock()
-        # Serialize start/stop so a repeated start() can never leak a second
-        # self-PPL sidecar or race with stop().
+        # Serialize repeated start/stop of a supplied event source.
         self._lifecycle_lock = threading.RLock()
 
     def _note_error(self, message: str) -> None:
@@ -199,29 +193,18 @@ class ThreatIntelWatcher:
             if self.alive():
                 return True
             if self._sidecar_factory is None:
-                try:
-                    if not etw_sidecar.available():
-                        self._note_error("ETW sidecar 不存在，无法启用 ETW-TI")
-                        return False
-                except Exception as exc:  # noqa: BLE001
-                    self._note_error(f"{type(exc).__name__}: {exc}")
-                    return False
-                factory = etw_sidecar.LiveSidecar
-                executable = self._executable or etw_sidecar.sidecar_path()
-            else:
-                factory = self._sidecar_factory
-                executable = self._executable
+                self._note_error(etw_sidecar.RETIRED_PROVIDER)
+                return False
+            factory = self._sidecar_factory
             sidecar: Any | None = None
             try:
                 sidecar = factory(
                     self._on_event,
                     on_error=self._note_error,
-                    executable=executable,
+                    executable=self._executable,
                     keywords=etw_sidecar.ETW_TI_REMOTE_KEYWORDS,
                     startup_timeout=self._startup_timeout,
                     provider=etw_sidecar.PROVIDER_ETW_TI,
-                    self_ppl=True,
-                    enable_vm_logging=True,
                 )
                 if sidecar.start():
                     self._sidecar = sidecar

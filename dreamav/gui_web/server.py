@@ -14,7 +14,9 @@ pywebview 6.x + pythonnet 3.x 在 Windows 上有一个已知问题——桥接�
 
 from __future__ import annotations
 
+import gzip
 import hmac
+import html as html_module
 import json
 import os
 import secrets
@@ -92,10 +94,13 @@ _OPS_WRITES = {
     "startup_batch", "trust_cleanup", "guard_rule_feedback", "network_quick_block",
     "timeline_mark", "report_schedule_set", "report_schedule_run_now",
     "scan_history_remove",
+    "engine_settings_save",
     "config_backup_export", "config_backup_restore", "scan_mark_false_positive",
-    "incident_playbook_execute",
+    "scan_fp_feedback_export",
+    "incident_playbook_execute", "autostart_set",
     "quarantine_delete", "quarantine_restore", "quarantine_add",
-    "trust_add", "trust_add_file", "trust_remove", "startup_disable", "startup_enable",
+    "trust_add", "trust_add_file", "trust_add_path", "trust_remove", "trust_remove_paths",
+    "startup_disable", "startup_enable",
 }
 # 安全体验中心（防勒索保险库/文件解除占用/场景/通知/网址/隐私/邮件/右键）
 _SECURITY_WRITES = {
@@ -139,6 +144,15 @@ _SECURITY_READS = {
     "local_account_scan", "connection_scan", "eventlog_scan",
     "tls_security_scan", "print_security_scan", "recovery_readiness_scan",
     "wifi_security_scan", "installer_update_scan", "exploit_mitigation_scan",
+    "defender_audit_scan", "rdp_security_scan", "office_macro_scan",
+    "credential_security_scan", "app_control_scan",
+    "uac_security_scan", "smb_protocol_scan",
+    "firewall_profile_scan", "remote_access_scan",
+    "netlogon_ldap_scan", "powershell_policy_scan",
+    "attack_surface_scan", "winlogon_integrity_scan", "smartscreen_scan",
+    "name_resolution_scan", "network_discovery_scan",
+    "ifeo_security_scan", "proxy_security_scan",
+    "script_host_scan", "autorun_policy_scan",
 }
 # 高级防护中心：advanced_action 为写入口，advanced_query/status/i18n_bundle 只读
 _ADVANCED_WRITES = {"advanced_action"}
@@ -195,7 +209,13 @@ _ALLOWED = {
     "network_control_disable", "network_control_restore", "network_control_pick_program",
     *_FILE_ACCESS_READS, *_FILE_ACCESS_WRITES,
     "scan_presets", "list_dirs", "scan_categories", "resolve_scan_category",
-    "start_scan", "stop_scan", "poll_events", "scan_running", "scan_set_show_clean",
+    "expand_paths",
+    "start_scan", "stop_scan", "pause_scan", "resume_scan", "scan_checkpoint",
+    "scan_checkpoint_clear",
+    "poll_events", "scan_running", "scan_set_show_clean",
+    "engine_settings", "engine_settings_save",
+    "autostart_status", "isolation_status", "app_update_check",
+    "export_scan_data",
     "timeline_events", "timeline_sessions", "timeline_tree", "timeline_clear", "timeline_prune",
     "threat_trace_list", "threat_trace_detail", "threat_trace_export",
     "threat_trace_demo_start", "threat_trace_demo_status", "threat_trace_act",
@@ -263,8 +283,10 @@ _ALLOWED = {
     "quarantine_add", "quarantine_list", "quarantine_restore", "quarantine_delete",
     "quarantine_verify",
     "trust_list", "trust_entries", "trust_add", "trust_remove", "trust_add_file",
+    "trust_add_path", "trust_remove_paths",
     "log_tail", "log_query", "log_export", "log_export_batch", "log_export_history",
     "log_settings", "clear_log", "set_log_settings",
+    "timeline_export",
     "export_report", "export_results_csv",
     "export_quarantine_csv", "export_trust_csv", "security_report", "overview", "open_path",
     "extract_reported_files",
@@ -277,6 +299,7 @@ _ALLOWED = {
     "timeline_mark", "timeline_marks", "report_schedule_get", "report_schedule_set",
     "report_schedule_run_now", "report_history", "config_backup_export", "config_backup_list",
     "config_backup_preview", "config_backup_restore", "scan_fp_list", "scan_mark_false_positive",
+    "scan_fp_feedback_export",
     "incident_playbook_preview", "incident_playbook_execute", "incident_playbook_history",
     "global_search", "ops_audit",
     *_SECURITY_READS, *_SECURITY_WRITES,
@@ -284,8 +307,40 @@ _ALLOWED = {
 }
 
 
+_UI_CHECK_READS = frozenset({"get_status", "overview", "guard_status", "scan_running", "quick_targets",
+                             "scan_fp_list", "scan_plans_list", "access_status", "onboarding_status"})
+
+
+def _error_page(title: str, detail: str) -> bytes:
+    safe_title = html_module.escape(str(title), quote=True)
+    safe_detail = html_module.escape(str(detail), quote=True)
+    return (
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        f"<title>{safe_title} - DreamAV</title>"
+        "<style>body{margin:0;font:15px/1.7 'Microsoft YaHei UI',sans-serif;background:#f5f7fb;color:#1f2937}"
+        "main{max-width:720px;margin:14vh auto;padding:32px 36px;background:#fff;border:1px solid #e5e7eb;"
+        "border-radius:14px;box-shadow:0 2px 10px rgba(15,23,42,.05)}h1{margin:0 0 12px;font-size:22px}"
+        "p{margin:0;color:#4b5563;white-space:pre-wrap;word-break:break-word}"
+        "button{margin-top:20px;padding:8px 18px;border:0;border-radius:8px;background:#2563eb;color:#fff;"
+        "font:inherit;cursor:pointer}</style><main>"
+        f"<h1>{safe_title}</h1><p>{safe_detail}</p>"
+        "<button onclick=\"location.reload()\">重新加载</button></main></html>"
+    ).encode("utf-8")
+
+
+def _static_missing_page() -> bytes:
+    return _error_page(
+        "界面资源缺失",
+        "未找到 DreamAV 界面资源（webui/index.html 或 desktop.html.gz）。\n"
+        "请确认已将发布包完整解压到本地目录，不要只复制 DreamAV.exe。",
+    )
+
+
 class _Handler(BaseHTTPRequestHandler):
-    api: WebApi
+    api: WebApi | None
+    init_error = ""
+    ui_check = False
     r0_authority: str
     r0_origin: str
     r0_session: str
@@ -301,17 +356,36 @@ class _Handler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         if path in ("/", ""):
             path = "/index.html"
-        target = (WEBUI_DIR / path.lstrip("/")).resolve()
         try:
-            target.relative_to(WEBUI_DIR.resolve())
-        except ValueError:
-            self._send(403, b"forbidden", "text/plain")
+            if path == "/index.html" and (WEBUI_DIR / "desktop.html.gz").is_file():
+                packed = (WEBUI_DIR / "desktop.html.gz").read_bytes()
+                if "gzip" in self.headers.get("Accept-Encoding", "").lower().replace(" ", "").split(","):
+                    self._send(200, packed, _MIME[".html"], compressed=True)
+                else:
+                    self._send(200, gzip.decompress(packed), _MIME[".html"])
+                return
+            target = (WEBUI_DIR / path.lstrip("/")).resolve()
+            try:
+                target.relative_to(WEBUI_DIR.resolve())
+            except ValueError:
+                self._send(403, b"forbidden", "text/plain")
+                return
+            if not target.is_file():
+                if path == "/index.html":
+                    self._send(503, _static_missing_page(), _MIME[".html"])
+                else:
+                    self._send(404, b"not found", "text/plain")
+                return
+            content = target.read_bytes()
+            self._send(200, content, _MIME.get(target.suffix.lower(), "application/octet-stream"))
+        except (BrokenPipeError, ConnectionResetError):
             return
-        if not target.is_file():
-            self._send(404, b"not found", "text/plain")
-            return
-        content = target.read_bytes()
-        self._send(200, content, _MIME.get(target.suffix.lower(), "application/octet-stream"))
+        except Exception as exc:  # noqa: BLE001 - 静态资源故障也要返回可读页面，不能白屏
+            log.exception("静态资源读取失败: %s", self.path)
+            try:
+                self._send(500, _error_page("界面资源加载失败", f"{type(exc).__name__}: {exc}"), _MIME[".html"])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     # ------------------------------------------------------------ API
     def do_POST(self) -> None:  # noqa: N802
@@ -320,6 +394,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
             return
         name = parsed.path[len("/api/"):].strip("/")
+        if getattr(self, "init_error", ""):
+            self._json(503, {"ok": False, "error": self.init_error})
+            return
+        if self.ui_check and name not in _UI_CHECK_READS:
+            self._json(403, {"ok": False, "error": "界面自检仅允许读取首屏状态"})
+            return
         if name not in _ALLOWED:
             self._json(400, {"ok": False, "error": f"未知接口: {name}"})
             return
@@ -436,9 +516,12 @@ class _Handler(BaseHTTPRequestHandler):
             status = 500
         self._send(status, data, "application/json; charset=utf-8")
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, *, compressed: bool = False) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
@@ -493,6 +576,9 @@ class _LookupHandler(BaseHTTPRequestHandler):
         if parsed.path != "/api/url_lookup":
             self._json(404, {"ok": False, "error": "not found"})
             return
+        if self.api is None:
+            self._json(503, {"ok": False, "error": "本地服务尚未完成初始化"})
+            return
         query = parse_qs(parsed.query)
         domain = str((query.get("domain") or [""])[0])
         url = str((query.get("url") or [""])[0])
@@ -507,15 +593,27 @@ class ApiServer:
     """在后台线程里跑 HTTP 服务，进程退出时自动停。"""
 
     def __init__(self, api: WebApi | None = None, host: str = "127.0.0.1", port: int = 0,
-                 confirmer: object | None = None) -> None:
+                 confirmer: object | None = None, *, ui_check: bool = False) -> None:
         address = ip_address(host)
         if address.version != 4 or not address.is_loopback:
             raise ValueError("DreamAV 本地服务只允许监听 IPv4 回环地址")
-        self.api = api or WebApi()
+        self.init_error = ""
+        if api is None:
+            try:
+                api = WebApi()
+            except Exception as exc:  # noqa: BLE001 - 仍启动 HTTP 服务并给界面明确错误
+                log.exception("本地 API 初始化失败")
+                self.init_error = f"本地服务初始化失败：{type(exc).__name__}: {exc}"
+        self.api = api
+        self.ui_check = ui_check
+        if ui_check and self.api is not None:
+            self.api.user_desktop = True
         self._r0_session = secrets.token_urlsafe(32)
         self._confirmer = confirmer if confirmer is not None else InteractiveConfirmer()
         handler = type("BoundHandler", (_Handler,), {
             "api": self.api,
+            "init_error": self.init_error,
+            "ui_check": ui_check,
             "r0_session": self._r0_session,
             "confirmer": self._confirmer,
         })
@@ -527,7 +625,14 @@ class ApiServer:
         handler.r0_origin = f"http://{handler.r0_authority}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         # 固定端口的只读查询桥，供浏览器扩展做 5000 条以外的本地实时查询。
-        self.lookup_port = int(os.environ.get("DREAMAV_LOOKUP_PORT", LOOKUP_PORT) or 0)
+        self.lookup_port = 0
+        if not ui_check and self.api is not None:
+            try:
+                port_value = int(os.environ.get("DREAMAV_LOOKUP_PORT", LOOKUP_PORT) or 0)
+                if 0 <= port_value <= 65535:
+                    self.lookup_port = port_value
+            except ValueError:
+                log.warning("查询桥端口无效，已跳过可选查询桥")
         self.lookup_url = ""
         self._lookup_server: ThreadingHTTPServer | None = None
         self._lookup_thread: threading.Thread | None = None
@@ -557,28 +662,57 @@ class ApiServer:
 
     def start(self) -> str:
         self._thread.start()
+        if self.ui_check:
+            return self.url
         if self._lookup_thread is not None and self._lookup_server is not None:
             self._lookup_thread.start()
             log.info("URL 查询桥已启动: %s", self.lookup_url)
-        try:
-            self.api.start_scheduler()
-        except Exception as exc:  # noqa: BLE001 - 计划失败不影响界面
-            log.warning("扫描计划启动失败: %s", exc)
-        try:
-            self.api.start_removable_watcher()
-        except Exception as exc:  # noqa: BLE001 - 盘符轮询失败不影响界面
-            log.warning("可移动盘监测启动失败: %s", exc)
+        if self.api is not None:
+            try:
+                self.api.start_scheduler()
+            except Exception as exc:  # noqa: BLE001 - 计划失败不影响界面
+                log.warning("扫描计划启动失败: %s", exc)
+            try:
+                self.api.start_removable_watcher()
+            except Exception as exc:  # noqa: BLE001 - 盘符轮询失败不影响界面
+                log.warning("可移动盘监测启动失败: %s", exc)
+            if not getattr(self.api, "user_desktop", False):
+                # Privileged recovery can wait on driver/WFP RPCs; never keep the
+                # browser window blank while it runs.
+                threading.Thread(target=self._restore_privileged_services,
+                                 name="dreamav-restore-services", daemon=True).start()
+            try:
+                from ..config import load_config
+
+                cfg = load_config()
+                if bool(cfg.get("url_feeds.auto_update", True)):
+                    self.api.start_url_auto_update(
+                        True, float(cfg.get("url_feeds.interval_hours", 6) or 6))
+            except Exception as exc:  # noqa: BLE001 - 公开源更新失败不影响界面
+                log.warning("公开网址源自动更新启动失败: %s", exc)
+        else:
+            log.warning("本地 API 未初始化，界面仅显示错误页: %s", self.init_error)
+        log.info("WebView2 API 服务已启动: %s", self.url)
+        return self.url
+
+    def _restore_privileged_services(self) -> None:
+        if self.api is None:
+            return
         try:
             # 上次进程异常退出或系统重启后，WFP 的易失规则表可能为空。
             # 状态文件仍为 active 时按已保存策略重新下发；规则已一致则不做修改。
-            reconcile = getattr(getattr(self.api, "_network_control", None), "reconcile", None)
+            network = getattr(self.api, "_network_control", None)
+            getter = getattr(self.api, "_get_network_control", None)
+            if network is None and callable(getter):
+                network = getter()
+            reconcile = getattr(network, "reconcile", None)
             if callable(reconcile):
                 restored = reconcile()
                 if isinstance(restored, dict) and not restored.get("ok", True):
                     log.warning("网络控制 WFP 规则启动恢复未完成: %s",
                                 restored.get("error") or restored.get("warnings"))
             # 后台跟随接口网段与 DNS/CDN 变化，只在下发结果变化时重新写入驱动。
-            start_monitor = getattr(getattr(self.api, "_network_control", None), "start_monitor", None)
+            start_monitor = getattr(network, "start_monitor", None)
             if callable(start_monitor):
                 start_monitor()
             # 把恶意网址库下发到 WFP 驱动内核过滤；驱动未加载/旧版时后台自动重试。
@@ -592,19 +726,19 @@ class ApiServer:
                 log.warning("高级文件保护策略启动恢复未完成: %s", restored.get("error"))
         except Exception as exc:  # noqa: BLE001 - 恢复失败不影响界面启动，保护面板会显示降级
             log.warning("高级文件保护启动恢复异常: %s", exc)
-        try:
-            from ..config import load_config
-
-            cfg = load_config()
-            if bool(cfg.get("url_feeds.auto_update", True)):
-                self.api.start_url_auto_update(
-                    True, float(cfg.get("url_feeds.interval_hours", 6) or 6))
-        except Exception as exc:  # noqa: BLE001 - 公开源更新失败不影响界面
-            log.warning("公开网址源自动更新启动失败: %s", exc)
-        log.info("WebView2 API 服务已启动: %s", self.url)
-        return self.url
 
     def stop(self) -> None:
+        if self.ui_check:
+            self._server.shutdown()
+            self._server.server_close()
+            return
+        if self.api is None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            return
         try:
             from ..network import wfp_url_guard
 

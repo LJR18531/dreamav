@@ -16,6 +16,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
@@ -25,6 +26,20 @@ from .logging_setup import get_logger
 log = get_logger("win_isolation")
 
 SESSION_ENV = "DREAMAV_R0_SESSION"
+
+# 最近一次 UI 进程启动的降权结果，供界面/诊断展示（不参与安全决策）。
+_LAST_ISOLATION: dict[str, object] = {"demoted": None, "reason": "", "message": "", "at": 0.0}
+
+
+def last_isolation() -> dict[str, object]:
+    """返回最近一次调用 spawn_unprivileged 的降权状态快照。"""
+    return dict(_LAST_ISOLATION)
+
+
+def _record_isolation(demoted: bool | None, reason: str, message: str = "") -> None:
+    _LAST_ISOLATION.update({
+        "demoted": demoted, "reason": reason, "message": message, "at": time.time(),
+    })
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
@@ -46,6 +61,14 @@ _STILL_ACTIVE = 259
 _TH32CS_SNAPPROCESS = 0x00000002
 _PROCESS_TERMINATE = 0x0001
 _SYNCHRONIZE = 0x00100000
+
+
+class ShellTokenUnavailable(OSError):
+    """拿不到可用的 explorer 普通令牌；code 用于区分「预期不可用」与真实故障。"""
+
+    def __init__(self, message: str, code: str = "unavailable") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 if os.name == "nt":
@@ -353,7 +376,14 @@ def _find_shell_token() -> tuple[int, int, dict]:
             if raw.value:
                 k32.CloseHandle(raw)
             k32.CloseHandle(process)
-    raise OSError(last_error or "无法获取 explorer 令牌")
+    if last_error == "explorer token 仍为提权令牌":
+        # 常见于关闭了 UAC 或 explorer 以管理员身份运行的环境：整机都在高完整性下，
+        # 没有 medium 令牌可借，不是降权实现故障。
+        raise ShellTokenUnavailable(
+            "当前会话的 explorer 本身以管理员权限运行，没有普通用户令牌可借用",
+            code="explorer_elevated",
+        )
+    raise ShellTokenUnavailable(last_error or "无法获取 explorer 令牌")
 
 
 def _environment_block(env: dict[str, str] | None) -> ctypes.Array | None:
@@ -420,9 +450,27 @@ def spawn_unprivileged(command: list[str], *, cwd: str | None = None,
             log.info("已降权启动 UI 进程 pid=%s (integrity=%s, explorer=%s)",
                      proc.pid, proc.token.get("integrity_level", "?"),
                      getattr(proc, "explorer_pid", "?"))
+            _record_isolation(True, "explorer_token",
+                              f"界面进程以 explorer 普通令牌启动（pid={proc.pid}）")
             return proc
+        except ShellTokenUnavailable as exc:
+            if exc.code == "explorer_elevated":
+                # 预期情况：explorer 自身就是提权进程，无普通令牌可借。用 info 级别，
+                # 不把环境问题伪装成故障 WARNING。
+                log.info("未降权启动 UI 进程：%s；界面进程按当前（管理员）权限运行", exc)
+                _record_isolation(False, "explorer_elevated",
+                                  "当前会话的 explorer 以管理员身份运行，无法借用普通令牌；"
+                                  "界面进程按管理员权限启动")
+            else:
+                log.warning("UI 进程降权启动失败，退回普通启动: %s", exc)
+                _record_isolation(False, "token_unavailable",
+                                  f"无法借用 explorer 令牌：{exc}")
         except Exception as exc:  # noqa: BLE001 - 降权失败不阻断启动
             log.warning("UI 进程降权启动失败，退回普通启动: %s", exc)
+            _record_isolation(False, "failed", f"降权启动失败：{exc}")
+    else:
+        _record_isolation(False, "core_not_elevated",
+                          "核心进程未以管理员身份运行，界面进程无需降权")
     proc = subprocess.Popen(command, cwd=cwd, env=env)
     try:
         proc.demoted = False  # type: ignore[attr-defined]

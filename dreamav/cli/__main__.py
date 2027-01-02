@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from .. import __version__
 from ..config import DATA_DIR, MODELS_DIR, PROJECT_ROOT, REPORTS_DIR, ensure_dirs, load_config
@@ -124,68 +125,114 @@ def cmd_scan(args: argparse.Namespace) -> int:
 # 不传时把 None 交给引擎按配置决定。旧实现不传就传 False，导致
 # `dreamav scan <父目录>` 只扫顶层、子目录里的样本全部漏扫（2026-11-21 修）。
     recursive = True if args.recursive else None
+    started = time.time()
     targets: list[Path] = []
     directories: list[Path] = []
+    seen_target_keys: set[str] = set()
+
+    def add_target_path(p: Path) -> None:
+        if p.is_dir():
+            directories.append(p)
+            entries = engine.walk(p, recursive=recursive)
+        else:
+            entries = [p]
+        for entry in entries:
+            key = os.path.normcase(os.path.abspath(str(entry)))
+            if key in seen_target_keys:
+                continue
+            seen_target_keys.add(key)
+            targets.append(entry)
+
     for raw in args.paths:
         p = Path(raw)
         if not p.exists():
             _log(f"[跳过] 路径不存在: {p}")
             continue
-        if p.is_dir():
-            directories.append(p)
-        targets.extend(engine.walk(p, recursive=recursive))
+        add_target_path(p)
 
-    if not targets:
+    category_ids: list[str] = []
+    for raw in (getattr(args, "category", None) or []):
+        for part in str(raw).split(","):
+            cid = part.strip()
+            if cid and cid not in category_ids:
+                category_ids.append(cid)
+    live_report: dict[str, Any] | None = None
+    if category_ids:
+        from ..scan.categories import category_meta, resolve as resolve_category
+
+        known = {str(item.get("id")) for item in category_meta()}
+        unknown = [cid for cid in category_ids if cid not in known]
+        if unknown:
+            _log(f"[错误] 未知的扫描项目: {', '.join(unknown)}")
+            _log(f"  可选项目: {', '.join(sorted(known))}")
+            return EXIT_ERROR
+        for cid in category_ids:
+            if cid == "boot":
+                continue
+            try:
+                info = resolve_category(cid, force=True)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"[警告] 扫描项目 {cid} 解析失败: {exc}")
+                continue
+            if not info.get("ok") or not info.get("available"):
+                _log(f"[警告] 扫描项目 {cid} 暂不可用: {info.get('reason') or '未知原因'}")
+                continue
+            for raw_path in info.get("paths") or []:
+                p = Path(raw_path)
+                if p.exists():
+                    add_target_path(p)
+
+    if not targets and not category_ids:
         _log("[错误] 没有可扫描的文件")
         for directory in directories:
             _log(f"  提示：{directory} 下没有可扫描的文件（超大文件/符号链接会被跳过）")
         return EXIT_ERROR
 
     processes = int(getattr(args, "processes", 0) or 0)
-    if not args.quiet:
+    if not args.quiet and targets:
         mode = f"{processes} 进程" if processes > 1 else f"{config.workers} 线程"
         _log(f"[扫描] {len(targets)} 个文件，{mode}")
 
     results: list[ScanResult] = []
-    started = time.time()
+    live_scanned_total = 0
 
-    if processes > 1 and len(targets) >= 32:
+    if targets:
+        if processes > 1 and len(targets) >= 32:
 # 多进程：Python 的特征提取全程持有 GIL，线程没有收益，必须用进程。
-        from ..config import PROJECT_ROOT
-        from ..scan.parallel import scan_files_parallel
+            from ..config import PROJECT_ROOT
+            from ..scan.parallel import scan_files_parallel
 
-        def _on_chunk(chunk: list[ScanResult]) -> None:
-            if args.quiet or json_stdout:
-                return
-            for item in chunk:
-                if item.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
-                    print(item.brief(), flush=True)
-                    for reason in item.reasons[:4]:
-                        print(f"           · {reason}", flush=True)
-
-        results = scan_files_parallel(
-            [str(p) for p in targets],
-            project_root=str(PROJECT_ROOT),
-            processes=processes,
-            options={"cnn": not args.no_cnn, "yara": not args.no_yara,
-                     "enzyme": not getattr(args, "no_enzyme", False), "tree": not args.no_tree,
-                     "hashes": not args.no_hashes,
-                     "engines": getattr(args, "engines", None)},
-            on_chunk=_on_chunk,
-        )
-    else:
-        last_print = 0.0
-        for result in engine.scan_paths(targets, workers=args.workers):
-            results.append(result)
-            if not args.quiet and not json_stdout:
-                now = time.time()
-                if now - last_print > 0.2 or result.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
-                    last_print = now
-                    if result.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
-                        print(result.brief(), flush=True)
-                        for reason in result.reasons[:4]:
+            def _on_chunk(chunk: list[ScanResult]) -> None:
+                if args.quiet or json_stdout:
+                    return
+                for item in chunk:
+                    if item.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                        print(item.brief(), flush=True)
+                        for reason in item.reasons[:4]:
                             print(f"           · {reason}", flush=True)
-    elapsed = time.time() - started
+
+            results = scan_files_parallel(
+                [str(p) for p in targets],
+                project_root=str(PROJECT_ROOT),
+                processes=processes,
+                options={"cnn": not args.no_cnn, "yara": not args.no_yara,
+                         "enzyme": not getattr(args, "no_enzyme", False), "tree": not args.no_tree,
+                         "hashes": not args.no_hashes,
+                         "engines": getattr(args, "engines", None)},
+                on_chunk=_on_chunk,
+            )
+        else:
+            last_print = 0.0
+            for result in engine.scan_paths(targets, workers=args.workers):
+                results.append(result)
+                if not args.quiet and not json_stdout:
+                    now = time.time()
+                    if now - last_print > 0.2 or result.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                        last_print = now
+                        if result.verdict in (Verdict.MALICIOUS, Verdict.SUSPICIOUS):
+                            print(result.brief(), flush=True)
+                            for reason in result.reasons[:4]:
+                                print(f"           · {reason}", flush=True)
 
 # 缓存落盘：多进程 worker 只读，由父进程统一写入并 flush（避免 N 个进程
 # 互相覆盖同一个缓存文件）。单进程直接 flush。
@@ -197,6 +244,30 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
         engine.flush_cache()
+
+    if category_ids:
+        from ..scan.live_scan import run_live_audits
+
+        live_report = run_live_audits(category_ids, deep=True, limit=500)
+        live_results = list(live_report.get("results") or [])
+        live_scanned_total = sum(
+            int(summary.get("scanned") or 0)
+            for summary in (live_report.get("categories") or {}).values()
+            if isinstance(summary, dict)
+        )
+        if live_results:
+            if not args.quiet and not json_stdout:
+                print("\n[系统巡检] 只读语义检查命中：", flush=True)
+                for item in live_results:
+                    print(item.brief(), flush=True)
+                    for reason in item.reasons[:4]:
+                        print(f"           · {reason}", flush=True)
+            results.extend(live_results)
+        if not args.quiet and not json_stdout:
+            for cid, summary in (live_report.get("categories") or {}).items():
+                if isinstance(summary, dict):
+                    print(f"  · {cid}: {summary.get('note', '')}", flush=True)
+    elapsed = time.time() - started
 
     # 可选：自动隔离
     if args.quarantine:
@@ -217,9 +288,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None), flush=True)
     elif not args.quiet:
         counts = {v: sum(1 for r in results if r.verdict is v) for v in Verdict}
+        unit = "个对象" if category_ids else "个文件"
+        rate_unit = "对象/秒" if category_ids else "文件/秒"
+        total_objects = len(results) + (live_scanned_total if category_ids else 0)
         print()
-        print(f"扫描完成：{len(results)} 个文件，耗时 {elapsed:.1f}s "
-              f"({len(results) / max(0.001, elapsed):.1f} 文件/秒)")
+        if category_ids:
+            print(f"[系统检查项] 只读语义巡检覆盖 {live_scanned_total} 项")
+        print(f"扫描完成：{total_objects} {unit}，耗时 {elapsed:.1f}s "
+              f"({total_objects / max(0.001, elapsed):.1f} {rate_unit})")
         print(f"  恶意 {counts[Verdict.MALICIOUS]}  可疑 {counts[Verdict.SUSPICIOUS]}  "
               f"安全 {counts[Verdict.CLEAN]}  错误 {counts[Verdict.ERROR]}")
 
@@ -614,7 +690,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         elif interactive:
             missing_labels = "、".join(state["status"]["missing"])
             _log(f"[首次运行] 主动防御驱动未全部就绪：{missing_labels}")
-            _log("将安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并启用 self-PPL、"
+            _log("将安装/加载 DreamAVKernel、DreamAVWfp、DreamAVFilter，并尝试启用"
                  "关键进程句柄保护、漏洞驱动拦截、R0 高置信阻止与网络/暴破告警。")
             try:
                 answer = input("是否以管理员身份继续首次安装？[Y/n] ").strip().lower()
@@ -1088,11 +1164,43 @@ def cmd_oneclick(args: argparse.Namespace) -> int:
 
 
 # ------------------------------------------------------------------ gui
+def _acquire_gui_mutex() -> object | None:
+    """启动互斥：Windows 命名互斥体防止同时开多个 DreamAV 图形界面。
+
+    成功拿到互斥体时返回内核句柄（保持引用，进程退出自动释放）；
+    已有实例在运行时弹窗提示并返回 None；非 Windows 平台不做互斥。
+    """
+    if sys.platform != "win32":
+        return object()  # 占位：非 Windows 平台不做单实例限制
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.CreateMutexW(None, False, "Local\\DreamAV.GUI.Instance")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if handle:
+            kernel32.CloseHandle(handle)
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "DreamAV 图形界面已经在运行了。\n\n请使用已打开的窗口；"
+                "如果找不到窗口，可在任务管理器里结束 DreamAV 进程后再启动。",
+                "DreamAV", 0x40)  # MB_ICONINFORMATION
+        except Exception:  # noqa: BLE001 - 无 GUI 环境退回控制台提示
+            print("DreamAV 图形界面已经在运行了。")
+        return None
+    return handle
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     if getattr(args, "backend", "webview") == "qt":
+        mutex = _acquire_gui_mutex()
+        if mutex is None:
+            return 0
         from ..gui.app import run
-    else:
-        from ..gui_web.app import run
+
+        return run(args.path)
+    # WebView 后端自带单实例与唤醒（gui_web.instance.single_desktop），这里不再重复加锁。
+    from ..gui_web.app import run
 
     return run(args.path)
 
@@ -1134,6 +1242,15 @@ def build_parser() -> argparse.ArgumentParser:
     # scan
     p = sub.add_parser("scan", help="扫描文件或目录")
     p.add_argument("paths", nargs="*", help="文件或目录")
+    p.add_argument(
+        "--category",
+        dest="category",
+        action="append",
+        metavar="ID",
+        help=("同时执行系统检查项目（可重复或逗号分隔）：boot=引导区, "
+              "processes=系统进程, autostart=启动项, services=服务与驱动, "
+              "components=系统组件, critical=关键位置")
+    )
     p.add_argument("--workers", type=int, default=None, help="并发线程数")
     p.add_argument("--processes", type=int, default=0,
                    help="多进程扫描数（>1 时用进程池；Python 受 GIL 限制，大批量时这是唯一真正的提速手段）")

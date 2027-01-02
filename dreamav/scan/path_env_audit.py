@@ -19,6 +19,8 @@ import re
 import time
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_ENTRIES = 400
 _MAX_FINDINGS = 200
 _ENV_VAR_RE = re.compile(r"%([^%]+)%")
@@ -152,6 +154,63 @@ def _add_finding(findings: list[dict[str, Any]], seen: set[tuple[str, str, str]]
     })
 
 
+def _build_path_snapshot(machine_text: str, user_text: str, env_map: dict[str, str],
+                         exists: Callable[[str], bool], now_ts: float,
+                         base_errors: list[str], available: bool) -> dict[str, Any]:
+    """Collect all OS facts once; Rust analyzers produce findings/summary."""
+    volatile_roots, profile_roots = _environment_roots("machine", env_map)
+    system32_norm = _norm_root(os.path.join(env_map.get("systemroot") or r"C:\Windows", "System32"))
+    layers: list[dict[str, Any]] = []
+    for layer, label, text in (("machine", "系统 PATH", machine_text),
+                               ("user", "用户 PATH", user_text)):
+        control_error = ""
+        if _CTRL_RE.search(text):
+            control_error = f"{label}包含控制字符，已忽略异常字符"
+            text = _CTRL_RE.sub("", text)
+        raw_entries = text.split(";") if text.strip() else []
+        entries: list[dict[str, Any]] = []
+        for index, raw in enumerate(raw_entries):
+            stripped = raw.strip()
+            if not stripped:
+                entries.append({"empty": True, "raw": raw, "index": index})
+                continue
+            quoted = '"' in stripped
+            cleaned = stripped
+            if quoted:
+                cleaned = stripped.replace('"', "").strip()
+            whitespace = raw != stripped and not quoted
+            expanded, unresolved = _expand_env(cleaned, env_map)
+            item: dict[str, Any] = {
+                "empty": False, "index": index, "raw": raw, "stripped": stripped,
+                "quoted": quoted, "whitespace": whitespace, "expanded": expanded,
+                "unresolved": unresolved, "is_absolute": False, "norm": "",
+                "norm_error": "", "exists": False, "exists_error": "",
+            }
+            if expanded:
+                item["is_absolute"] = os.path.isabs(expanded)
+                if item["is_absolute"]:
+                    try:
+                        norm = _norm_root(expanded)
+                    except (OSError, ValueError) as exc:
+                        item["norm_error"] = f"{type(exc).__name__}: {exc}"
+                    else:
+                        item["norm"] = norm
+                        try:
+                            item["exists"] = bool(exists(expanded))
+                        except Exception:  # noqa: BLE001 - 存在性检查失败时不猜测为缺失
+                            item["exists"] = True
+                            item["exists_error"] = f"无法检查目录是否存在：{expanded[:160]}"
+            entries.append(item)
+        layers.append({"layer": layer, "label": label, "control_error": control_error,
+                       "entries": entries})
+    return {
+        "available": available, "path_sep": os.sep,
+        "volatile_roots": volatile_roots, "profile_roots": profile_roots,
+        "system32_norm": system32_norm, "now": now_ts,
+        "errors": list(base_errors), "layers": layers,
+    }
+
+
 def audit_path_environment(*, machine_path: Any = None, user_path: Any = None,
                            env: dict[str, Any] | None = None,
                            path_exists: Callable[[str], bool] | None = None,
@@ -178,6 +237,14 @@ def audit_path_environment(*, machine_path: Any = None, user_path: Any = None,
         env_map = {str(k).casefold(): str(v) for k, v in os.environ.items()}
     exists = path_exists or os.path.isdir
     now_ts = float(now) if now is not None else time.time()
+
+    try:
+        _snapshot = _build_path_snapshot(machine_text, user_text, env_map, exists, now_ts, errors, available)
+        rust_result = rust_core.tool_analyze("path_env_audit", _snapshot)
+        if isinstance(rust_result, dict):
+            return rust_result
+    except Exception:  # noqa: BLE001 - 快照构建/原生引擎异常时回退 Python 同语义实现
+        rust_result = None
 
     entries: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []

@@ -97,9 +97,9 @@ def test_watcher_uses_etw_ti_and_reports_hits() -> None:
     assert watcher.start() is True
     sidecar = created[0]
     assert sidecar.kwargs["provider"] == "etw-ti"
-    assert sidecar.kwargs["self_ppl"] is True
+    assert not sidecar.kwargs.get("self_ppl")
     assert sidecar.kwargs["keywords"] == "0xAFCCC"
-    assert sidecar.kwargs["enable_vm_logging"] is True
+    assert not sidecar.kwargs.get("enable_vm_logging")
 
     sidecar.on_event(_remote_event("14"))
     sidecar.on_event(_remote_event("6"))

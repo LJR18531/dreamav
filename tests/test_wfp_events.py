@@ -121,6 +121,19 @@ def test_format_audit_maps_policy_verdicts_and_scenario_signals() -> None:
     assert policy_out["signal"] == "network.wfp_policy_outbound_blocked"
 
 
+def test_url_filter_audit_preserves_domain_without_fabricating_process_path() -> None:
+    event = _event(app_id="cdn.example.org", rule_id=0x120, policy=True)
+    event.update(url_filter=True, url_kind="tls", url_domain="cdn.example.org")
+    record = WfpEventTracker.format_audit(event)
+    assert record["path"] == ""
+    assert record["extra"]["url_filter"] is True
+    assert record["extra"]["url_kind"] == "tls"
+    assert record["extra"]["url_domain"] == "cdn.example.org"
+    assert record["signal_payload"]["exe"] == ""
+    assert record["signal_payload"]["url_domain"] == "cdn.example.org"
+    assert "cdn.example.org" in record["detail"]
+
+
 def test_format_audit_marks_kernel_containment_lease_blocks() -> None:
     lease = WfpEventTracker.format_audit(
         _event(12, rule_id=0x4E450001, lease=True, remote="198.51.100.8"), 1)

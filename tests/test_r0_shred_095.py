@@ -74,7 +74,7 @@ def test_shred_struct_layout_and_ioctl_code() -> None:
     assert _ShredOutput.bytes_written.offset == 24
     assert IOCTL_SHRED_FILE == _ctl_code(0x835, client_mod.FILE_WRITE_DATA)
     assert client_mod.SHRED_MAX_PASSES == 7
-    assert client_mod.DRIVER_VERSION == 0x00001400
+    assert client_mod.DRIVER_VERSION == 0x00001401  # ABI retained, the live operation is retired.
 
 
 def test_client_shred_request_encoding_and_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,7 +266,7 @@ def test_shredder_r0_status_reports_driver_and_injected(tmp_path: Path) -> None:
     old = FakeR0Shred(version={"driver_version_text": "0.19.1", "secure_delete": False})
     st = FileShredder(tmp_path / "s2", r0_client=old).r0_status()
     assert st["available"] is False and st["connected"] is True
-    assert "0.20.0" in st["reason"]
+    assert "已停用" in st["reason"]
 
     # 未注入 + 禁止 R0：明确说明不会尝试
     st = FileShredder(tmp_path / "s3", prefer_r0=False).r0_status()

@@ -1,5 +1,38 @@
 # DreamAV Windows 驱动
 
+## 2027-01-01 离线稳定性修订（未部署）
+
+**仅替换了项目发布目录内的 ARP 候选包，没有替换 Windows 中的驱动。** 本轮未加载、安装、停止或签名任何驱动，未更改 Driver Store、服务、启动设置、证书或权限。磁盘过滤器未绑定，真实防护未启用。以下是隔离编译和离线模拟结果，不是无蓝屏证明；后文其他日期的加载记录只适用于对应旧版。
+
+### ARP 与蓝屏证据
+
+- 2027-01-01 的 [异常上下文](../evidence/cdb_cxr.txt#L64-L92) 显示 `ndis!ndisOidRequestComplete+0x273` 在 `rcx=0` 时访问 `[rcx+0x20]`。该次[模块列表](../evidence/cdb_mods.txt#L350-L355)包含 DreamAVArp，[加载日志](../evidence/driver_audit_load_all.log#L57)在 ARP 标记后中断。2026-12-26 的小转储在 NDIS 内有相同的空指针读指令，但符号不完整。两次 `0x1E` 与旧版 OID 转发高度相关，不能据此断定全部蓝屏都是同一原因。
+- **DreamAVArp 1.1.0.0，ABI 1**：沿用先前提交 `b1d296b` 的修复，不注册 OID / Direct OID 回调，由 NDIS 默认转发；构建检查导入表，防止旧转发路径回归。`RESOURCES` 收包仅同步上送并恢复原链，不显式归还；普通收包只归还被丢弃的部分。发送完成和接收归还分别映射标志。暂停时拒绝新发送，允许已有请求完成；运行中的接口与仅挂接的接口分开统计。
+- `bin/x64/Release` 中的 8 个文件均已保留旧版副本，旧副本和新文件的 SHA-256 均与[替换与回退清单](../build/driver-next-20270101/arp-replacement.json)一致。项目旧包内 SYS（`81EB0C70…`）、旧根目录副本（`71925BAC…`）及新包（`9B403C74…`）均无旧 OID 请求导入。**Windows 缓存是另一份镜像（`0C557397…`），只读核对仍有旧 OID 请求导入，系统风险未消除。** 缓存存在本身不能证明当前加载的是哪个版本。
+- 72 字节状态结构复用保留字段返回版本，非 OFF 配置需在同一句柄上验证 ABI 和版本。[包校验](arp-package.ps1#L50-L118)检查 INF 身份、清单、SYS/INF/CAT 哈希和签名要求。离线校验接受新候选包；发布检查拒绝未签名包，缓存检查拒绝不同镜像。未执行安装脚本或绑定网卡。
+
+### 内核控制设备、磁盘和电源
+
+- **DreamAVKernel 0.20.1**：[统一分派](DreamAVKernel/Driver.c#L1411-L1431)按设备对象分流，控制设备只接收打开、清理、关闭和控制请求。存储路径使用原 IRP 和缓冲区，[复制下层栈参数并注册完成例程](DreamAVKernel/BootGuard.c#L658-L686)，不为转发额外分配内存。成功、失败、取消均在下层完成后释放移除锁，保留挂起状态、结果及部分传输字节数。
+- [PnP 生命周期](DreamAVKernel/BootGuard.c#L688-L808)：按设备串行处理状态转换。启动与取消移除以下层成功为准；查询移除期间拒绝新打开，失败时回滚。没有跨停机排队机制，因此拒绝 `QUERY_STOP`。意外移除时不拆栈；最终移除先下发，再等待在途请求释放移除锁，最后分离并删除设备。
+- [特殊文件通知](DreamAVKernel/BootGuard.c#L605-L655)分别维护分页、休眠、转储计数，检查上下界、失败回滚及下层电源标志。实际[电源请求](DreamAVKernel/BootGuard.c#L840-L869)直接转发，不等待 `WAIT_WAKE`、休眠或恢复完成；分页和内核态 I/O 不走普通用户写策略。原始写检查使用请求者身份，PID 0 不自动放行，SCSI 命令检查声明范围。
+- **BootGuard 仅供离线验证**：移除按磁盘名晚挂接和批量拆栈。保留 [AddDevice 候选入口](DreamAVKernel/BootGuard.c#L533-L587)，但未注册、无 INF 存储绑定，[非 OFF 配置返回不支持](DreamAVKernel/BootGuard.c#L953-L974)。真实磁盘编号尚未映射；策略只覆盖磁盘前缀与部分控制请求，PID 可能复用，不能当作全盘防护。
+
+### 主动防御的生效条件
+
+- 客户端区分设备可见、可写且兼容、策略实际生效。写入前核对同一句柄上的协议与版本，关闭时清除缓存；分开报告对象、进程、映像、线程回调。界面还需确认运行中的 Guard 使用了该连接。已加载映像的事后命中只报审计，不算事前阻断。
+- 文件探测只连接状态端口，不占用独占策略端口。文件策略检查控制端、代次和规则数，WFP 检查实际执行状态、策略指纹和规则数；注册表同步失败、失联或策略漂移不再沿用上次的成功状态。ApiGuard 检查版本、容量、回调位、租户和模式；PID 锚点及全局规则代次不能提供跨进程原子归属保证。
+- 守护进程句柄保护不是 PPL。旧私有进程结构写入、依赖它的实验性 ETW-TI 采集均停用；普通 ETW 进程监控保留。运行时不改写驱动卸载入口。
+- 其他驱动：Filter 修复规则数组释放、计数回绕和卷拆除竞态；Guard 在注册表名称查询失败时丢弃无效输出；ApiGuard 减少嵌套回调栈占用并检查句柄来源、IRQL 和重入；WFP 修正数据起点、流上下文引用与回滚顺序。若 WFP 长期不归还流或注销失败，卸载仍可能等待，避免释放仍由回调使用的内存。
+
+### 离线验证范围
+
+- [构建与校验汇总](../build/driver-next-20270101/verification.json)：六个 Release x64 Native 映像在隔离目录编译，未嵌入签名。项目 ARP 候选先前通过 InfVerif、Inf2Cat 和导入检查；与本轮隔离复编的完整哈希不同，三个可执行节逐字节相同。内核源 INF 通过 InfVerif `/h`。
+- 对照六个工程当前编入的 17 个 C 编译单元核对 17 份新分析报告：项目源码诊断 0，WDK 头文件诊断 1469 条（含跨编译单元重复）。四处 C6320 改为只处理预期的缓冲区访问异常。存在 C6386 和共享缓冲区风险的旧文件粉碎模块已[移出编译列表](DreamAVKernel/DreamAVKernel.vcxproj#L114-L125)，对应 [IOCTL 返回不支持](DreamAVKernel/Driver.c#L2038-L2041)；这是隔离，**并未修复或验证原实现**。
+- [最终离线选集](../build/driver-next-20270101/final-results.xml)：277 项测试及 5 个子测试通过，14 项未选入，不是全仓库测试。[ARP 模拟](../tests/arp_ndis_offline.c)和[存储模拟](../tests/boot_io_offline.c#L474-L550)把实际 C 逻辑编入用户态桩，覆盖 384 组收发、63 组分派完成、18 组内存读写往返及逆序完成；另测[通知回滚、电源转换、移除与异常输入](../tests/boot_io_offline.c#L366-L473)。没有对真实磁盘或网卡执行测试。
+- 未验收：另获授权后，仍需在可回退的隔离系统验证签名与旧缓存迁移、真实 PnP 枚举和移除、分页/转储/休眠恢复、并发取消和低资源、数据完整性、网络绑定及收发压力、Driver Verifier 和各防护策略的实际效果。离线模拟无法排除内核竞态、数据损坏或蓝屏。
+- 参考：[NDIS 接收所有权](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nc-ndis-filter_receive_net_buffer_lists)、[FilterPause](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nc-ndis-filter_pause)、[存储分页](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/handling-pnp-paging-requests)、[设备使用通知](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mn-device-usage-notification)、[电源请求](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/passing-power-irps)、[移除锁](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreleaseremovelockandwait)、[查询停止](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-an-irp-mn-query-stop-device-request--windows-2000-and-later-)。
+
 ## 独立验证驱动：DreamAVWfp 与 DreamAVGuard
 
 | 驱动 | 版本 / ABI | 范围 |
@@ -32,22 +65,9 @@
 
 仅在可回滚的隔离测试机操作。测试签名配置需要重启，并且可能受 Secure Boot 限制；不要在日常或生产系统尝试加载开发驱动。
 
-```powershell
-.\driver\install-filter-test.ps1 -Configuration Debug -Sign -TrustTestCertificate
-.\driver\install-test.ps1 -Configuration Debug -Sign -TrustTestCertificate
-```
+控制驱动构建、应用打包和安装前检查共用 [kernel-package.ps1](kernel-package.ps1)。根清单要求版本、配置、x64 平台、SYS 大小和 SYS/INF/CAT 三个 SHA-256；包内 SYS、INF 还必须与同级发布目录中的副本一致。缺字段的旧清单不可复用。清单只检查文件一致性，不能替代签名验证。
 
-过滤器脚本创建或复用本机测试证书、签署 catalog、显式信任证书，并通过 `DiInstallDriver` 把 primitive-driver 包放入 Driver Store；它不会自动加载过滤器，只有显式追加 `-Load` 才调用 `fltmc load`。控制驱动脚本为无 PnP 控制服务执行架构修饰的 `DefaultInstall.NTamd64` INF 节，将镜像复制到系统驱动目录并注册为 demand-start；`-Start` 才会启动服务。两者都不会自动开启 test signing；要配置启动策略时必须单独显式使用 `-EnableTestSigning`，并重启。
-
-脚本会核对服务镜像哈希、路径、服务类型和 INF 标记；同名服务若身份不匹配就中止，不覆盖其他驱动。构建和 DreamAV 打包都不会安装或启动驱动。
-
-0.37.1 起推荐使用 `python -m dreamav onboard status` / `onboard apply` 统一检查、安装并加载
-DreamAVKernel 0.13.15、DreamAVWfp 1.2.0（`driver/install-wfp.ps1`，pnputil /add-driver /install + `sc start`）
-与 DreamAVFilter 0.15.3（`driver/install-filter-test.ps1 -Load`）。`install-test.ps1 -Start`
-对 DreamAV 自己管理的旧 `DreamAVKernel-0.13.*` 服务（Type=1、Start=3、镜像路径必须为
-`%SystemRoot%\System32\drivers\DreamAVKernel.sys`）会先停止旧服务、取得文件写权限、覆盖并校验新包哈希，
-再启动新驱动；其他同名服务一律拒绝。旧版同版本号 DreamAVFilter 开发包若无法被 Driver Store
-原地替换，需先用 `driver/uninstall.ps1`（或确认后删除旧包/服务）清理再安装新包。
+`install-test.ps1` 不再接受安装时原地重签（旧 `-Sign` 参数会明确报错）。现有服务的版本、类型、启动方式、镜像路径或哈希不匹配，或存在无对应服务的遗留镜像时，脚本会拒绝继续。它不再自动停服升级、接管文件所有权、改权限或强行覆盖旧版。构建和应用打包不会安装或启动驱动。
 
 ## broker 与门控
 

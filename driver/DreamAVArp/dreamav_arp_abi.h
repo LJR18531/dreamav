@@ -3,7 +3,7 @@
 #define DREAMAV_ARP_ABI_H
 
 #define DREAMAV_ARP_ABI_VERSION 1u
-#define DREAMAV_ARP_DRIVER_VERSION 0x00010000u /* 1.0.0 */
+#define DREAMAV_ARP_DRIVER_VERSION 0x00010100u /* 1.1.0 */
 
 #define DREAMAV_ARP_DEVICE_NAME L"\\Device\\DreamAVArp"
 #define DREAMAV_ARP_SYMBOLIC_NAME L"\\DosDevices\\DreamAVArp"
@@ -72,7 +72,7 @@ typedef struct _DREAMAV_ARP_STATUS {
     ULONG Observed;
     ULONG Blocked;
     ULONG LastError;
-    ULONG Reserved;
+    ULONG DriverVersion; /* ABI 1 reserved slot; 0 for unversioned 1.0 builds */
     UCHAR GatewayIp[4];
     UCHAR GatewayMac[6];
     UCHAR EffectiveGatewayMac[6];

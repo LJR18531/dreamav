@@ -61,7 +61,8 @@ def _target_id(event: dict[str, Any]) -> tuple[str, str]:
     if kind == "task" or action.startswith("task"):
         return f"task:{_clip(path or name, 160).lower()}", "task"
     if kind in ("network", "wfp") or action.startswith(("net_", "wfp_", "connection")):
-        endpoint = _clip(event.get("remote") or event.get("endpoint") or path or name, 160).lower()
+        endpoint = _clip(event.get("remote") or event.get("remote_address") or event.get("remote_ip")
+                         or event.get("endpoint") or path or name, 160).lower()
         return f"net:{endpoint}", "network"
     if kind == "driver" or lower_path.endswith(".sys"):
         return f"driver:{lower_path}", "driver"

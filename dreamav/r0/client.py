@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 import time
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,8 @@ from typing import Any
 DEFAULT_DEVICE = r"\\.\DreamAVKernel"
 
 PROTOCOL_VERSION = 1
-DRIVER_VERSION = 0x00001400  # 0.20.0
+DRIVER_VERSION = 0x00001401  # 0.20.1
+DRIVER_VERSION_TEXT = f"{DRIVER_VERSION >> 16}.{DRIVER_VERSION >> 8 & 255}.{DRIVER_VERSION & 255}"
 MAX_PATH_CHARS = 1024
 MAX_VALUE_CHARS = 256
 MAX_PROCESS_CHARS = 1024
@@ -995,6 +997,18 @@ def memory_signature_note(signature: int) -> str:
     return "内核扫描返回未知线索"
 
 
+def readiness_error(info: dict[str, Any]) -> str:
+    """Return why this connection cannot apply the current protection policy."""
+    if not isinstance(info, dict) or info.get("available") is False:
+        return "DreamAVKernel 不可用"
+    if (type(info.get("protocol_version")) is not int or info["protocol_version"] != PROTOCOL_VERSION
+            or type(info.get("driver_version")) is not int or info["driver_version"] != DRIVER_VERSION):
+        return f"DreamAVKernel 版本不匹配，需要 {DRIVER_VERSION_TEXT}（协议 {PROTOCOL_VERSION}）"
+    if info.get("read_only") is not False:
+        return "DreamAVKernel 仅可读取，当前连接不能设置防护策略"
+    return ""
+
+
 class R0Client:
     """Synchronous control-device client. Use as a context manager.
 
@@ -1009,6 +1023,8 @@ class R0Client:
         self.read_only = bool(read_only)
         self._handle: int | None = None
         self._thread_v2: bool | None = None
+        self._io_lock = threading.RLock()
+        self._verified_handle: int | None = None
 
     @property
     def connected(self) -> bool:
@@ -1019,10 +1035,16 @@ class R0Client:
             raise R0Error(f"只读连接不能{action}；请以管理员身份运行")
 
     def open(self, *, read_only: bool | None = None) -> "R0Client":
+        with self._io_lock:
+            return self._open_locked(read_only)
+
+    def _open_locked(self, read_only: bool | None) -> "R0Client":
+        if self._handle is not None:
+            if read_only is not None and bool(read_only) != self.read_only:
+                raise R0Error("无法更改已打开句柄的访问权限，请先关闭连接")
+            return self
         if read_only is not None:
             self.read_only = bool(read_only)
-        if self._handle is not None:
-            return self
         access = GENERIC_READ if self.read_only else GENERIC_READ | GENERIC_WRITE
         handle = _kernel32.CreateFileW(
             self.device, access, 0, None, OPEN_EXISTING, 0, None,
@@ -1033,9 +1055,12 @@ class R0Client:
         return self
 
     def close(self) -> None:
-        if self._handle is not None:
-            _kernel32.CloseHandle(self._handle)
-            self._handle = None
+        with self._io_lock:
+            if self._handle is not None:
+                _kernel32.CloseHandle(self._handle)
+                self._handle = None
+            self._thread_v2 = None
+            self._verified_handle = None
 
     def __enter__(self) -> "R0Client":
         return self.open()
@@ -1045,8 +1070,25 @@ class R0Client:
 
     def _ioctl(self, code: int, input_obj: Any | None = None,
                output_size: int = 0) -> bytes:
+        # Keep the version check and the actual call on the same handle. Close
+        # invalidates the result even if Windows reuses the numeric handle.
+        with self._io_lock:
+            return self._ioctl_locked(code, input_obj, output_size)
+
+    def _ioctl_locked(self, code: int, input_obj: Any | None, output_size: int) -> bytes:
+        if code in (IOCTL_SHRED_FILE, IOCTL_SET_SELF_PROTECTION, IOCTL_SET_PROCESS_PPL):
+            raise R0Error("当前客户端已停用此旧版内核写操作", 50)
         if self._handle is None:
             raise R0Error("R0 控制设备未连接")
+        if code & (FILE_WRITE_DATA << 14):
+            self._require_write("修改驱动状态或读取事件队列")
+            if self._verified_handle != self._handle:
+                error = readiness_error(self.version())
+                if error:
+                    raise R0Error(error, 50)
+                self._verified_handle = self._handle
+        elif code == IOCTL_GET_VERSION:
+            self._verified_handle = None
         in_ptr = ctypes.byref(input_obj) if input_obj is not None else None
         in_size = ctypes.sizeof(input_obj) if input_obj is not None else 0
         out_buffer = ctypes.create_string_buffer(max(1, output_size))
@@ -1068,8 +1110,11 @@ class R0Client:
 
     def version(self) -> dict[str, Any]:
         raw = self._ioctl(IOCTL_GET_VERSION, output_size=ctypes.sizeof(_Version))
+        if len(raw) != ctypes.sizeof(_Version):
+            raise R0Error("控制驱动返回的版本结构长度不匹配")
         value = _Version.from_buffer_copy(raw)
         return {
+            "read_only": self.read_only,
             "protocol_version": int(value.protocol_version),
             "driver_version": int(value.driver_version),
             "driver_version_text": f"{value.driver_version >> 16}.{(value.driver_version >> 8) & 0xFF}.{value.driver_version & 0xFF}",
@@ -1080,7 +1125,7 @@ class R0Client:
             # 0.13.15 起内核不再修改 EPROCESS 私有字段/调用未公开内核例程：
             # 这两个 IOCTL 保留 ABI 但始终返回 STATUS_NOT_SUPPORTED（0xC00000BB）。
             "thread_terminate": bool(0x00000D09 <= value.driver_version < 0x00000D0F),
-            "self_protection": bool(0x00000D0A <= value.driver_version < 0x00000D0F),
+            "self_protection": False,
             # 0.13.16: 内核级自保护（锚定调用进程 + 回调粘性剥离句柄权限 +
             # 控制面锁定）。0.19.1 不再改写卸载入口。
             "kernel_self_protection": bool(value.driver_version >= 0x00000D10),
@@ -1105,8 +1150,8 @@ class R0Client:
             "process_command_line": bool(value.driver_version >= 0x00001100),
             "memory_guard": bool(value.driver_version >= 0x00001200),
             "memory_scanner_v3": bool(value.driver_version >= 0x00001300),
-            # 0.20.0: 内核级随机覆写 + 截断 + POSIX 删除（0x835）。
-            "secure_delete": bool(value.driver_version >= 0x00001400),
+            # The legacy destructive operation is not a protection capability.
+            "secure_delete": False,
         }
 
     def status(self) -> dict[str, Any]:
@@ -1717,35 +1762,8 @@ class R0Client:
 
     def set_self_protection(self, enabled: bool, *,
                             confirmed: bool = True) -> dict[str, Any]:
-        """Enable/disable experimental PPL-like protection for this process.
-
-        The driver always targets the calling process. Up to 0.13.14 this was a
-        direct EPROCESS patch (not an official PPL/ELAM grant); since 0.13.15
-        the IOCTL is kept only for ABI compatibility and returns
-        ``STATUS_NOT_SUPPORTED`` (0xC00000BB).
-        """
-        self._require_write("修改实验性自保护")
-        flags = SELF_PROTECTION_FLAG_CONFIRMED if confirmed else 0
-        request = _SelfProtectionInput(1 if enabled else 0, flags, 0, 0)
-        raw = self._ioctl(IOCTL_SET_SELF_PROTECTION, request,
-                          output_size=ctypes.sizeof(_SelfProtectionOutput))
-        if len(raw) < ctypes.sizeof(_SelfProtectionOutput):
-            raise R0Error("内核自保护返回长度无效")
-        value = _SelfProtectionOutput.from_buffer_copy(raw)
-        success = int(value.ntstatus) == 0 and (
-            bool(value.applied) == bool(enabled) if enabled else not bool(value.applied))
-        return {
-            "ok": bool(success),
-            "process_id": int(value.process_id),
-            "protection": int(value.protection),
-            "protection_hex": f"0x{int(value.protection):02X}",
-            "signature_level": int(value.signature_level),
-            "section_signature_level": int(value.section_signature_level),
-            "applied": bool(value.applied),
-            "ntstatus": int(value.ntstatus),
-            "error": "" if success else
-                     f"自保护设置失败: NTSTATUS 0x{int(value.ntstatus):08X}",
-        }
+        """Legacy API retained for callers, never sent to any driver build."""
+        raise R0Error("实验性 self-PPL 已停用；句柄保护不是 PPL。", 50)
 
     def _decode_process_ppl(self, raw: bytes) -> dict[str, Any]:
         if len(raw) < ctypes.sizeof(_ProcessPplOutput):
@@ -1789,26 +1807,12 @@ class R0Client:
     def set_process_ppl(self, process_id: int, enabled: bool = True, *,
                         level: str = "antimalware",
                         confirmed: bool = True) -> dict[str, Any]:
-        """Only legacy cleanup is permitted; do not enable private OS patches."""
-        pid = self._validate_pid(process_id)
+        """The private OS patching interface is retired in both directions."""
+        self._validate_pid(process_id)
         level_text = str(level or "antimalware").strip().lower()
         if level_text not in PROCESS_PPL_LEVELS:
             raise ValueError("PPL 等级仅支持 antimalware（PPL-like 反恶意软件签名者）")
-        if enabled:
-            raise R0Error("实验性进程 PPL 修改已停用，不支持启用。", 50)
-        self._require_write("设置进程 PPL 近似保护")
-        request = _ProcessPplInput(pid, 0, 0, 0)
-        raw = self._ioctl(IOCTL_SET_PROCESS_PPL, request,
-                          output_size=ctypes.sizeof(_ProcessPplOutput))
-        result = self._decode_process_ppl(raw)
-        if result["ok"] and result["applied"] != bool(enabled):
-            result["ok"] = False
-            result["error"] = (
-                "进程 PPL 状态校验失败: "
-                f"applied={result['applied']} expected={bool(enabled)}")
-        if not result["ok"] and not result["error"]:
-            result["error"] = "进程 PPL 设置失败"
-        return result
+        raise R0Error("实验性进程 PPL 修改已停用，不发送设置或清除请求。", 50)
 
     def _validate_pid(self, value: Any) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 0xFFFFFFFF:
@@ -2106,14 +2110,7 @@ class R0Client:
 
     def shred_file(self, path: str, *, passes: int = 3,
                    max_bytes: int = 0) -> dict[str, Any]:
-        """Ask R0 to random-overwrite, truncate and delete one regular file.
-
-        Only strict absolute local drive paths (``X:\\...``) are accepted.
-        The driver repeats path validation and refuses system directories and
-        critical files. Requires driver 0.20.0+ (IOCTL 0x835); missing/older
-        drivers raise :class:`R0Error` with ``winerror`` so callers can fall
-        back to the user-mode shredder explicitly.
-        """
+        """Legacy ABI only; the transport rejects this request before device I/O."""
         self._require_write("通过内核粉碎文件")
         if isinstance(passes, bool) or not isinstance(passes, int) or not (
                 1 <= passes <= SHRED_MAX_PASSES):
@@ -2193,14 +2190,38 @@ def open_control(device: str = DEFAULT_DEVICE) -> R0Client:
     return R0Client(device, read_only=True).open()
 
 
+def _probe_connection(client: R0Client) -> dict[str, Any]:
+    info = client.version()
+    callbacks: dict[str, bool] = {}
+    errors: dict[str, str] = {}
+    # A read-only handle may diagnose registrations, never configure them.
+    if not readiness_error({**info, "read_only": False}):
+        for channel, method, field in (
+            ("object", "protection_status", "object_callbacks_registered"),
+            ("process", "process_audit_status", "callback_registered"),
+            ("image", "image_audit_status", "callback_registered"),
+            ("thread", "thread_audit_status", "callback_registered"),
+        ):
+            try:
+                callbacks[channel] = getattr(client, method)().get(field) is True
+            except Exception as exc:  # One unverified channel must not hide the version or the rest.
+                callbacks[channel] = False
+                errors[channel] = f"{type(exc).__name__}: {exc}"
+    error = readiness_error(info)
+    if not error and not all(callbacks.values()):
+        error = "内核回调未就绪：" + "、".join(k for k, ok in callbacks.items() if not ok)
+    return {**info, "callbacks": callbacks, "callback_errors": errors,
+            "ready": not error, "error": error}
+
+
 def probe(device: str = DEFAULT_DEVICE) -> dict[str, Any]:
     """Return availability/version without raising when the driver is absent."""
     admin_error = ""
     client = R0Client(device)
     try:
         client.open()
-        info = client.version()
-        return {"available": True, "read_only": False, "device": device, **info}
+        info = _probe_connection(client)
+        return {**info, "available": True, "read_only": False, "device": device}
     except Exception as exc:  # noqa: BLE001 - probe must never break the GUI
         admin_error = f"{type(exc).__name__}: {exc}"
     finally:
@@ -2208,11 +2229,11 @@ def probe(device: str = DEFAULT_DEVICE) -> dict[str, Any]:
     client = R0Client(device, read_only=True)
     try:
         client.open()
-        info = client.version()
-        return {"available": True, "read_only": True, "device": device,
-                "admin_error": admin_error, **info}
+        info = _probe_connection(client)
+        return {**info, "available": True, "read_only": True, "device": device,
+                "admin_error": admin_error}
     except Exception as exc:  # noqa: BLE001
-        return {"available": False, "device": device, "read_only": False,
+        return {"available": False, "ready": False, "device": device, "read_only": False,
                 "error": f"{type(exc).__name__}: {exc}", "admin_error": admin_error}
     finally:
         client.close()

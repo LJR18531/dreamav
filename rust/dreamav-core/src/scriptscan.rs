@@ -659,7 +659,7 @@ re_static!(RE_URL, r#"(?:https?|ftp)://[^\s"'<>]+"#);
 re_static!(RE_IEX, r"\b(?:iex|invoke-expression)\b");
 re_static!(
     RE_PS_HIDDEN,
-    r"(?:\s-w(?:indowstyle)?\s+(?:hidden|h)\b|-nop\b|-noprofile\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b|-noninteractive\b)"
+    r"(?:\s-w(?:indowstyle)?\s+(?:hidden|h)\b|-nop\b|-noprofile\b|-executionpolicy\s+bypass\b|-ep\s+bypass\b)"
 );
 re_static!(
     RE_PS_DOWNLOAD_TOKENS,
@@ -806,12 +806,16 @@ re_static!(
     r"[\w.\-]+\.(?:exe|vbs|js|bat|hta|ps1|vbe|jse|wsf|cmd|scr)\b"
 );
 re_static!(
-    RE_HIDDEN_EXEC_1,
-    r"(?:\.run\s|shell\.run|start-process|wscript\.shell.*?run|start\s+/min|start\s+/b)"
+    RE_HIDDEN_EXEC_RUN,
+    r"\.[ \t]*run\b[^\r\n]{0,300}?,[ \t]*0\b"
 );
 re_static!(
-    RE_HIDDEN_EXEC_2,
-    r",\s*0\s*(?:,|\)|$)|-windowstyle\s+hidden|/min\b|/b\b"
+    RE_HIDDEN_EXEC_WINDOW,
+    r"-windowstyle[ \t]+(?:hidden|h)\b|[ \t]-w[ \t]+(?:hidden|h)\b"
+);
+re_static!(
+    RE_HIDDEN_EXEC_START,
+    r#"\bstart[ \t]+(?:"[^"]*"[ \t]+)?/(?:min|b)\b"#
 );
 re_static!(RE_RUN_KEY, r"currentversion\\+(?:run|runonce)\b");
 re_static!(
@@ -840,6 +844,51 @@ re_static!(
     r"\b(?:copy|xcopy|move|createobject|\.copy\s|copyfile|\.lnk|set-content|out-file|add-content)\b"
 );
 re_static!(RE_HIDDEN_ATTR, r"attrib\s+\+h\b|attributes\s*=.*\bor\s+2|\+h\b");
+re_static!(RE_SHORTCUT_CREATE, r"createshortcut");
+re_static!(RE_SHORTCUT_SAVE, r"\.save\s*(?:\(\s*\))?");
+re_static!(
+    RE_SHORTCUT_TARGET,
+    r#"(?:targetpath|target)\s*[:=][^\r\n]{0,220}?(?:powershell|pwsh|cmd(?:\.exe)?|mshta|wscript|cscript|rundll32|regsvr32|https?://|%temp%|%tmp%|%appdata%|%localappdata%|users\\+public|\\+temp\\+|\\+programdata\\+|\$env:(?:temp|tmp|appdata|localappdata|programdata|public))"#
+);
+re_static!(
+    RE_SHORTCUT_ARGS,
+    r"(?:arguments|args)\s*[:=][^\r\n]{0,260}?(?:-enc|-encodedcommand|-w(?:indowstyle)?\s+hidden|-nop\b|-ep\s+bypass|frombase64|downloadstring|iex\b|https?://|vssadmin|bcdedit|schtasks|mshta|regsvr32|rundll32)"
+);
+re_static!(RE_TCP_STREAM, r"\.(?:getstream|connect(?:async)?)\s*\(");
+re_static!(
+    RE_TCP_EXEC,
+    r"\b(?:iex|invoke-expression|cmd(?:\.exe)?\s*/c|powershell(?:\.exe)?|pwsh(?:\.exe)?|/bin/(?:ba)?sh|bash\s+-i|sh\s+-i)\b"
+);
+re_static!(
+    RE_TCP_IO,
+    r"\.(?:read|readline|readtoend|write|writeline)\w*\s*\(|streamreader|streamwriter"
+);
+re_static!(RE_SOCKET_CONNECT, r"\.connect(?:async)?\s*\(");
+re_static!(RE_SOCKET_SEND, r"\.(?:send|receive)\w*\s*\(");
+re_static!(
+    RE_DEV_TCP_EXEC,
+    r">&|0>&1|/bin/(?:ba)?sh|bash\s+-i|\bsh\s+-i\b|\bnc\b|ncat|socat"
+);
+re_static!(
+    RE_NETCAT_EXEC,
+    r#"\b(?:nc|ncat|netcat)\b[^\n]{0,120}\s(?:-e|--exec)\s+(?:/bin/)?(?:ba?sh|cmd(?:\.exe)?)\b"#
+);
+re_static!(
+    RE_SOCAT_EXEC,
+    r#"\bsocat\b[^\n]{0,200}\bexec:(?:/bin/)?(?:ba?sh|cmd(?:\.exe)?)\b"#
+);
+re_static!(
+    RE_PY_SOCKET_CONNECT,
+    r#"\.connect\s*\(\s*\(\s*['"][^'"]+['"]\s*,\s*\d+"#
+);
+re_static!(RE_SHELL_EXEC_MARKERS, r"dup2|subprocess|/bin/(?:ba)?sh|cmd\.exe|os\.system");
+re_static!(RE_KEYLOOP, r"\b(?:while|for)\s*\(|\btimer\b|wscript\.sleep|start-sleep");
+re_static!(RE_KEYBOARD_HOOK, r"wh_keyboard|keyboard|0x1\b|\b13\b");
+re_static!(RE_HOOK_LOOP, r"getmessage|peekmessage|while|timer|callnexthookex");
+re_static!(RE_BITMAP, r"bitmap|system\.drawing");
+re_static!(RE_SCREEN_SAVE, r"\.save\s*\(|memorystream|tobase64|upload|\.write\s*\(");
+re_static!(RE_BITBLT, r"bitblt|printwindow");
+re_static!(RE_BITMAP_SAVE, r"bitmap|save|getdibits");
 re_static!(RE_SC_CREATE, r"\bsc(?:\.exe)?\s+create\b|new-service\b");
 re_static!(RE_BINPATH, r"binpath|binarypathname");
 re_static!(
@@ -951,10 +1000,17 @@ re_static!(
     r"(?:createfile|createtextfile|open(?:text)?file|\.write\b|savetofile)[\s\S]{0,220}\.(?:vbs|vbe|js|jse|bat|cmd|exe|hta|scr)\b"
 );
 re_static!(
-    RE_DRIVE_SPREAD,
-    r"for\s+each\s+\w+\s+in\s+[^\n]*\.drives|drivetype|get-psdrive|driveletter"
+    RE_DRIVE_ENUM,
+    r"for\s+each\s+\w+\s+in\s+[^\r\n]{0,120}\.drives|for\s*\(\s*[^\r\n)]{0,80}\.drives|\bdrivetype\b|get-psdrive"
 );
-re_static!(RE_DRIVE_ROOT, r#"&?\s*["']:\\+["']|driveletter|\.rootfolder"#);
+re_static!(
+    RE_DRIVE_WRITE,
+    r"copyfile\b|\.copy\s|createtextfile\b|open(?:text)?file[^\r\n]{0,140}(?:forwriting|,\s*2\b)|copy-item\b|set-content\b|out-file\b|writeall|\bwrite\s*\("
+);
+re_static!(
+    RE_DRIVE_SPREAD_TARGET,
+    r#"scriptfullname|scriptname|%0\b|\$myinvocation|pscommandpath|autorun\.inf|driveletter\s*&\s*["']\\|\.rootfolder|[a-z]\s*:\s*\\+[^\r\n]{0,80}\.(?:vbs|vbe|js|jse|bat|cmd|exe|scr)\b"#
+);
 re_static!(
     RE_WORM_FILE_WRITE,
     r"open(?:text)?file[\s\S]{0,260}(?:,\s*2\b|forwriting)[\s\S]{0,260}(?:write|savetofile)"
@@ -967,6 +1023,10 @@ re_static!(
 );
 re_static!(RE_ASSOC_COMMAND, r"shell\\+open\\+command");
 re_static!(
+    RE_ASSOC_SUSPICIOUS_VALUE,
+    r#"powershell|pwsh|mshta|rundll32|regsvr32|cmd(?:\.exe)?\b|https?://|%temp%|%tmp%|%appdata%|appdata|users\\|programdata|\\\\[^\s"']*\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b"#
+);
+re_static!(
     RE_BAT_ECHO_WRITE,
     r#"\becho\b[^\r\n]{0,220}>>?\s*["']?[^\s"']+\.(?:bat|vbs|js|ps1|reg|hta)\b"#
 );
@@ -974,10 +1034,22 @@ re_static!(
     RE_BAT_ECHO_MALICIOUS,
     r#"\btasklist\b|\bsc\s+(?:start|create|delete)\b|\breg(?:\.exe)?\s+add\b|\bnet\s+(?:stop|user|localgroup)\b|\bvssadmin\b|\bbcdedit\b|\bcertutil\b|\bbitsadmin\b|\bpowershell\b|\bmshta\b|\bstart\s+[\w"]|\bdel\s+/|\brd\s+/s|\brundll32\b|\bregsvr32\b|wscript\.exe|cscript\.exe"#
 );
-re_static!(RE_OPENWINDOW, r"\bopenwindow\s*\(");
+re_static!(RE_BROWSER_POPUP, r"window\.open\s*\(|(?:^|[^.\w])openwindow\s*\(");
+re_static!(
+    RE_BROWSER_LOOP,
+    r"(?:for|while)\s*\([^)\r\n]{0,200}\)\s*\{?[^}]{0,400}(?:window\.open\s*\(|(?:^|[^.\w])openwindow\s*\()"
+);
+re_static!(
+    RE_BROWSER_UNLOAD_POPUP,
+    r#"(?:onunload|onbeforeunload|addeventlistener\s*\(\s*['"](?:unload|beforeunload)['"])[^\r\n]{0,400}(?:window\.open\s*\(|(?:^|[^.\w])openwindow\s*\()"#
+);
 re_static!(
     RE_BROWSER_KEYBOARD,
-    r"onkeydown|onkeyup|keycode\s*==\s*(?:18|115|17|46)"
+    r#"(?:keycode|which|key)\s*=+\s*["']?(?:18|115|17|46)["']?[^\r\n]{0,160}(?:return\s+false|preventdefault\s*\(|keycode\s*=\s*0\b)|(?:return\s+false|preventdefault\s*\()[^\r\n]{0,160}(?:keycode|which|key)\s*=+\s*["']?(?:18|115|17|46)["']?"#
+);
+re_static!(
+    RE_BROWSER_FAVORITE,
+    r"window\.external\s*\.\s*addfavorite\b|\bexternal\s*\.\s*addfavorite\s*\("
 );
 re_static!(
     RE_FODHELPER,
@@ -1009,11 +1081,25 @@ re_static!(
     RE_VBS_SHELL,
     r#"(?:createobject|getobject)\s*\(\s*["']?(?:wscript\.shell|shell\.application)|\bwscript\.shell\b|\bshell\.application\b"#
 );
-re_static!(RE_VBS_RUN, r"\.\s*(?:run|exec)\b");
-re_static!(RE_VBS_IE, r"internetexplorer\.application|shell\.application");
+re_static!(RE_VBS_RUN, r"\.(?:run|exec)\b");
+re_static!(RE_VBS_IE_DOC_ACTION, r"\.document\.(?:documentelement|body|write)");
+re_static!(RE_VBS_NAVIGATE, r"\.navigate\b");
 re_static!(
-    RE_VBS_IE_ACTION,
-    r"\.navigate\s*\(|\.document\.(?:documentelement|body|write)|\.run\s*\(|\.shellexecute\b"
+    RE_VBS_IE_SUSPICIOUS,
+    r"https?://|\\\\|javascript:|vbscript:|executescript|\bvisible\s*=\s*(?:0|false|\$false)\b|\.silent\s*=\s*(?:true|-1|\$true)\b"
+);
+re_static!(
+    RE_VBS_RUN_STRONG,
+    r"https?://|\\\\|powershell|pwsh|wscript|cscript|mshta|regsvr32|rundll32|(?:%temp%|%tmp%|appdata|users\\public|\\temp\\)[^\r\n>]*\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b|\s-(?:enc|encodedcommand)\b|frombase64|base64|vssadmin|bcdedit|schtasks|wmic|taskkill|certutil|bitsadmin|net(?:1)?(?:\.exe)?\s+(?:user|stop|share|localgroup)|sc(?:\.exe)?\s+(?:create|delete|stop|config)|del\s+/[a-z]|format\s+[a-z]:"
+);
+re_static!(
+    RE_VBS_RUN_ARG,
+    r"\.(?:run|exec)\s*\(?\s*([a-z_][a-z0-9_.]*)"
+);
+re_static!(RE_VBS_SHELL_EXECUTE, r"\.shellexecute\b");
+re_static!(
+    RE_VBS_SHELL_PAYLOAD,
+    r"https?://|\\\\|powershell|pwsh|wscript|cscript|mshta|regsvr32|rundll32|cmd(?:\.exe)?\b|(?:%temp%|%tmp%|appdata|users\\public|\\temp\\)[^\r\n>]*\.(?:exe|vbs|vbe|js|jse|wsf|hta|ps1|bat|cmd|scr)\b|\s-(?:enc|encodedcommand)\b|frombase64|base64|chr\s*\(|vssadmin|bcdedit|schtasks|wmic|taskkill|certutil|bitsadmin|net(?:1)?(?:\.exe)?\s+(?:user|stop|share|localgroup)|sc(?:\.exe)?\s+(?:create|delete|stop|config)|del\s+/[a-z]|format\s+[a-z]:"
 );
 re_static!(RE_SHELL_DOWNLOAD_TOOL, r"\b(?:wget|curl)\b");
 re_static!(
@@ -1491,15 +1577,14 @@ fn collect_powershell(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     if (low.contains("iex") || low.contains("invoke-expression")) && RE_IEX.is_match(low) {
         hits.push(hit("ps_iex"));
     }
-    if (low.contains("-w")
+    if low.contains("-w")
         || low.contains("-nop")
         || low.contains("-ep")
         || low.contains("executionpolicy")
-        || low.contains("-noninteractive")
-        || low.contains("-noni"))
-        && RE_PS_HIDDEN.is_match(low)
     {
-        hits.push(hit("ps_hidden"));
+        if RE_PS_HIDDEN.is_match(low) {
+            hits.push(hit("ps_hidden"));
+        }
     }
     let needs_merged = low.contains("frombase64string") || low.contains("-e");
     let merged: Cow<'_, str> = if needs_merged {
@@ -1684,7 +1769,9 @@ fn collect_downloaders(ctx: &Ctx<'_>) -> Vec<Hit> {
     ];
     if user_writable {
         for m in RE_EXEC_PRIMITIVE.find_iter(low) {
-            let window = window_around(low, m.start(), m.end(), 300, 360);
+            // 同一条逻辑命令行内配对“执行原语 + 用户可写目标”，避免相邻无关行
+            //（生成的临时 VBS 与后续 Start-Process -Verb RunAs）跨行误报。
+            let window = line_around(low, m.start(), m.end());
             if !RE_USER_WRITABLE.is_match(window) {
                 continue;
             }
@@ -1697,17 +1784,9 @@ fn collect_downloaders(ctx: &Ctx<'_>) -> Vec<Hit> {
             }
         }
     }
-    if (low.contains(".run")
-        || low.contains("start-process")
-        || low.contains("start /min")
-        || low.contains("start /b"))
-        && (low.contains(", 0")
-            || low.contains(",0")
-            || low.contains("-windowstyle")
-            || low.contains("/min")
-            || low.contains("/b"))
-        && RE_HIDDEN_EXEC_1.is_match(low)
-        && RE_HIDDEN_EXEC_2.is_match(low)
+    if RE_HIDDEN_EXEC_RUN.is_match(low)
+        || RE_HIDDEN_EXEC_WINDOW.is_match(low)
+        || RE_HIDDEN_EXEC_START.is_match(low)
     {
         hits.push(hit("hidden_execution"));
     }
@@ -1930,6 +2009,22 @@ fn registry_hijack(low: &str) -> bool {
     false
 }
 
+fn shortcut_lnk_persistence(low: &str) -> bool {
+    if !low.contains("createshortcut") {
+        return false;
+    }
+    for m in RE_SHORTCUT_CREATE.find_iter(low) {
+        let window = window_around(low, m.start(), m.end(), 1200, 1200);
+        if !RE_SHORTCUT_SAVE.is_match(window) {
+            continue;
+        }
+        if RE_SHORTCUT_TARGET.is_match(window) || RE_SHORTCUT_ARGS.is_match(window) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low: &str = ctx.compact.as_ref();
@@ -1962,6 +2057,9 @@ fn collect_persistence(ctx: &Ctx<'_>) -> Vec<Hit> {
             }
             let _ = startup;
         }
+    }
+    if shortcut_lnk_persistence(low) {
+        hits.push(hit("persist_shortcut_lnk"));
     }
     if RE_SC_CREATE.is_match(low)
         && RE_BINPATH.is_match(low)
@@ -2215,12 +2313,15 @@ fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
     {
         hits.push(hit("worm_self_replication"));
     }
-    if contains_any(low, &[".drives", "drivetype", "get-psdrive", "driveletter"])
-        && RE_DRIVE_SPREAD.is_match(low)
-        && (copy_self.is_some() || low.contains("copyfile") || low.contains(".copy ") || low.contains("write"))
-        && RE_DRIVE_ROOT.is_match(low)
-    {
-        hits.push(hit("worm_drive_spread"));
+    // 必须证明「磁盘枚举循环体内」确实在复制/写入自身或 AutoRun/可执行
+    // 载荷，不能把全脚本任意位置的 ReadAll/write 与 DriveType 拼在一起。
+    if contains_any(low, &[".drives", "drivetype", "get-psdrive", "driveletter"]) {
+        if let Some(m) = RE_DRIVE_ENUM.find(low) {
+            let window = window_after(low, m.start(), 2000);
+            if RE_DRIVE_WRITE.is_match(window) && RE_DRIVE_SPREAD_TARGET.is_match(window) {
+                hits.push(hit("worm_drive_spread"));
+            }
+        }
     }
     // 文件感染必须能证明「读写的源是脚本自身」，普通脚本生成 .vbs 不再误报。
     if (low.contains("opentextfile") || low.contains("openfile"))
@@ -2239,11 +2340,32 @@ fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
         || low.contains("shell\\open")
         || low.contains("hkcr")
         || low.contains("hkey_classes_root"))
-        && RE_ASSOC_PROGID.is_match(low)
         && RE_ASSOC_COMMAND.is_match(low)
         && RE_REG_WRITE.is_match(low)
     {
-        hits.push(hit("file_association_hijack"));
+        if let Some(m) = RE_ASSOC_PROGID.find(low) {
+            let progid = m.as_str();
+            let script_class = progid.contains("vbsfile")
+                || progid.contains("jsfile")
+                || progid.contains("jsefile")
+                || progid.contains("wsffile");
+            // vbs/js 自身的 open 命令写回系统脚本宿主（CScript/WScript）
+            // 属于安装/修复动作；只有改成 powershell/远程/用户目录等异常
+            // 目标才算劫持。
+            let suspicious = if script_class {
+                let line_start = low[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let line_end = low[m.end()..]
+                    .find('\n')
+                    .map(|i| m.end() + i)
+                    .unwrap_or(low.len());
+                RE_ASSOC_SUSPICIOUS_VALUE.is_match(&low[line_start..line_end])
+            } else {
+                true
+            };
+            if suspicious {
+                hits.push(hit("file_association_hijack"));
+            }
+        }
     }
     if ctx.kind == "bat" && low.contains("echo") {
         let mut writes = 0usize;
@@ -2262,24 +2384,34 @@ fn collect_worm(ctx: &Ctx<'_>) -> Vec<Hit> {
 fn collect_browser(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
     let low: &str = ctx.compact.as_ref();
-    if low.contains("window.open") || low.contains("openwindow") {
-        let popups = low.matches("window.open").count()
-            + RE_OPENWINDOW.find_iter(low).count();
-        let favorite = low.contains("addfavorite");
-        let keyboard = RE_BROWSER_KEYBOARD.is_match(low);
-        let onunload = low.contains("onunload");
-        if popups >= 3 && (favorite || keyboard || onunload) {
-            hits.push(hit_detail("browser_prank", format!("window.open/openWindow x{popups}")));
-        }
-        if popups >= 3 {
-            hits.push(hit_detail("browser_popup_storm", format!("window.open/openWindow x{popups}")));
-        }
-        if keyboard {
-            hits.push(hit("browser_key_intercept"));
-        }
-        if favorite {
-            hits.push(hit("browser_favorite"));
-        }
+    if !low.contains("window.open") && !low.contains("openwindow") {
+        return hits;
+    }
+    let positions: Vec<usize> = RE_BROWSER_POPUP.find_iter(low).map(|m| m.start()).collect();
+    let popups = positions.len();
+    if popups < 1 {
+        return hits;
+    }
+    // 弹窗风暴必须是同一小段代码里密集打开 4 个以上窗口，或循环调用
+    // window.open；大型前端 bundle 全文零散 window.open 或相邻设置页
+    // 打开函数不算风暴。
+    let dense = positions.windows(4).any(|w| w[3] - w[0] <= 1500);
+    let loop_popups = RE_BROWSER_LOOP.is_match(low);
+    if !(dense || loop_popups) {
+        return hits;
+    }
+    let favorite = RE_BROWSER_FAVORITE.is_match(low);
+    let keyboard = RE_BROWSER_KEYBOARD.is_match(low);
+    let onunload = RE_BROWSER_UNLOAD_POPUP.is_match(low);
+    if favorite || keyboard || onunload {
+        hits.push(hit_detail("browser_prank", format!("window.open/openWindow x{popups}")));
+    }
+    hits.push(hit_detail("browser_popup_storm", format!("window.open/openWindow x{popups}")));
+    if keyboard {
+        hits.push(hit("browser_key_intercept"));
+    }
+    if favorite {
+        hits.push(hit("browser_favorite"));
     }
     hits
 }
@@ -2318,16 +2450,94 @@ fn collect_misc(ctx: &Ctx<'_>) -> Vec<Hit> {
     hits
 }
 
+fn vbs_assignment_rhs(low: &str, line_start: usize, var: &str) -> Option<String> {
+    // 只解析 .Run/.Exec 前最近的简单变量赋值；RHS 再由强载荷正则复核，
+    // 避免把 adplus 的 "cmd /c tlist.exe ..." / cdb 调试命令误判。
+    let prefix_start = floor_boundary(low, line_start.saturating_sub(1600));
+    let prefix = &low[prefix_start..line_start];
+    for raw_line in prefix.lines().rev() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('\'') || line.starts_with("//") {
+            continue;
+        }
+        for kw in ["set ", "var ", "let ", "const "] {
+            if let Some(rest) = line.strip_prefix(kw) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+        if let Some(eq) = line.find('=') {
+            if eq > 0 && line[..eq].trim() == var {
+                return Some(line[eq + 1..].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn collect_vbs(ctx: &Ctx<'_>) -> Vec<Hit> {
     let mut hits = Vec::new();
+    if !matches!(ctx.kind, "vbs" | "js" | "wsf" | "hta") {
+        return hits;
+    }
     let low: &str = ctx.compact.as_ref();
     let shell = RE_VBS_SHELL.is_match(low);
-    let run = RE_VBS_RUN.is_match(low);
-    if shell && run {
-        hits.push(hit("vbs_shell_run"));
+    if shell {
+        // 方法名与点之间不能有空白，且只在该调用所在逻辑行内出现可疑
+        // 载荷时计入；避免注释里的 ". Run the /dstatus" 或正常
+        // WshShell.Exec("slui.exe ...") 误报。
+        for m in RE_VBS_RUN.find_iter(low) {
+            let line_start = low[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = low[m.end()..]
+                .find('\n')
+                .map(|i| m.end() + i)
+                .unwrap_or(low.len());
+            let line = &low[line_start..line_end];
+            let rel = m.start() - line_start;
+            let slice_start = floor_boundary(line, rel.saturating_sub(120));
+            let slice_end = ceil_boundary(line, (rel + 420).min(line.len()));
+            if RE_VBS_SHELL_PAYLOAD.is_match(&line[slice_start..slice_end]) {
+                hits.push(hit("vbs_shell_run"));
+                break;
+            }
+            let tail = window_after(line, rel, 240);
+            if let Some(caps) = RE_VBS_RUN_ARG.captures(tail) {
+                if let Some(var) = caps.get(1) {
+                    if let Some(rhs) = vbs_assignment_rhs(low, line_start, var.as_str()) {
+                        if RE_VBS_RUN_STRONG.is_match(&rhs) {
+                            hits.push(hit("vbs_shell_run"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    if RE_VBS_IE.is_match(low) && RE_VBS_IE_ACTION.is_match(low) {
-        hits.push(hit("vbs_ie_auto"));
+    if low.contains("internetexplorer.application") {
+        if RE_VBS_IE_DOC_ACTION.is_match(low) {
+            hits.push(hit("vbs_ie_auto"));
+        } else {
+            for m in RE_VBS_NAVIGATE.find_iter(low) {
+                let window = window_around(low, m.start(), m.end(), 120, 260);
+                if RE_VBS_IE_SUSPICIOUS.is_match(window) {
+                    hits.push(hit("vbs_ie_auto"));
+                    break;
+                }
+            }
+        }
+    } else if low.contains("shell.application") && RE_VBS_SHELL_EXECUTE.is_match(low) {
+        // Shell.Application.ShellExecute 常见于标准 UAC 自提权（runas 启动自身），
+        // 仅当目标为远程地址、脚本宿主、编码载荷或临时目录可执行/脚本时告警。
+        for m in RE_VBS_SHELL_EXECUTE.find_iter(low) {
+            let tail: String = low[m.start()..].chars().take(320).collect();
+            let cut = tail
+                .find(|c| c == '\n' || c == '>')
+                .unwrap_or(tail.len());
+            if RE_VBS_SHELL_PAYLOAD.is_match(&tail[..cut]) {
+                hits.push(hit("vbs_ie_auto"));
+                break;
+            }
+        }
     }
     hits
 }
@@ -2425,7 +2635,7 @@ fn collect_obfuscation(ctx: &mut Ctx<'_>) -> Vec<Hit> {
                 ),
             ));
         }
-        if stats.lines >= 150 && stats.concat >= 0.10 {
+        if stats.lines >= 150 && stats.concat >= 0.22 {
             hits.push(hit_detail(
                 "obf_string_concat",
                 format!("{:.0}% 的行含字符串拼接", stats.concat * 100.0),
@@ -2449,12 +2659,11 @@ fn collect_obfuscation(ctx: &mut Ctx<'_>) -> Vec<Hit> {
         && (ctx.rule.contains('"') || ctx.rule.contains('\''))
     {
         let concat_count = RE_CONCAT_QUOTE.find_iter(&ctx.rule).count();
-        if concat_count >= 20 {
-            hits.push(hit_detail(
-                "obf_string_concat",
-                format!("{concat_count} 处字符串拼接"),
-            ));
-        } else if concat_count >= 6 && (ctx.kind == "vbs" || ctx.kind == "js") {
+        let dense_concat = concat_count >= 20 && concat_count * 4000 >= ctx.rule.len();
+        let small_concat = concat_count >= 8
+            && (ctx.kind == "vbs" || ctx.kind == "js")
+            && ctx.rule.len() <= 8000;
+        if dense_concat || small_concat {
             hits.push(hit_detail(
                 "obf_string_concat",
                 format!("{concat_count} 处字符串拼接"),
@@ -2548,6 +2757,77 @@ fn merge_dedupe(cols: Vec<Vec<Hit>>) -> Vec<Hit> {
     merged
 }
 
+fn reverse_shell_activity(low: &str) -> bool {
+    if low.contains("tcpclient")
+        && RE_TCP_STREAM.is_match(low)
+        && (RE_TCP_EXEC.is_match(low)
+            || (RE_TCP_IO.is_match(low)
+                && contains_any(low, &["while", "$true", "for (", "for("])))
+    {
+        return true;
+    }
+    if (low.contains("system.net.sockets.socket") || low.contains("net.sockets.socket"))
+        && RE_SOCKET_CONNECT.is_match(low)
+        && RE_SOCKET_SEND.is_match(low)
+    {
+        return true;
+    }
+    if (low.contains("/dev/tcp/") || low.contains("/dev/udp/")) && RE_DEV_TCP_EXEC.is_match(low) {
+        return true;
+    }
+    if RE_NETCAT_EXEC.is_match(low) || RE_SOCAT_EXEC.is_match(low) {
+        return true;
+    }
+    if low.contains("socket.socket(")
+        && RE_PY_SOCKET_CONNECT.is_match(low)
+        && RE_SHELL_EXEC_MARKERS.is_match(low)
+    {
+        return true;
+    }
+    false
+}
+
+fn spyware_keylogger(low: &str) -> bool {
+    if low.contains("getasynckeystate") && RE_KEYLOOP.is_match(low) {
+        return true;
+    }
+    if low.contains("setwindowshookex")
+        && RE_KEYBOARD_HOOK.is_match(low)
+        && RE_HOOK_LOOP.is_match(low)
+    {
+        return true;
+    }
+    false
+}
+
+fn spyware_screen_capture(low: &str) -> bool {
+    if low.contains("copyfromscreen") && RE_BITMAP.is_match(low) && RE_SCREEN_SAVE.is_match(low) {
+        return true;
+    }
+    if RE_BITBLT.is_match(low)
+        && low.contains("createcompatiblebitmap")
+        && RE_BITMAP_SAVE.is_match(low)
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_remote_spyware(ctx: &Ctx<'_>) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let low: &str = ctx.compact.as_ref();
+    if reverse_shell_activity(low) {
+        hits.push(hit("reverse_shell"));
+    }
+    if spyware_keylogger(low) {
+        hits.push(hit("spyware_keylogger"));
+    }
+    if spyware_screen_capture(low) {
+        hits.push(hit("spyware_screen_capture"));
+    }
+    hits
+}
+
 fn collect_signals(ctx: &mut Ctx<'_>) -> Vec<Hit> {
     let browser_only = ctx.kind == "js" && !has_wsh_markers(&ctx.low);
     let mut cols: Vec<Vec<Hit>> = Vec::new();
@@ -2565,6 +2845,7 @@ fn collect_signals(ctx: &mut Ctx<'_>) -> Vec<Hit> {
         cols.push(collect_worm(ctx));
         cols.push(collect_vbs(ctx));
         cols.push(collect_shell(ctx));
+        cols.push(collect_remote_spyware(ctx));
         cols.push(collect_obfuscation(ctx));
         cols.push(collect_misc(ctx));
         cols.push(collect_browser(ctx));

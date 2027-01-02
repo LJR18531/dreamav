@@ -348,9 +348,10 @@ def test_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None
     assert state["protection_hex"] == "0x31"
     assert state["applied"] is True
 
-    result = client.set_self_protection(True)
-    assert result["ok"] is True
-    assert result["protection"] == 0x31
+    monkeypatch.setattr(client, "_ioctl", lambda *_a, **_kw: pytest.fail("legacy write"))
+    for enabled in (True, False):
+        with pytest.raises(R0Error, match="self-PPL"):
+            client.set_self_protection(enabled)
 
 
 def test_kernel_self_protection_status_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -426,7 +427,7 @@ def test_version_reports_stubbed_self_protection_capability(monkeypatch: pytest.
 
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version(0x00000D0E))
     legacy = client.version()
-    assert legacy["self_protection"] is True
+    assert legacy["self_protection"] is False
     assert legacy["thread_terminate"] is True
     assert legacy["self_protection_ioctl"] is True
 
@@ -503,22 +504,10 @@ def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -
     assert result["process_id"] == 4321 and result["reason"] == "none"
     assert seen[0][0] == IOCTL_GET_PROCESS_PPL
 
-    # Clear sends Enable=0, Level=0, Flags=0 and expects Applied=0.
-    captured: list[tuple[int, object]] = []
-
-    def _clear_ioctl(code, request, *a, **k):
-        captured.append((code, request))
-        return _output(applied=0, tracked=0, protection=0, signature_level=0,
-                       section_signature_level=0, original_protection=0x31)
-
-    monkeypatch.setattr(client, "_ioctl", _clear_ioctl)
-    clear = client.set_process_ppl(4321, False)
-    assert clear["ok"] is True and clear["applied"] is False
-    assert clear["original_protection"] == 0x31
-    code, request = captured[-1]
-    assert code == IOCTL_SET_PROCESS_PPL
-    assert request.enable == 0 and request.level == 0
-    assert request.flags == 0
+    # Clear is a legacy write too. The read above must be the only request.
+    with pytest.raises(R0Error, match="已停用"):
+        client.set_process_ppl(4321, False)
+    assert [code for code, _ in seen] == [IOCTL_GET_PROCESS_PPL]
 
     # GET decodes unsupported responses without hiding the reason.
     monkeypatch.setattr(client, "_ioctl", lambda *a, **k: _output(
@@ -527,11 +516,6 @@ def test_process_ppl_decode_and_request_flags(monkeypatch: pytest.MonkeyPatch) -
     status = client.get_process_ppl(4321)
     assert status["ok"] is False and status["supported"] is False
     assert status["reason"] == "unsupported"
-
-    # A success response whose applied state disagrees with the request fails.
-    monkeypatch.setattr(client, "_ioctl", lambda *a, **k: _output(applied=1, tracked=1))
-    mismatch = client.set_process_ppl(4321, False)
-    assert mismatch["ok"] is False and "applied=True expected=False" in mismatch["error"]
 
     for bad_pid in (0, -1, True, "123", None):
         with pytest.raises(ValueError):
@@ -920,6 +904,8 @@ def test_process_event_empty_queue_is_no_more_items_not_error(monkeypatch) -> No
     monkeypatch.setattr(client_mod.ctypes, "get_last_error", lambda: 259)
     client = R0Client()
     client._handle = 12345
+    monkeypatch.setattr(client, "version", lambda: dict(protocol_version=1,
+                        driver_version=client_mod.DRIVER_VERSION, read_only=False))
     try:
         assert client._ioctl(IOCTL_GET_PROCESS_EVENT, output_size=8) == b""
         assert client.drain_process_events(8) == []
@@ -932,7 +918,7 @@ def test_process_event_empty_queue_is_no_more_items_not_error(monkeypatch) -> No
 def test_memory_guard_protocol_and_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     import dreamav.r0.client as client_mod
 
-    assert client_mod.DRIVER_VERSION == 0x00001400
+    assert client_mod.DRIVER_VERSION == 0x00001401
     assert ctypes.sizeof(client_mod._ShredInput) == 2080
     assert ctypes.sizeof(client_mod._ShredOutput) == 32
     assert client_mod.IOCTL_SHRED_FILE == client_mod._ctl_code(0x835, 2)
@@ -972,8 +958,8 @@ def test_memory_guard_protocol_and_version_gate(monkeypatch: pytest.MonkeyPatch)
     assert latest["secure_delete"] is False
     monkeypatch.setattr(client, "_ioctl", lambda *_a, **_k: _version_bytes(client_mod.DRIVER_VERSION))
     stable = client.version()
-    assert stable["driver_version_text"] == "0.20.0"
-    assert stable["secure_delete"] is True
+    assert stable["driver_version_text"] == "0.20.1"
+    assert stable["secure_delete"] is False
     assert stable["boot_guard_ioctl"] and not stable["boot_guard"]
     assert stable["process_ppl_ioctl"] and not stable["process_ppl"]
 

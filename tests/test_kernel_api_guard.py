@@ -279,14 +279,27 @@ def test_wide_array_roundtrip_and_event_decoding(monkeypatch):
     event.rule_index = 2
     event.caller_pid = 1234
     event.result_status = ag.STATUS_ACCESS_DENIED
-    event.flags = ag.EVENT_FLAG_WOULD_BLOCK
+    event.flags = 0
     ag._write_wide_array(event, "caller", r"\Device\HarddiskVolume3\Windows\cmd.exe", 260)
     ag._write_wide_array(event, "target", r"\Registry\Machine\Software\Test", 260)
     ag._write_wide_array(event, "extra", "Updater", 260)
     decoded = ag._event_to_dict(event)
     assert decoded["type"] == "registry" and decoded["action"] == "block"
     assert decoded["blocked"] is True and decoded["result_status_hex"] == "0xC0000022"
-    assert decoded["flag_names"] == ["would_block"]
+    assert decoded["flag_names"] == []
+
+    # Legacy registry callbacks can report a shared denial status to a
+    # monitor-only owner; WOULD_BLOCK means this owner did not enforce it.
+    event.flags = ag.EVENT_FLAG_WOULD_BLOCK
+    shared_denial = ag._event_to_dict(event)
+    assert shared_denial["result_status_hex"] == "0xC0000022"
+    assert shared_denial["blocked"] is False
+    assert shared_denial["flag_names"] == ["would_block"]
+
+    event.result_status = 0
+    monitored = ag._event_to_dict(event)
+    assert monitored["blocked"] is False
+    assert monitored["flag_names"] == ["would_block"]
     assert decoded["caller"] == r"C:\Windows\cmd.exe"
     assert decoded["target"] == r"HKLM\Software\Test"
     assert decoded["caller_native"] == r"\Device\HarddiskVolume3\Windows\cmd.exe"
@@ -298,11 +311,10 @@ def test_wide_array_roundtrip_and_event_decoding(monkeypatch):
     process_event = ag._Event()
     process_event.type = ag.RULE_PROCESS_ACCESS
     process_event.operation = ag.PROC_OP_ALL
-    process_event.flags = (ag.EVENT_FLAG_THREAD_TARGET | ag.EVENT_FLAG_DUPLICATE
-                           | ag.EVENT_FLAG_WOULD_BLOCK)
+    process_event.flags = ag.EVENT_FLAG_THREAD_TARGET | ag.EVENT_FLAG_DUPLICATE
     decoded_pa = ag._event_to_dict(process_event)
     assert decoded_pa["operation_names"] == ["create", "duplicate"]
-    assert decoded_pa["flag_names"] == ["would_block", "thread_target", "duplicate"]
+    assert decoded_pa["flag_names"] == ["thread_target", "duplicate"]
 
 
 def test_mock_gateway_catalog_actions_and_validation(tmp_path):
@@ -462,6 +474,14 @@ def test_real_gateway_reports_api_guard_unavailable_without_raising(monkeypatch)
     assert "api_guard" not in status["available"]
 
 
+def _api_snapshot():
+    common = dict(abi_version=1, driver_version_code=0x10801, driver_version="1.8.1", callback_mask=63)
+    return dict(**common, available=True, enabled=True, mode="monitor", rule_count=2,
+                callback_names=list(ag.CB_NAMES.values()), scope="tenant", owner_id=ag.OWNER_PARTNER,
+                version=dict(**common, max_rules=512, max_events=128, event_batch=16,
+                             max_owners=2, events_per_owner=64))
+
+
 def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkeypatch):
     class LegacyClient:
         instances = []
@@ -507,8 +527,10 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
 
     class FullPoolClient(LegacyClient):
         def version(self):
-            return {"driver_version": "1.8.0", "max_owners": 2,
-                    "events_per_owner": 64, "max_rules": 512}
+            return _api_snapshot()["version"]
+
+        def status(self):
+            return _api_snapshot()
 
         def set_rules(self, rules):
             raise ag.ApiGuardError("insufficient resources", winerror=1450)
@@ -520,6 +542,22 @@ def test_real_gateway_uses_partner_tenant_and_rejects_legacy_or_full_pool(monkey
     assert full_err.value.details["reason"] == "rule_capacity_exhausted"
     assert FullPoolClient.instances[-1].owner_id == ag.OWNER_PARTNER
     assert FullPoolClient.instances[-1].closed is True
+
+    for change in ({"callback_mask": 31}, {"scope": "global"}, {"owner_id": ag.OWNER_SYSTEM}):
+        class WrongStatusClient(FullPoolClient):
+            def status(self):
+                return {**_api_snapshot(), **change}
+
+            def set_mode(self, mode):
+                pytest.fail("must not write to an unverified tenant")
+
+        monkeypatch.setattr(ag, "ApiGuardClient", WrongStatusClient)
+        monkeypatch.setattr(ag, "probe", lambda owner_id=None: {**_api_snapshot(), **change})
+        for action in ("status", "set_mode"):
+            with pytest.raises(p.ProtocolError) as error:
+                gateway.invoke("api_guard", action, {} if action == "status" else {"mode": "block"})
+            assert error.value.details["reason"] == "driver_not_ready"
+        assert WrongStatusClient.instances[-1].closed
 
     # A multi-tenant 1.7.x driver with only a 256-slot pool is rejected before
     # any state is touched, so the client cannot send a 512-slot structure to
@@ -553,22 +591,27 @@ def test_onboarding_probes_and_installs_api_guard(tmp_path, monkeypatch):
     from dreamav.r0 import client as r0_client
     from dreamav.r0 import filter_client
 
-    monkeypatch.setattr(r0_client, "probe", lambda *a, **k: {"available": True})
+    monkeypatch.setattr(onboarding, "is_admin", lambda: True)
+    monkeypatch.setattr(onboarding, "_powershell", lambda: "mock-powershell")
+    monkeypatch.setattr(r0_client, "probe", lambda *a, **k: {
+        "available": True, "protocol_version": 1, "driver_version": 0x1401, "read_only": False,
+        "callbacks": dict(object=True, process=True, image=True, thread=True)})
     monkeypatch.setattr(wfp_client, "driver_status", lambda: {
         "loaded": True, "ready": True, "version": "1.2.0", "abi": 2,
         "capabilities": {"default_deny": True}})
-    monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: {"available": True})
-    monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {"available": True})
-    monkeypatch.setattr(ag, "probe", lambda *a, **k: {
-        "available": True, "driver_version": "1.3.0", "abi_version": 1,
-        "max_owners": 2, "events_per_owner": 64, "tenant_ready": True,
-        "mode": "monitor", "rule_count": 2, "callback_names": ["registry"],
-    })
+    monkeypatch.setattr(filter_client, "probe_filter", lambda *a, **k: pytest.fail("exclusive port"))
+    monkeypatch.setattr(filter_client, "filter_status", lambda: {
+        "available": True, "version": 11, "connected": 1, "gate_enabled": 1, "broker_pid": 123})
+    monkeypatch.setattr(arp_client, "probe", lambda *a, **k: {
+        "available": True, "version": 1, "driver_version": 0x10100,
+        "active": True, "mode": "monitor", "attached_interfaces": 2})
+    monkeypatch.setattr(ag, "probe", _api_snapshot)
     status = onboarding.probe_setup()
     assert status["ready"] is True
     assert status["components"]["api_guard"]["ready"] is True
     assert status["components"]["api_guard"]["rule_count"] == 2
-    assert status["components"]["api_guard"]["callback_names"] == ["registry"]
+    assert status["components"]["api_guard"]["callback_names"] == list(ag.CB_NAMES.values())
+    assert status["partner_ready"] is True
     assert onboarding.INSTALL_SCRIPTS["api_guard"][0] == "install-api-guard.ps1"
     assert "api_guard" in onboarding.PARTNER_COMPONENTS
     assert "api_guard" in onboarding.COMPONENT_LABELS
@@ -624,6 +667,25 @@ def test_normalize_api_guard_events_for_rule_engine():
     assert obj["rule_index"] == 3 and obj["rule_action"] == "block"
     assert obj["blocked"] is True and obj["would_block"] is False
     assert "guard:api_guard" in context["labels"]
+
+    monitor_registry = normalize_api_guard_event({
+        **registry,
+        "blocked": True,
+        "flags": ag.EVENT_FLAG_WOULD_BLOCK,
+        "flag_names": ["would_block"],
+    })
+    assert monitor_registry is not None
+    assert monitor_registry["action"] == "would_block"
+    assert monitor_registry["object"]["blocked"] is False
+    assert monitor_registry["object"]["would_block"] is True
+
+    explicit_monitor = normalize_api_guard_event({
+        **registry, "action": "monitor", "blocked": True,
+        "flags": 0, "flag_names": [],
+    })
+    assert explicit_monitor is not None
+    assert explicit_monitor["action"] == "observed"
+    assert explicit_monitor["object"]["blocked"] is False
 
     monitor = normalize_api_guard_event({
         "unix_ms": 5, "type": "process_access", "type_code": ag.RULE_PROCESS_ACCESS,
@@ -758,6 +820,45 @@ def test_api_guard_events_flow_into_partner_rules_and_background_poll(tmp_path):
     caps = service.handle_request(peer, "system.capabilities", {})["features"]
     assert caps["kernel_api_guard_events_in_rules"] is True
     assert caps["kernel_api_guard_background_poll"] is True
+
+
+def test_api_guard_manual_events_invoke_evaluates_partner_rules(tmp_path):
+    service, peer = _make_service(tmp_path)
+    service.rules.create_rule(PEER_A, {
+        "schema": "dreamav.rule.v1", "id": "partner.alpha.manual_api_guard",
+        "title": "Manual API Guard event", "severity": "high",
+        "action_hint": "alert", "enforcement": "alert",
+        "events": ["api_guard_event"], "enabled": True,
+        "condition": {"all": [
+            {"field": "object.type", "op": "equals", "value": "registry"},
+            {"field": "object.blocked", "op": "equals", "value": True},
+            {"field": "object.registry_path", "op": "path_match",
+             "value": r"HKLM\Software\Manual*"},
+        ]},
+    })
+    service.drivers.mock_api_guard_events.append({
+        "unix_ms": 1700000000789, "type": "registry", "type_code": ag.RULE_REGISTRY,
+        "action": "block", "operation": ag.REG_OP_SET_VALUE,
+        "operation_names": ["set_value"], "rule_index": 0,
+        "caller_pid": 919, "target_pid": 0,
+        "result_status": ag.STATUS_ACCESS_DENIED,
+        "blocked": True, "flags": 0, "flag_names": [],
+        "caller": r"C:\Temp\manual.exe",
+        "target": r"HKLM\Software\Manual\Run", "extra": "Payload",
+    })
+
+    result = _invoke(service, peer, "api_guard", "events", {"limit": 4})["result"]
+    assert result["count"] == 1
+    assert result["evaluated"] == 1
+    alerts = service.handle_request(peer, "events.poll", {"since_seq": 0})["events"]
+    assert len(alerts) == 1
+    alert = alerts[0]["event"]
+    assert alert["object"]["matched_rules"] == ["partner.alpha.manual_api_guard"]
+    assert alert["object"]["source_event"] == "api_guard_event"
+    assert alert["subject"]["pid"] == 919
+    second_result = _invoke(service, peer, "api_guard", "events", {"limit": 4})["result"]
+    assert second_result["count"] == 0
+    assert second_result["evaluated"] == 0
 
 
 def test_api_guard_unavailable_driver_does_not_fail_guard_poll(tmp_path):

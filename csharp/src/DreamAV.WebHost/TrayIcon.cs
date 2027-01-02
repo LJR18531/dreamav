@@ -120,7 +120,7 @@ internal static class TrayIcon
         menu.ShowNearCursor(Cursor.Position);
     }
 
-    private static void Show(Form form)
+    internal static void Show(Form form)
     {
         if (form.WindowState == FormWindowState.Minimized)
         {

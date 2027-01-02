@@ -242,8 +242,12 @@ def normalize_api_guard_event(raw: Any) -> dict[str, Any] | None:
             clean_flags.append("thread_target")
         if flags & 0x4:
             clean_flags.append("duplicate")
-    blocked = bool(raw.get("blocked"))
     would_block = bool(flags & 0x1) or "would_block" in clean_flags
+    raw_action = raw.get("action")
+    # Old API Guard drivers could report the shared registry denial status for
+    # a monitor-only owner. Never turn its WOULD_BLOCK flag into a block here.
+    blocked = (bool(raw.get("blocked")) and raw_action in (None, "", "block")
+               and not would_block)
     thread_target = bool(flags & 0x2) or "thread_target" in clean_flags
     duplicate = bool(flags & 0x4) or "duplicate" in clean_flags
     caller_pid = _safe_int(raw.get("caller_pid"))

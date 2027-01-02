@@ -95,6 +95,11 @@ $headers = & $dumpbin /headers $built | Out-String
 if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'subsystem \(Native\)' -or $headers -notmatch '8664 machine') {
     throw 'The compiled image is not an x64 Native driver.'
 }
+$imports = & $dumpbin /imports $built | Out-String
+if ($LASTEXITCODE -ne 0 -or $imports -notmatch '\bNdisFRegisterFilterDriver\b' -or
+    $imports -match '\bNdisF(?:Cancel)?(?:Direct)?OidRequest(?:Complete)?\b') {
+    throw 'Unexpected ARP imports: OID forwarding must be left to NDIS (0x1E regression).'
+}
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 Remove-Item -LiteralPath $manifest, $cat -ErrorAction SilentlyContinue
 Copy-Item -LiteralPath $built -Destination $sys -Force
@@ -127,7 +132,7 @@ $info = [ordered]@{
     limits = @(
         'Ethernet ARP frames only; does not inspect IP-only interfaces',
         'In-memory bounded event ring (128 entries), not persistent logging',
-        'Requires NDIS lightweight filter installation (netcfg -l ... -c p -i DreamAVArp)',
+        'Requires an NDIS lightweight filter (NetService) installation in an isolated test environment',
         'Volatile config; resets on unload, not restored automatically after reboot'
     )
 }

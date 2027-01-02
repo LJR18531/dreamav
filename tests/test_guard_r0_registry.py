@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dreamav.guard.core import Guard
+from tests.test_guard_ppl_retired import READY, isolated_r0  # noqa: F401 - autouse fixture
 
 
 class FakeR0:
@@ -18,6 +19,9 @@ class FakeR0:
     def open(self) -> "FakeR0":
         self.opened = True
         return self
+
+    def version(self) -> dict:
+        return dict(READY)
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
@@ -43,30 +47,30 @@ def test_registry_block_syncs_hardening_targets(tmp_path, monkeypatch) -> None:
                 "errors": [], "allowed": []}
 
     monkeypatch.setattr(bridge, "sync_registry", fake_sync)
-    guard = Guard({"r0_registry_block": True}, data_dir=tmp_path)
+    guard = Guard({"r0_registry_block": True, "self_ppl": False}, data_dir=tmp_path)
     try:
         guard._start_r0()
         r0 = FakeR0.instances[-1]
         assert r0.opened is True
         assert r0.mode == "block"
         assert calls and calls[0]["replace"] is True
+        assert calls[0]["client"] is r0
         assert calls[0]["allow_self"] is True
-        status = guard.status()["r0_registry"]
+        status = guard.r0_registry_status()
         assert status["enabled"] is True
         assert status["active"] is True
         assert status["added"] == 2
         assert status["skipped"] == 1
-        assert guard.status()["modules"]["r0_registry"] is True
+        assert guard._module_flags()["r0_registry"] is True
+        guard._r0_registry.update(ok=False, errors=["sync incomplete"])
+        assert not guard.r0_registry_status()["active"] and not guard._module_flags()["r0_registry"]
     finally:
-        guard._r0_client = None
-        guard.stop()
+        guard._stop_r0()
+    assert r0.cleared and r0.closed and r0.mode == "monitor"
 
 
 def test_registry_block_not_enabled_by_default(tmp_path) -> None:
     guard = Guard({}, data_dir=tmp_path)
-    try:
-        status = guard.status()["r0_registry"]
-        assert status["enabled"] is False
-        assert status["active"] is False
-    finally:
-        guard.stop()
+    status = guard.r0_registry_status()
+    assert status["enabled"] is False
+    assert status["active"] is False

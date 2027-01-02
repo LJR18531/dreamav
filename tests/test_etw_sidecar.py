@@ -185,24 +185,17 @@ def test_provider_aliases_and_unknown() -> None:
         etw_sidecar.normalize_provider("sysmon")
 
 
-def test_etw_ti_command_line_forces_self_ppl(tmp_path: Path) -> None:
-    sidecar = etw_sidecar.LiveSidecar(
-        lambda _event: None, executable=tmp_path / "dreamav-etw.exe",
-        keywords=None, provider="etw-ti")
-    command = sidecar._command_line(tmp_path / "dreamav-etw.exe")
-    assert command[1:3] == ["--provider", "etw-ti"]
-    assert "--self-ppl" in command
-    assert "--keywords" not in command
-
-
-def test_etw_ti_vm_logging_flag(tmp_path: Path) -> None:
-    sidecar = etw_sidecar.LiveSidecar(
-        lambda _event: None, executable=tmp_path / "dreamav-etw.exe",
-        keywords=etw_sidecar.ETW_TI_REMOTE_KEYWORDS, provider="etw-ti",
-        enable_vm_logging=True)
-    command = sidecar._command_line(tmp_path / "dreamav-etw.exe")
-    assert "--enable-vm-logging" in command
-    assert command[command.index("--keywords") + 1] == "0xAFCCC"
+@pytest.mark.parametrize("kwargs", [{"provider": "etw-ti"}, {"self_ppl": True},
+                                     {"command": ["mock", "--self-ppl"]},
+                                     {"command": ["mock", "--enable-vm-logging"]}])
+def test_retired_provider_rejected_before_process_creation(tmp_path, monkeypatch, kwargs):
+    monkeypatch.setattr(etw_sidecar.subprocess, "Popen", lambda *a, **kw: pytest.fail("no process"))
+    sidecar = etw_sidecar.LiveSidecar(lambda event: None, **kwargs)
+    with pytest.raises(etw_sidecar.EtwSidecarError, match="已停用"):
+        sidecar._command_line(tmp_path / "unused.exe")
+    assert not sidecar.start() and "已停用" in sidecar.status()["error"]
+    with pytest.raises(etw_sidecar.EtwSidecarError, match="已停用"):
+        list(etw_sidecar.iter_events(**kwargs))
 
 
 def test_kernel_process_command_line_keeps_keywords(tmp_path: Path) -> None:
@@ -217,13 +210,13 @@ def test_kernel_process_command_line_keeps_keywords(tmp_path: Path) -> None:
 
 def test_collect_etw_ti_never_falls_back_to_logman(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(**_kwargs: object) -> list[dict[str, object]]:
-        raise etw_sidecar.EtwSidecarError("no driver")
+        pytest.fail("must not start legacy capture")
 
     monkeypatch.setattr(etw_sidecar, "available", lambda: True)
     monkeypatch.setattr(etw_sidecar, "collect_events", fail)
     result = etw_sidecar.collect_with_fallback(duration=0, provider="etw-ti")
     assert (result.ok, result.backend, result.events) == (False, "rust-sidecar", [])
-    assert "no driver" in result.error
+    assert "已停用" in result.error
 
 
 def test_collect_without_sidecar_uses_logman(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,4 +237,3 @@ def test_collect_without_sidecar_uses_logman(monkeypatch: pytest.MonkeyPatch) ->
     result = etw_sidecar.collect_with_fallback(duration=0)
     assert (result.ok, result.backend, len(result.events)) == (True, "logman", 1)
     assert "not available" in result.error
-

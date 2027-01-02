@@ -15,6 +15,8 @@ import os
 import subprocess
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_LISTENERS = 400
 _MAX_FINDINGS = 300
 _NON_LISTEN_STATES = {
@@ -285,6 +287,12 @@ def analyze_listeners(raw_listeners: list[dict[str, Any]], *,
 
     items.sort(key=lambda x: (not x["exposed"], x["proto"], x["local_port"],
                               x["local_address"], x["pid"]))
+    try:
+        rust_result = rust_core.tool_analyze("port_exposure", {"listeners": items})
+        if isinstance(rust_result, dict):
+            return rust_result
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退 Python 同语义实现
+        rust_result = None
     for item in items:
         if not item["exposed"]:
             continue

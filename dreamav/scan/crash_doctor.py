@@ -19,6 +19,8 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
+from .. import rust_core
+
 _MAX_EVENTS = 50
 _MAX_DUMPS = 200
 _MAX_MESSAGE = 1200
@@ -96,8 +98,8 @@ def _iso_time(ts: float) -> str:
         return ""
 
 
-def extract_bugcheck_code(text: str) -> str:
-    """Extract a BugCheck stop code from a message and normalize as 0xXXXXXXXX."""
+def _extract_bugcheck_code_py(text: str) -> str:
+    """Python fallback: extract and normalize a BugCheck stop code."""
     message = str(text or "")
     match = _KEYWORD_CODE_RE.search(message)
     value: int | None = None
@@ -118,7 +120,23 @@ def extract_bugcheck_code(text: str) -> str:
     return f"0x{value & 0xFFFFFFFF:08X}"
 
 
-def describe_bugcheck(code: str) -> dict[str, str]:
+def extract_bugcheck_code(text: str) -> str:
+    """Extract a BugCheck stop code from a message and normalize as 0xXXXXXXXX.
+
+    Rust analyzer is tried first; on failure the semantically identical Python
+    implementation is used.
+    """
+    message = str(text or "")
+    try:
+        result = rust_core.tool_analyze("crash_doctor_audit", {"mode": "extract", "text": message})
+        if isinstance(result, dict) and isinstance(result.get("code"), str):
+            return result["code"]
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退同语义 Python 实现
+        pass
+    return _extract_bugcheck_code_py(message)
+
+
+def _describe_bugcheck_py(code: str) -> dict[str, str]:
     text = str(code or "").strip().upper()
     if not text:
         return {"code": "", "name": "", "meaning": "", "advice": ""}
@@ -132,6 +150,17 @@ def describe_bugcheck(code: str) -> dict[str, str]:
     return {"code": f"0x{value:08X}", "name": "未收录的停止代码",
             "meaning": "该停止代码不在本地常见代码表中。",
             "advice": "请记录停止代码并结合 Minidump/系统日志进一步分析。"}
+
+
+def describe_bugcheck(code: str) -> dict[str, str]:
+    text = str(code or "")
+    try:
+        result = rust_core.tool_analyze("crash_doctor_audit", {"mode": "describe", "code": text})
+        if isinstance(result, dict) and all(k in result for k in ("code", "name", "meaning", "advice")):
+            return {k: str(result.get(k) or "") for k in ("code", "name", "meaning", "advice")}
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退同语义 Python 实现
+        pass
+    return _describe_bugcheck_py(text)
 
 
 def _collect_event_log(days: int) -> list[dict[str, Any]]:
@@ -289,38 +318,21 @@ def _scan_dumps(dump_dirs: list[Any], limit: int) -> tuple[list[dict[str, Any]],
     return dumps[:limit], total, errors
 
 
-def scan_crash_diagnostics(*, dump_dirs: list[Any] | None = None,
-                           event_runner: Callable[[], Any] | None = None,
-                           days: int = 30, limit: int = _MAX_DUMPS,
-                           now: float | None = None) -> dict[str, Any]:
-    """Read-only crash diagnostics: dump file metadata + recent BugCheck event summaries."""
+def _analyze_python(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Python fallback for the crash diagnostic aggregation contract."""
+    if not isinstance(snapshot, dict):
+        return {"ok": False, "error": "崩溃诊断快照格式无效", "dumps": [], "events": [], "codes": []}
+    if not snapshot.get("ok", True):
+        return {"ok": False, "error": str(snapshot.get("error") or "崩溃诊断快照读取失败"),
+                "dumps": [], "events": [], "codes": []}
+    dumps = list(snapshot.get("dumps") or [])
     try:
-        days_n = max(_SUPPORTED_DAYS[0], min(_SUPPORTED_DAYS[1], int(days)))
+        total_dumps = int(snapshot.get("dump_count", len(dumps)) or 0)
     except (TypeError, ValueError):
-        days_n = 30
-    try:
-        limit_n = max(1, min(500, int(limit)))
-    except (TypeError, ValueError):
-        limit_n = _MAX_DUMPS
-    dirs: list[Any]
-    if dump_dirs is None:
-        dirs = _default_dump_dirs()
-    elif isinstance(dump_dirs, (list, tuple)):
-        dirs = list(dump_dirs)
-    else:
-        return {"ok": False, "error": "dump_dirs 必须为目录列表", "dumps": [], "events": [], "codes": []}
-
-    dumps, total_dumps, dump_errors = _scan_dumps(dirs, limit_n)
-    raw_events: list[Any] = []
-    event_log_error = ""
-    try:
-        if event_runner is not None:
-            raw_events = event_runner()
-        else:
-            raw_events = _collect_event_log(days_n)
-    except Exception as exc:  # noqa: BLE001 - event log failure should not hide dumps
-        event_log_error = f"{type(exc).__name__}: {exc}"
-        raw_events = []
+        total_dumps = len(dumps)
+    dump_errors = list(snapshot.get("dump_errors") or [])
+    event_log_error = str(snapshot.get("event_log_error") or "")
+    raw_events: Any = snapshot.get("raw_events", [])
     if isinstance(raw_events, dict):
         if "events" in raw_events:
             if raw_events.get("ok") is False and not event_log_error:
@@ -349,7 +361,6 @@ def scan_crash_diagnostics(*, dump_dirs: list[Any] | None = None,
         if normalized:
             events.append(normalized)
     events = events[:_MAX_EVENTS]
-    # Build aggregated stop-code list
     code_counts: dict[str, int] = {}
     for ev in events:
         code = ev.get("bugcheck_code") or ""
@@ -371,6 +382,14 @@ def scan_crash_diagnostics(*, dump_dirs: list[Any] | None = None,
         warnings.append(f"系统事件日志读取失败：{event_log_error}")
     if dump_errors:
         warnings.append(f"部分转储目录读取失败：共 {len(dump_errors)} 个")
+    try:
+        days_n = int(snapshot.get("days", 30))
+    except (TypeError, ValueError):
+        days_n = 30
+    try:
+        generated_at = float(snapshot.get("generated_at", 0.0))
+    except (TypeError, ValueError):
+        generated_at = 0.0
     return {
         "ok": True,
         "status": status,
@@ -388,7 +407,65 @@ def scan_crash_diagnostics(*, dump_dirs: list[Any] | None = None,
         "event_log_error": event_log_error,
         "warnings": warnings,
         "days": days_n,
-        "generated_at": float(now) if now is not None else time.time(),
+        "generated_at": generated_at,
         "note": ("只读检查转储文件元数据与 System 事件日志（事件 ID 41/1001）；不读取转储内容、"
                  "不加载调试器，停止代码含义仅作排查线索，具体致因需进一步分析。"),
     }
+
+
+def analyze_crash_diagnostics(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Analyze a crash diagnostic snapshot; Rust-first with Python fallback."""
+    if not isinstance(snapshot, dict):
+        return _analyze_python(snapshot)
+    try:
+        result = rust_core.tool_analyze("crash_doctor_audit", snapshot)
+        if isinstance(result, dict):
+            return result
+    except Exception:  # noqa: BLE001 - 原生引擎异常时回退同语义 Python 实现
+        pass
+    return _analyze_python(snapshot)
+
+
+def scan_crash_diagnostics(*, dump_dirs: list[Any] | None = None,
+                           event_runner: Callable[[], Any] | None = None,
+                           days: int = 30, limit: int = _MAX_DUMPS,
+                           now: float | None = None) -> dict[str, Any]:
+    """Read-only crash diagnostics: dump file metadata + recent BugCheck event summaries."""
+    try:
+        days_n = max(_SUPPORTED_DAYS[0], min(_SUPPORTED_DAYS[1], int(days)))
+    except (TypeError, ValueError):
+        days_n = 30
+    try:
+        limit_n = max(1, min(500, int(limit)))
+    except (TypeError, ValueError):
+        limit_n = _MAX_DUMPS
+    dirs: list[Any]
+    if dump_dirs is None:
+        dirs = _default_dump_dirs()
+    elif isinstance(dump_dirs, (list, tuple)):
+        dirs = list(dump_dirs)
+    else:
+        return {"ok": False, "error": "dump_dirs 必须为目录列表", "dumps": [], "events": [], "codes": []}
+
+    dumps, total_dumps, dump_errors = _scan_dumps(dirs, limit_n)
+    raw_events: Any = []
+    event_log_error = ""
+    try:
+        if event_runner is not None:
+            raw_events = event_runner()
+        else:
+            raw_events = _collect_event_log(days_n)
+    except Exception as exc:  # noqa: BLE001 - event log failure should not hide dumps
+        event_log_error = f"{type(exc).__name__}: {exc}"
+        raw_events = []
+    snapshot = {
+        "ok": True,
+        "dumps": dumps,
+        "dump_count": total_dumps,
+        "dump_errors": dump_errors,
+        "raw_events": raw_events,
+        "event_log_error": event_log_error,
+        "days": days_n,
+        "generated_at": float(now) if now is not None else time.time(),
+    }
+    return analyze_crash_diagnostics(snapshot)

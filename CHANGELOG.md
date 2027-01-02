@@ -1,5 +1,15 @@
 # 升级日志
 
+## 未发布（2027-01-02：设置页与界面交互重构、脚本意图规则补全、主动防御 / 信任区 / 引擎设置增强）
+
+- 补全脚本查杀规则，增强静态查杀能力。（由muyuer提供）
+- 修复合并残留的 `if intent_detection:NameError` （原先被 `except Exception` 吞掉导致检测名为空）。
+
+- 追加新版扫描页样式，新增：暂停（继续）、断点续扫、当前文件、四种格式导出报告、误报反馈包等本地能力。
+- 设置页分组分类、重构，优化操作动线。
+- 信任区优化，支持统一管理单文件或目录。
+- 搜索面板项目按设置页 DOM 动态生成。
+
 ## 2027-01-02（扫描准备再提速：规则树并行遍历、PEiD 解析缓存与索引键复用）
 
 - `dreamav/rules/tree_scan.py`：规则树遍历改为有界线程队列（最多 16 个 worker，`queue.join` 等待子目录发现完成），保持重解析点跳过、manifest/摘要排序语义不变；本机完整规则树（202 目录 / 631 个规则文件）单次扫描约 0.16–0.20s→0.05s。
@@ -38,21 +48,14 @@
 - 目录枚举支持排除项即时剪枝，并把跳过的符号链接/NTFS junction 计入扫描完成事件的 walk_stats（reparse_skipped/reparse_dirs/reparse_files）。
 验证：tests/test_scan_prepare_speed.py 17 passed；隔离特性树回归 142 passed、15 skipped；cargo test --offline --lib 152 passed；worker 预载扫描流端到端通过且无临时文件残留。
 
-## 2027-01-02（全盘扫描准备阶段提速：快速枚举、Rust 原生树推理与命名空间优化）
+## 2027-01-02（扫描界面：正在扫描的文件与扫描项目面板）
 
-- `dreamav/scan/walker.py`、`dreamav/scan/engine.py`：新增 `walk_entries()`/`iter_files()`，用 `os.scandir` 复用目录项元数据一次取得大小与 mtime_ns，按 reparse point 剪枝符号链接/NTFS junction；`walk()` 保留 Path 返回兼容。合成 1 万文件实测枚举阶段由约 1.4–1.7s 降至 0.11s（约 13–16 倍），且流式扫描不再对每个文件二次 `stat()`。
-- `dreamav/gui_web/api.py`：扫描改用 `_iter_target_entries` 与编译后的 `ExclusionMatcher` 前缀匹配；增量索引每 512 条批量查询（`ScanIndex.lookup_batch`），写入批增至 1024 并启用内存临时表/缓存；相同配置、引擎选择与深度的连续扫描复用已加载引擎，实测第二次 `start_scan` 返回由秒级降至 0.004s。
-- `dreamav/scan/cache.py`：`namespace_for` 规则目录改用 scandir 遍历替代两次 `Path.rglob`，完整规则库命名空间计算约 1.2s 降至 0.17s，哈希输入与旧顺序逐项一致。
-- Rust `rust/dreamav-core/src/lgbm.rs` + `dreamav/models/booster_io.py`：原生解析并推理数值型 LightGBM v3/v4 文本模型（binary/回归、无类别/线性树），与 LightGBM 原生预测最大误差约 1e-16；SHAP 贡献与特征重要性按需懒加载，不支持模型自动回退；`dreamav/models/tree.py` 延迟导入 lightgbm。导入 `dreamav.scan.engine` 由约 6.3s 降到约 0.5s，扫描 worker 不再加载 lightgbm/scikit-learn/SciPy/pandas 依赖栈，单引擎初始化约 0.84–1.38s。
-验证：`cargo test --offline --lib` 152 passed；隔离提交树 `pytest` 覆盖扫描准备/流式/排除项/模型品质/引擎/扫描面板/并发选项共 115 passed、1 skipped（anvil-sams DLL 为本地忽略文件）、1 warning；工作区对应四文件 48 passed。
-
-## 2027-01-02（烛龙 DNA 家族库 第 26 轮）
-
-- `tools/import_online_yara_dna.py`：新增 5 个近期 MIT 许可来源并仅收录逐规则审计后达 4 片段门槛的具名工具/恶意家族：NightAsylum（NightAsylum/Malware-Analysis-Workbench，Mimikatz 剔除通用报错文案、通用异常句与 .NET 常见 base64 PE 头，Rubeus 保留 4 片段）；NotAlexei（NotAlexei/malware-analysis，PoseidonDaemon 剔除通用 systemd 描述与 cron 重启模板，AkumaStealer 保留 4 片段）；Israeledeaghe（israeledeaghe/malware-analysis-lab，仅 Akira 与 WannaCry 两家族）；Bxzong（bxzong789-dot/detection-rules，仅 AtomStealer）；H4dh3s（h4dh3s/case-xloader-invoice-campaign，XLoader 发票活动）；同时排除 pratik0x/yara-rules（与已收录 k3rnelcallz/yara-rules 的 TokyoCore/PhantomStealer 规则重复）、IronWort/signatures 与 COR-ET/Smart-Yar-Center（社区规则聚合且原始许可/署名混叠）、javier-at-torq/yara-rules（与 signature-base 重复）、通用脚本/文档/行为类与不足 4 片段来源。
-- 本地 `data/cobra/dna.json`：从 1049 家族 / 162,089 片段扩至 **1057 家族 / 162,134 片段**；新增 8 个种子家族 / 45 片段（NightAsylum 2 家族 / 15 片段、NotAlexei 2 家族 / 9 片段、Israeledeaghe 2 家族 / 12 片段、Bxzong 1 家族 / 5 片段、H4dh3s 1 家族 / 4 片段）；本地 DNA 文件 3,854,620 bytes，SHA-256 `D5EDE17F31303DF478BAAC0EBC66648B96F7026F324458371AD3B9704AD1631D`。
-- 许可与来源：`data/cobra/licenses/` 新增 5 份 MIT 许可全文（MIT-NightAsylum、MIT-NotAlexei、MIT-Israeledeaghe、MIT-Bxzong、MIT-H4dh3s），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 5 个来源的署名、筛选范围、修改声明与家族清单（data/ 按仓库规则不入库）。
-- `tests/test_import_online_yara_dna.py`：新增第 26 轮来源映射测试，覆盖 5 个来源规则选取与跳过规则、Mimikatz 通用报错/base64 PE 头剔除、Poseidon 通用 systemd/cron 模板剔除、未列入文件不产生误收及来源元数据完整性。
-验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 34 passed；`DNADatabase` 加载 1058 个家族（含内置 EICAR）/ 162,140 片段；`data/dataset/test/white` 全量 14,907 个白样本（55.6s）与 `data/dataset/val/white` 全量 15,250 个白样本（28.8s）DNA 扫描合计 30,157 个白样本 0 命中、0 错误。
+- 扫描时进入聚焦布局：展示「正在进行快速/全盘/自定义扫描…」、已用时间、停止按钮、当前扫描文件、细进度条与已扫描/威胁统计；完成或出错后自动恢复原扫描配置界面。
+- 扫描项目网格按真实目标分组：快速扫描为启动项、计划任务、服务与驱动、系统临时目录、临时文件、下载与桌面；全盘为本地磁盘；自定义为所选系统项目与自定义位置；实时显示等待扫描/正在扫描/安全/发现风险/已跳过等状态，支持深色模式与窄屏两列。
+- 界面精修：进度条改为 4px 单色滑块（不再整条填满）；项目卡片右侧显示已检查项数，扫描中/风险分别跟随品牌蓝/危险红；字号、图标与间距略放大，窄屏仍保持两列且无截断。
+- 深入美化：扫描结果空态/无威胁态改为左侧对齐的紧凑状态卡，消除大块居中留白；项目卡片统一状态圆点（安全绿/扫描蓝/风险红/等待灰），提高数量对比度并加重阶段与计时文本。
+- 后端 `WebApi` 新增扫描面板状态与当前文件统计，`poll_events` / `scan_running` 的 `progress` 增量返回 `current` 与 `items`，不改既有 `spec` 与事件契约；`stop_scan` 同步写入“正在停止…”。
+验证：`tests/test_scan_board_056.py` 与 8 个 UI 契约测试共 45 passed；`node --check` 与 `py_compile` 通过；Edge headless 1440/760/520 浅深色、威胁/停止/完成状态与精修后截图验证无渐变、投影、毛玻璃、填充块、胶囊或截断/横向溢出。
 
 ## 2027-01-02（威胁溯源导出加固、时间线元数据修复与 SSH 隧道防护）
 
@@ -71,38 +74,6 @@
 - `dreamav/gui_web/api.py`、`dreamav/gui_web/server.py`：新增 `log_export_batch` 与 `log_export_history` 接口并加入白名单。
 - 日志中心 WebUI：新增“批量导出”弹窗（多选来源、全选/清空、TXT/JSON/CSV、ZIP 或合并单文件、最近导出列表与路径复制）；单条导出新增 TXT/JSON/CSV 格式选择和 SHA-256 校验值展示/复制；新增日志显示顺序切换（最新在前/最早在前，复制同步当前顺序，导出保持时间升序）。
 验证：`tests/test_log_center.py` 新增批量 ZIP/manifest/合并导出、导出记录与校验值、WebUI 接线用例；`pytest tests/test_log_center.py tests/test_system_events_lifecycle.py -q` 28 passed；`node --check log_center.js` 通过；`packaging/bundle_webui.py` 构建验证通过。
-
-## 2027-01-02（烛龙 DNA 家族库 第 25 轮）
-
-- `tools/import_online_yara_dna.py`：新增 5 个许可兼容来源并扩展至 AI 渗透/攻击代理工具家族：ThreatDefence（MIT，ThreatDefence/agentic-attack-detections，frameworks/ 下 61 个 AI 攻击代理框架聚合为 ThreatDefence.<Framework>，跳过 prompt-packs 与 agent-zero/autopt/hacksynth/shannon/virga 等通用 prompt 集合，统一剔除跨家族通用 prompt/JSON/CLI/浏览器 UA 片段）；Cyberpascal1101（YARA 规则 CC0-1.0，cyberpascal1101/linux-malware-research，仅 MAL_ 具名规则，跨 clang-musl 两架构合并 ClangMuslDDoSBot，另收录 EasyShell/GoVisionBot/GuardianMilkC2）；GitBilelx（CC-BY-4.0，GitBilelx/katyusha-v32-writeup，KatyushaV32，剔除 Sandboxie/360 合法软件字符串与通用计划任务 XML/bind 报错）；Lingxueji（Apache-2.0，lingxueji587-bot/silverfox，SilverFox/ValleyRAT 加载链，剔除通用 URL 格式串与 IE 清理命令）；Malgamy（DRL 1.1，malgamy/yara_rules，仅 Nokoyawa 4 片段达标家族）。不纳入 RedTeamRaccoon（与 ThreatDefence 重叠且专有度较低）、kit-shell/4nomaly/Malice/emersonelectric/tylabs（通用行为或文件类型规则）、hvs-consulting（CC BY-NC 非商业）、nccgroup（AGPLv3）、mthcht（DRUL 自定义关键词狩猎非具名家族）、kevthehermit/alienvaultlabs（无明确许可）等来源。
-- 本地 `data/cobra/dna.json`：从 981 家族 / 161,543 片段扩至 **1049 家族 / 162,089 片段**；新增 68 个种子家族 / 546 片段（ThreatDefence 61 家族 / 501 片段、Cyberpascal1101 4 家族 / 26 片段、GitBilelx 1 家族 / 9 片段、Lingxueji 1 家族 / 6 片段、Malgamy 1 家族 / 4 片段）。
-- 许可与来源：`data/cobra/licenses/` 新增 5 份许可全文（MIT-ThreatDefence、CC0-1.0-cyberpascal1101、CC-BY-4.0-Katyusha、Apache-2.0-Lingxueji、DRL-1.1-Malgamy），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 5 个来源的署名、筛选范围、修改声明与家族清单（data/ 按仓库规则不入库）。
-- `tests/test_import_online_yara_dna.py`：新增第 25 轮来源映射测试，覆盖 ThreatDefence 框架名归一化/允许列表/排除框架与通用 prompt 剔除、Cyberpascal 跨目录合并与 MAL_ 过滤、Katyusha/SilverFox 通用字面量剔除、Malgamy 单家族白名单及 5 个新来源元数据完整性。
-验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 33 passed；`DNADatabase` 加载 1050 个家族（含内置 EICAR）/ 162,095 片段；`data/dataset/test/white` 全量 14,907 个白样本（18.9s）与 `data/dataset/val/white` 全量 15,250 个白样本（18.8s）DNA 扫描合计 30,157 个白样本 0 命中、0 错误。
-
-## 2027-01-02（烛龙 DNA 家族库 第 24 轮）
-
-- `tools/import_online_yara_dna.py`：评估许可兼容的 YARA 规则仓库，新增 4 个来源：PwCRedKelpie（Apache-2.0，PwCUK-CTO/TheSAS2021-Red-Kelpie，APT41 RedKelpie 加载器）、PwCxStart（Apache-2.0，PwCUK-CTO/SANSCTISummit2021-xStart）、IamPyTest（CC0-1.0，iam-py-test/yara-rules，仅 BetterJsPop 与 RemcosIETakeover 两条 specific 规则）与 Imp0rtp3（DRL 1.1，imp0rtp3/yara-rules，仅 acmi botnet 与 SoWaT 两条具名规则）；新增 `skip_prefixes` 语义，RedKelpie 剔除通用 Windows 服务安装命令模板与 DInvoke 包装名，Imp0rtp3 acmi 剔除常见浏览器 UA，IamPyTest 跳过 generic 行为规则与合法工具 ProcessHacker，PwC 跳过 ms13_098.yar 启发式；SignatureBase 逐文件审计补录 12 条具名规则（修复 `cert` 子串误跳过 apt_grizzlybear_uscert/apt_uscert_ta17-1117a，以及 hktl_bruteratel_c4、gen_powershell_empire、gen_pirpi、gen_pupy_rat、gen_merlin_agent、gen_gen_cactustorch、gen_mimikatz、gen_mimipenguin、gen_redsails、gen_qakbot_uninstaller），仍跳过通用 gen/expl/vuln/webshell 规则；Malpedia signator-rules（CC BY-SA 4.0 ShareAlike 不兼容）、无明确许可或低产来源不纳入。
-- 本地 `data/cobra/dna.json`：从 963 家族 / 161,210 片段扩至 **981 家族 / 161,543 片段**；新增 18 个种子家族 / 333 片段：PwC.RedKelpie 11 片段、PwC.xStart 6 片段、IamPyTest.BetterJsPop/IamPyTest.RemcosIETakeover 各 4 片段、Imp0rtp3.AcmiBotnet 4 片段、Imp0rtp3.SoWaT 6 片段，SignatureBase 由 205 家族 / 2800 片段增至 217 家族 / 3098 片段（+12 家族 / +298 片段）。
-- 许可与来源：`data/cobra/licenses/` 新增 4 份许可全文（Apache-2.0-PwCRedKelpie、Apache-2.0-PwCxStart、CC0-1.0-iam-py-test、DRL-1.1-Imp0rtp3），`data/cobra/THIRD_PARTY_NOTICES.md` 更新 SignatureBase 补录说明与计数（217 家族 / 3098 片段），并追加 4 个新来源的署名、筛选范围与修改说明（data/ 按仓库规则不入库）。
-- `tests/test_import_online_yara_dna.py`：新增第 24 轮来源映射测试，覆盖 `skip_prefixes` 对 RedKelpie 通用命令/DInvoke 名称和 acmi 浏览器 UA 的过滤、IamPyTest generic/ProcessHacker 跳过、Imp0rtp3 双家族映射、SignatureBase 补录文件绕过 `cert`/`gen_` 限制且普通 gen/expl 仍跳过，以及新来源元数据完整性。
-验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 32 passed；`DNADatabase` 加载 982 个家族（含内置 EICAR）/ 161,549 片段；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（19.0s）与 `data/dataset/val/white` 全量 15,250 个白样本扫描 0 命中（23.0s），合计 30,157 个白样本 0 误报、0 错误。
-
-## 2027-01-02（烛龙 DNA 家族库 第 23 轮）
-
-- `tools/import_online_yara_dna.py`：评估近期许可兼容的 YARA 规则仓库，新增 Orion（DRL 1.1，StrangerealIntel/Orion）、Magonia（DRL 1.1，Magonia-Research/detection-content）、NaoSec（MIT，nao-sec/yara_rules）与 GhostCring（MIT，yankywilson/ghost-cring-defender-toolkit）四个来源；Orion 按类别/平台/日期前后缀归一化跨平台同家族并跳过 Tools/，Magonia 仅收 linux-ransomware.yar 中达 4 片段门槛的 6 个 Linux/ESXi 勒索家族（eSXI_Ransomware 与 DarkSide_BlackMatter 合并），NaoSec 仅取 CotX 并新增 `skip_literals` 机制剔除 OpenSSL/zlib/通用注册表命令等噪声字面量，GhostCring 过滤 .NET 通用 RSA XML 包装串；无明确许可、含 AGPL 混入或通用安装器/文档规则来源不纳入。
-- 本地 `data/cobra/dna.json`：从 880 家族 / 160,558 片段扩至 **963 家族 / 161,210 片段**；新增 83 个种子家族 / 652 片段：Orion 75 家族 598 片段（ALPHV、Hive、Conti、Lockbit、Babuk_Loader、SysJoker、DeimosC2_Beacon 等）、Magonia 6 家族 41 片段（DarkSideBlackMatterESXi、BlackBasta、Conti、Cylance、RedAlert、Sodinokibi）、NaoSec.CotX 8 片段、GhostCring.Cring 5 片段。
-- 许可与来源：`data/cobra/licenses/` 新增 4 份许可全文（DRL-1.1-Orion、DRL-1.1-Magonia、MIT-NaoSec、MIT-GhostCring），`data/cobra/THIRD_PARTY_NOTICES.md` 追加 4 个来源的署名、筛选范围与修改说明（data/ 按仓库规则不入库）。
-- `tests/test_import_online_yara_dna.py`：新增第 23 轮来源映射、Orion 跨平台/日期家族归一化与 Tools/ 跳过、Magonia 规则合并、NaoSec/GhostCring 通用字面量过滤及来源元数据完整性测试。
-验证：`pytest tests/test_import_online_yara_dna.py tests/test_cobra_engine.py tests/test_cobra_stream.py -q` 31 passed；`DNADatabase` 加载 964 个家族（含内置 EICAR）/ 161,216 片段且新增 83 个家族全部可索引；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（19.6s）。
-
-## 2027-01-02（Anvil-SAMS 完整 ABI 接入：精确引擎、热行与诊断）
-
-- `dreamav/scan/sams.py`：完整绑定上游 v0.1 全部 8 个 C 导出（Create/CreateEx/CreateMasked/Destroy/Search/NodeCount/HotRows/MemoryBytes），新增原生精确 AC `ExactMatcher`（支持 `merge_outputs`、`sample`/`hot_rows` 与二进制字面量），`LiteralMatcher` 改为继承精确引擎并移除全 `0xFF` 掩码模拟；`MaskedMatcher` 透传 `sample`/`hot_rows`，统一句柄生命周期、结果校验、异常安全销毁与 `nodes`/`hot_rows`/`memory_bytes`/`pattern_count`/`closed` 指标；按上游源码对齐线程模型（精确引擎 const 并发搜索、掩码引擎实例锁串行），补 `python -m dreamav.scan.sams` JSON 诊断入口与扩展自检（掩码通配、精确重叠/后缀输出、CreateEx 路径）。
-- `dreamav/features/pe_features.py`：48 个 PE 关键字统一复用 `sams.cached_literal_matcher()` 共享精确 AC 缓存，删除本地重复懒加载锁与缓存。
-- `dreamav/packers/peid.py`：索引缓存 key 纳入 SAMS 后端代数，运行期切换 `DREAMAV_SAMS_DLL` 自动重建；懒加载后端发现代数变化时关闭旧句柄并重建/回退 AC；`close()` 标记关闭并清空句柄，保证幂等。
-- `third_party/anvil-sams/README.md`：更新可复现构建脚本（portable + AVX2 两版）与全部 8 个导出/精确·掩码匹配器/诊断方式说明。
-验证：SAMS 与模型定向测试 52 passed；SAMS/脚本/格式/下载器/PE 特征/引擎/模型关联回归 432 passed；`python -m dreamav.scan.sams` 自检 ok、退出码 0（8 导出完整、`variant=avx2`）；精确 AC 对比全 `0xFF` 掩码（48 个 PE 关键字、约 700KB 密集样本）搜索 2.16ms vs 3.20ms（约 1.48×）、内存 447,936 vs 464,320 字节；2600 条随机模式使用 `CreateEx` sample 实测触发热点行（`hot_rows` 20/192）。
 
 ## 2027-01-02（Anvil-SAMS 第三轮：脚本预筛、ELF/下载器信号与 PEiD 快解析）
 
@@ -149,12 +120,159 @@
 - `tests/test_import_online_yara_dna.py`：新增第 22 轮来源映射、按家族聚合、跳过未映射/合并包/副本规则及来源元数据完整性测试。
 验证：`pytest tests/test_import_online_yara_dna.py -q` 7 passed；`test_cobra_engine.py test_cobra_stream.py` 关联回归 23 passed；`DNADatabase` 成功加载 881 个家族（含内置 EICAR）且新增 23 个家族全部可索引；`data/dataset/test/white` 全量 14,907 个白样本 DNA 扫描 0 命中（102.64s）。
 
+## 2027-01-02（相对 RootDirectory 打开原始设备路径解析与拦截）
+
+- 修复 `NtCreateFile` / `NtOpenFile` 使用相对 `ObjectName` + `RootDirectory` 打开原始磁盘/卷时漏跟踪的问题：`ExtractRawDeviceFromObjectAttributes` 在没有绝对前缀时查询根目录对象名并拼接解析；识别 `\??` 实际返回的 `\Sessions\<n>\DosDevices\<luid>` 形态并归一化为 `\??`，同时覆盖 `\GLOBAL??` / `\DosDevices` 根句柄；打开成功后若带 RootDirectory 仍无法得到路径，再按新句柄对象名补充识别。
+- `ExtractFilePathFromObjectAttributes` 同步解析相对路径的根目录，使通过目录句柄 + 相对文件名写入启动项、计划任务或 EFI 引导目录时仍能得到完整路径并进入敏感启动写入判定；绝对路径保持原有快速路径。
+- 新增可选的根对象名解析辅助函数与 `\Global??\` 前缀识别；把 `__try` 访问拆到无 C++ 析构对象的辅助函数，避免 MSVC C2712。
+- 原生探针新增 `reldevicewrite`：打开 `\??` 目录句柄，以 `RootDirectory` + 相对 `HarddiskDreamAVProbe*` 对象名调用 `ntdll!NtCreateFile` 指向临时文件别名，验证相对打开被 `device_open` 规则阻断；不触碰真实磁盘。
+验证：原生 Release 重建成功（DLL 451,072 字节，SHA-256 `1FC2DC4AE32A527701082DEF8FB9D0CAC7262F2A962955D434722DD07435F5C1`；probe 213,504 字节，SHA-256 `BC78D245F8F5B0830122E4A77B2D7D21C47B76BA8B6A2397431CC302FAF34E30`）；25 个主动防御相关回归文件 `1150 passed, 3 subtests passed`。
+
+## 2027-01-02（界面美化：Aesthetic 11.2 第五十一轮）
+
+- 弹窗与浮层统一去重投影：命令面板、通用弹窗、确认框、日志存储、Toast、窗口 / 侧栏浮层、规则编辑弹窗、首次向导壳体和当前步骤按钮全部 `box-shadow:none`，直接浮在页面上的 Toast / 浮层改用更清晰的 1px 细线边框。
+- 确认框去掉 36px 图标底块与灰底正文盒，改 22px 纯图标 + 透明正文；日志存储弹窗去掉灰底用量卡、图标方块与预设浅蓝填充，预设选中改白底蓝框，并修复 520px 窄窗下弹窗左侧被导航栏遮挡的问题（打开时抬升侧栏层叠上下文）。
+- 命令面板选中项由整行浅蓝填充改为左侧 2px 品牌蓝指示线 + 品牌蓝标题，页脚与 Esc 键帽去灰底；首次向导第 1 步特性灰底大块改透明两栏细线列表、第 2 步清单与密码区去灰盒、方法与模式卡图标去底块、选中卡去掉双层轮廓；预案动作选中项改白底语义边框。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 11.2（51.1–51.6，文件 29096 → 29373 行）；未改 HTML / JS / 后端 / 版本号，保留全部控件 ID / 事件 / 文案 / 悬停提示，无安全评分、无“防护体检”。
+验证：弹窗 / 浮层探针（1440 浅 / 深、760、520 浅 / 深共 36 组状态）渐变 / 投影 / 毛玻璃 / 透明描边圆角块 / outline 叠层 / 灰底圆角块均 0，非白填色仅为主操作按钮；全部 `docW == vw`；520px 日志弹窗居中无裁切；主视图 22 视图复扫渐变 / 投影 / 描边块仍 0；9 个 UI 回归测试 `42 passed in 6.90s`；截图归档 `data/reports/ui_round51_polish/`。
+
+## 2027-01-02（复制原始设备句柄跟踪与 NtDuplicateObject 钩子）
+
+- 修复复制原始磁盘/卷句柄绕过跟踪的问题：新增 `NtDuplicateObject` 可选钩子（同时覆盖经其实现的 `DuplicateHandle`），在源句柄属于当前进程且为已跟踪原始设备时，把规范化设备路径继承到同进程目标句柄；`DUPLICATE_CLOSE_SOURCE` 成功时同步移除源句柄记录，非当前进程或普通句柄保持直通。
+- 通过复制句柄后再调用 `WriteFile`、`NtWriteFile`、`NtWriteFileGather`、`NtCreateSection` 或 `NtCreateSectionEx` 的路径不再绕过原始设备写入/可写映射拦截；无跟踪原始设备时钩子直接快速放行，避免给常规句柄复制增加额外查询开销。
+- 原生探针新增 `dupdevicewrite`：对临时 `Harddisk*` 别名映射的 4KB 临时文件打开原始句柄，经 `DuplicateHandle` 复制后仅对复制句柄执行 `WriteFile`，验证复制句柄仍被跟踪并阻断，不触碰真实磁盘。
+- 补充原生端到端回归用例，断言 `WriteFile` 命中 `device_write` 阻断规则、事件保留 `file_path` 与写入大小。
+验证：原生 Release 重建成功（DLL 448,000 字节，SHA-256 `D73E09E749AFEF855E3ED94B76D2F0819B7AD52E30F4476B1210AC53598FB10F`；probe 212,480 字节，SHA-256 `4CB0EE4E59AED68C078942DD8E4A874AC94B7C666C034C93B70E7AE1B11267EB`）；25 个主动防御相关回归文件 `1148 passed, 3 subtests passed`。
+
+## 2027-01-02（NtCreateSectionEx 拦截与 Rust 路径匹配 ASCII 快路径）
+
+- 原生把 `NtCreateSection` 的原始磁盘/卷可写映射检测抽为共享判定，并新增 `NtCreateSectionEx` 可选钩子；通过 `NtCreateSectionEx`（含经其进入的 `CreateFileMapping2` 路径）对已跟踪原始设备句柄建立可写映射时同样上报 `section` 事件并阻断，普通映射保持直通。
+- Python `api_guard.py` 与 Rust `apiguard.rs` 同步新增 `NtCreateSectionEx` / `ZwCreateSectionEx` 别名（`section` / `memory`）及 `supported_api_names` 注册，确保原生事件不被归一化成通用 `call` 而漏匹配 `section_rawdisk_write`。
+- Rust API 规则路径匹配新增 ASCII 字节快路径：规则与输入均为 ASCII 时直接在字节切片上做大小写不敏感通配匹配，不再为每条候选规则每次分配 `Vec<char>`；非 ASCII 路径回退原 Unicode 匹配，新增快慢路径等价单测。
+- 原生探针新增 `ntsectionex`：使用临时 `Harddisk*` 别名映射到 4KB 临时文件并直调 `ntdll!NtCreateSectionEx` 验证拦截，不触碰真实磁盘；补充原生端到端、规则包与 Python/Rust parity 用例。
+验证：原生 Release 重建成功（DLL 446,976 字节，SHA-256 `1ED35222F0CE4D938E00D9610C8C6E725E8A593A81FCB75509C8BC72091C9EA6`；probe 211,968 字节，SHA-256 `283BBBD411D93C9D07A43221E5915092FC46D63EB94975D69C3B86C1992969C7`）；25 个主动防御相关回归文件 `1147 passed, 3 subtests passed`（含原生 Hook 25 passed）；`cargo test --offline --lib` 147 passed，Release 构建并部署 `dreamav_core.dll`（4,791,296 字节，SHA-256 `ECE7D50F95F1AFE38326F342E10D8D581129F2F35D398E41D5BCF577E20481F8`）。
+
+## 2027-01-02（卷锁定/卸载 FSCTL 拦截与 NtFsControlFile 钩子）
+
+- 原生新增 `NtFsControlFile` 可选钩子，拦截 `FSCTL_LOCK_VOLUME`（0x00090018）与 `FSCTL_DISMOUNT_VOLUME`（0x00090020），同时把这两个卷控制码加入 `DeviceIoControl` / `NtDeviceIoControlFile` 的破坏性控制码判定；常量按 Windows SDK `winioctl.h` 核实。
+- 内置 API 规则新增 `ioctl_lock_volume_untrusted` 与 `ioctl_dismount_volume_untrusted`（critical / block），仅阻断 Windows/Program Files 之外进程的强制锁卷/卸载卷行为，并纳入 `ioctl_` 同步硬阻断前缀，monitor 模式同样强制阻断。
+- Python `api_guard.py` 与 Rust `apiguard.rs` 的破坏性控制码集合同步扩展，`file_tamper_abuse` 检测与中文告警说明保持一致；补充 Python/Rust parity、规则包与启动链硬阻断回归用例。
+- 探针新增 `ntfslock` / `ntfsdismount`（使用无效句柄调用 `NtFsControlFile`，仅在钩子阻断时返回访问拒绝，不会操作真实卷）。
+验证：原生 Release 重建成功（DLL 446,464 字节，probe 211,456 字节）；25 个主动防御相关回归文件 `1145 passed, 3 subtests passed`（含原生 Hook 24 passed）；Rust `cargo test --offline --lib` 146 passed（apiguard 13），Release 构建并部署 `dreamav_core.dll`。
+
+## 2027-01-02（NT 嵌套原始设备路径与 NtWriteFileGather 写盘拦截）
+
+- 修复原生原始设备路径提取拒绝含反斜杠路径的绕过：现在识别并规范化 `\Device\Harddisk0\DR0`、`\??\Harddisk0\DR0`、`\\.\GLOBALROOT\Device\Harddisk0\Partition1` 等 NT 原始磁盘/分区设备，纳入打开与写入跟踪；普通 `\Device\HarddiskVolume3\Windows\...` 文件命名空间路径仍走快速放行；Python/Rust 原始设备识别同步支持 `PartitionN` 虚拟分区设备。
+- 原生新增 `NtWriteFileGather` 可选钩子：对已跟踪原始磁盘/卷句柄的分散/聚集写入在调用前评估 `device_write`（携带写入字节数），规则阻断返回访问拒绝；普通文件与未打开原始设备的进程保持快速直通。
+- 探针新增 `rawntopen` / `rawntpart`（不存在的 `Harddisk9999\DR9999`、`Harddisk9999\Partition9999` 合成路径，验证打开拦截且不解析真实磁盘）与 `ntwritegather`（临时 `Harddisk*` 别名安全验证分散写入拦截）。
+- 补充 Python/Rust 检测 parity、内置规则与原生端到端回归用例，覆盖 `HarddiskN\DRn`、`HarddiskN\PartitionN` 与 `NtWriteFileGather`。
+验证：原生 Release 重建成功（DLL 445,440 字节，probe 210,944 字节）；24 个主动防御相关回归文件 `1081 passed, 3 subtests passed`（含原生 Hook 24 passed）；Rust `cargo test --offline --lib` 146 passed（apiguard 13），Release 构建并部署 `dreamav_core.dll`。
+
+## 2027-01-02（界面美化：Aesthetic 11.1 第五十轮）
+
+- 主动防御 › 病毒防御的「定向阻断检测器」折叠条去掉描边圆角框，改透明行 + 品牌蓝文字与 1px 细下划线，展开时复选框列表与卡片标签左对齐；文件保护自保护提醒去掉描边圆角框，改透明底 + 左侧 2px 警示细线。
+- 网络控制两条整行描边条改为透明文字控件：「展开 IP / 域名 / 端口规则」为居中品牌蓝文字操作，「查看 WFP 规则」为顶部 1px 细线的透明折叠行，展开预览区去框去白底；选中模式卡去浅蓝填充改白底 + 品牌蓝细框。
+- 主动防御 › 网络 / ETW 清掉工具条与搜索框微阴影，「当前连接」统计格去浅蓝填充与其余 4 格统一为细线框 + 品牌蓝数字；设置与关于当前选中项去浅蓝填充改白底 + 1px 品牌蓝边框 + 蓝点。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 11.1（50.1–50.6，文件 28918 → 29096 行）；未改 `index.html`、`app.js`、后端与版本号，保留全部控件 ID/事件/文案/悬停提示，无安全评分、无“防护体检”。
+验证：22 视图浅色扫描渐变 / 投影 / 描边透明圆角条均 0，剩余胶囊全为开关轨道、非白填色全为 suite 主操作按钮；定向探针（1440 浅/深、1120、760、520 共 35 组状态）`docW == vw`、横向溢出 0、安全评分 / 防护体检 0；22 视图 × 浅/深色 44 次巡检异常 0；第四十八轮概览 / AI 布局重跑未回退；9 个 UI 回归测试 42 passed in 9.64s；截图归档 `data/reports/ui_round50_polish/`。
+
+## 2027-01-02（原始磁盘可写内存映射拦截与 Rust 规则热路径优化）
+
+- 原生 `NtCreateSection` 钩子新增原始磁盘/卷可写映射拦截：对已跟踪的原始设备句柄且 `SectionPageProtection` 为可写/写时复制保护时上报 `section` 事件（携带 `file_path`），规则阻断返回访问拒绝；普通匿名/可执行节映射保持原快速路径。
+- 内置规则新增 `section_rawdisk_write`（critical / block）并纳入同步硬阻断前缀，覆盖 `\\.\PhysicalDriveN`、`\Device\Harddisk*`、`*Volume*` 与 `\\.\C:` 盘符原始卷的可写内存映射，绕开 `WriteFile` 写盘钩子的路径同样被阻断。
+- 修复 Python/Rust 原始设备路径识别：支持 `\\.\C:` 盘符卷及 `\\?\` / `\??\` / `GlobalRoot\Device\` 前缀，识别 `HarddiskN\DRn`，同时不再把 `\Device\HarddiskVolumeN\Windows\...` 普通文件命名空间路径误报为原始设备；API 守卫同步新增“原始磁盘设备内存映射写入”检测说明。
+- Rust API 规则热路径优化：`evaluate` 候选规则去重从 `O(n²)` 的 `Vec::contains` 改为 `sort_unstable + dedup`；路径规则归一化去掉中间 `Vec<char>` 分配；新增重叠 API/操作索引去重单测。
+- 原生探针新增 `devmapwrite`：将临时 `Harddisk*` 设备别名映射到 4KB 临时文件并调用 `CreateFileMappingW(PAGE_READWRITE)` 验证映射拦截，不触碰真实磁盘；同步更新内核规则包扩容后的 441 条预算断言。
+验证：原生 Release 重建成功；24 个主动防御相关回归文件 `1077 passed, 3 subtests passed`（含原生 Hook 21 passed）；`cargo test --offline --lib` 146 passed（apiguard 13、apirules 5），Rust Release 构建并部署 `dreamav_core.dll`。
+
+## 2027-01-02（原生 API Hook 原始磁盘/卷直接写入拦截）
+
+- 原生 Hook 新增 `WriteFile` / `NtWriteFile` 同步钩子，对已打开的原始磁盘/卷句柄在写入前复核对象身份并上报 `device_write`（携带写入字节数），阻断时返回访问拒绝；普通文件写入不拦截，句柄复用不误报；同时识别 `\\.\C:` 这类盘符原始卷设备。
+- API 守卫新增 `device_write` 操作族，以及原始磁盘、原始卷（含盘符原始卷的写入打开、可疑读取、直接写入）、卷影副本内置阻断规则，并补充“原始磁盘设备直接写入”等中文告警说明；系统/Program Files 进程不受原始磁盘/卷规则影响；Rust 核心同步归一化、本地操作放行与 `file_tamper_abuse` 描述，重建并部署 `dreamav_core.dll`。
+- 修复主程序内置 API 防御两处遗漏：`device_write` 补入可评估操作集合；硬阻断前缀改为覆盖 `device_rawdisk_write`、`device_rawvolume_drive_write`、`device_volume_write`、`device_harddiskvolume_write`、`device_vss_write` 等规则，monitor 模式下同步命中也可强制阻断。
+- 探针新增 `devicewrite` / `ntdevicewrite`（将临时 `Harddisk*` 设备别名映射到只读临时文件验证 Win32 与 ntdll 直调写入拦截）及 `rawdriveopen`（仅在阻断规则下以 0 访问权限验证 `\\.\C:` 打不开），不触碰真实磁盘。
+验证：原生 Release 重建成功；`pytest tests/test_native_api_hook.py -q` 20 passed；主动防御 11 个相关回归文件 718 passed、3 subtests；Rust `cargo test --offline --lib` 145 passed（apiguard 13 passed），Release 构建并部署成功。
+
+## 2027-01-02（烛龙 DNA 库扩容：钱包窃取、窃密木马、AI/安卓 TV 盒子与后门）
+
+- `tools/import_online_yara_dna.py`：评估 11 个许可兼容的近期 YARA 仓库，新增 DrainerKits（MIT）、BunRunner（MIT）、CrispWorkerRig（CC BY 4.0）、ClickFixWP（MIT）、SilentNet（MIT）、IT5101（MIT）、ThreatFlux（MIT）、BitAutopsy（CC0-1.0）、C3rb（Unlicense）等来源映射；FACFatura 与 PuttyPatrol 经背景过滤后不足 4 片段未入库。钱包窃取套件按规则前缀合并多规则（通用行为/狩猎/关联诈骗规则跳过）；CrispWorkerRig、SilentNet、BunRunner、IT5101 等多组件规则按家族聚合；ClickFixWP 只取 WMIscpu 二阶段投递链，跳过仅含正则/base64 的加载器规则；FACFatura 跳过通用 ScreenConnect 规则以免误报合法远控；ThreatFlux 只取 DDE Token Stealer，跳过依赖标准 Inno Setup 字符串的伪装规则；BitAutopsy 导入前剔除 `$generic_*` 通用 API/注册表键，仅保留 RAT 专有字面量。
+- `data/cobra/dna.json`：从 843 家族 / 160181 片段扩至 **857 家族 / 160409 片段**；新增 14 个种子家族 / 228 片段：`DrainerKits.AngelDrainer`、`DrainerKits.InfernoReloaded`、`DrainerKits.MSDrainer`、`DrainerKits.TronAmlCheck`、`C3rb.RisePro`、`BitAutopsy.PythonNetRAT`、`BunRunner.RunnerStealer`、`CrispWorkerRig.WPBackdoor`、`ClickFixWP.WMIscpu`、`SilentNet.Trojan`、`IT5101.DomainBackup`、`IT5101.NetService`、`IT5101.WsyDev`、`ThreatFlux.DDE`。
+- 许可与来源：`data/cobra/licenses/` 新增 9 份许可全文，`data/cobra/THIRD_PARTY_NOTICES.md` 追加 9 个入库来源的署名、筛选范围与修改说明。
+- `tests/test_import_online_yara_dna.py`：新增第 21 轮来源映射、跳过低质量规则、BitAutopsy `$generic_*` 剔除及来源元数据完整性测试。
+验证：`pytest tests/test_import_online_yara_dna.py -q` 6 passed；`test_cobra_engine.py test_cobra_stream.py` 关联回归 29 passed；`DNADatabase` 成功加载 858 个家族（含内置 EICAR）且新增 14 个家族全部可索引。
+
+## 2027-01-02（界面美化：Aesthetic 11.0 第四十九轮）
+
+- 主动防御所有子页（病毒防御 / 驱动后端 / 网络 · ETW / 规则中心）：待处理事件与事件都为空时，961px 及以上与概览一致并排为两张 584×48px（1120px 为 493×48px）卡片，事件空卡「暂无事件 / 清空事件」右对齐，待处理计数去灰底胶囊改为普通数字；≤960px 仍保持原 flex 单列。
+- 驱动后端 `#backend-hint` 与 `#guard-decoy-root` 去灰底圆角盒（改透明 + 左侧 2px 细线 / 普通文本）；规则中心「新增 / 测试规则」折叠块与 14 个规则分组标题去灰底圆角条，改为品牌蓝文字与 1px 细线分隔清单；AI 配置助手初始引导文字去掉描边圆角框，有真实对话时自动恢复。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 11.0（49.1–49.4，文件 28760 → 28918 行）；未改 `index.html`、`app.js`、后端与版本号，保留全部控件 ID/事件/文案/悬停提示，无安全评分、无“防护体检”。
+验证：22 视图 × 浅/深色 44 次全量巡检异常 0、无横向溢出 / 安全评分 / 防护体检；定向探针（1440 浅/深、1120、760、520 共 42 组状态）全部通过，概览与 AI 顶部重跑第四十八轮验证未回退；规则编辑块展开态与 520px 展开无溢出；9 个 UI 回归测试 42 passed in 8.70s；截图归档 `data/reports/ui_round49_polish/`。
+
+## 2027-01-02（界面美化：Aesthetic 10.9 第四十八轮）
+
+- 主动防御概览：待处理事件与事件都为空时，在 961px 及以上并排为两张 584×48px 卡片（左卡标题 / 计数、右卡筛选 / 暂无事件 / 清空事件左右对齐），不再纵向堆叠两条细长空栏；任一卡片有内容或窄窗（≤960px）时自动回到原单列布局，“更多状态与访问保护”展开态与其余标签不受影响。
+- AI 配置助手：≥1120px 把两个开关与温度 / 最大输出 / 超时收进同一行 5 栏（1440 列宽 352/352/126/126/126px），AI 卡片高度 992 → 954px；≤560px 连接状态与可配置范围改为标签在上、内容在下，值区 290 → 368px。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 10.9（48.1–48.5，文件 28641 → 28760 行）；未改 `index.html`、`app.js`、后端与版本号，保留全部控件 ID/事件/文案/悬停提示，无安全评分、无“防护体检”。
+验证：22 视图 × 760/520px 44 张窄窗巡检无横向溢出；22 视图 × 浅/深色 44 次全量巡检异常 0、无安全评分 / 防护体检文本；定向探针（1440 浅/深、1120、760、520）与展开态 / 标签切换 / 有内容回退全部通过；9 个 UI 回归测试 42 passed in 7.46s；截图归档 `data/reports/ui_round48_polish/`。
+
+## 2027-01-02（界面美化：Aesthetic 10.8 第四十七轮）
+
+- 信任区与隔离区：五张独立统计卡合并为一条 1px 细线分段带；信任清单改连续细线白卡（行高 53px、哈希标题等宽、隐藏重复“仅哈希”副行、加载更多去灰底）；隔离清单同款连续行与空态圆角统一；窄窗统计带 3 / 2 列补满、信任筛选条分组与行内不换行。
+- 文件指纹校验页版心 1040px → 1180px 与其他页面统一；复核命令面板、日志存储弹窗、添加信任弹窗与首次向导前两步无破版。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 10.8（47.1–47.7，文件 28315 → 28641 行）；未改 `index.html`、`app.js`、后端与版本号，保留全部控件 ID/事件/文案/悬停提示，无安全评分、无“防护体检”。
+验证：22 视图 × 浅/深色共 44 张巡检 grayBoxes/grads/shadows 全 0、无横向溢出；12 张定向探针（1440 浅/深、760/520）灰底 0、`hasScoreText=False`；9 个 UI 回归测试 42 passed in 7.29s；截图归档 `data/reports/ui_round47_polish/`。
+
+## 2027-01-01（脚本意图引擎扩面与 scan 包清理）
+
+- `dreamav/scan/script_intent.py`：路径归一化（环境变量/长路径/通配符）与关键系统目录、安全目录、事件日志、注册表蜂群及敏感持久化键判定；新增删除类证据统一记账。批处理补齐 `net`、`for /f` 递归、`wmic process/service`、`taskkill /fi`、防火墙关闭、事件日志清除、BitLocker、`fsutil`、计划任务安全项删除与载荷解析、`certutil/curl/msiexec` 下载、`icacls/takeown` 关键路径 ACL/所有权篡改；PowerShell 重写 here-string、分号多语句、静态字符串/字符/拼接/Base64 变量求值、IEX 与 `[ScriptBlock]::Create` 载荷还原、隐藏窗口、下载执行组合、卷影/事件日志/Defender/防火墙/BitLocker/LSASS 行为；VBS/JS 支持 `Chr`/`fromCharCode`/拼接、续行、Shell 对象变量追踪、FSO 关键目录删除、`Execute/ExecuteGlobal/eval` 还原，HTA/WSF 仅分析 `<script>` 区域。
+- 误报治理：裸 PowerShell 变量输出不再当命令执行；普通下载、查询类 `Get-MpPreference`/`schtasks`/`reg query`、JS 自定义 `run()`、WMI `ExecQuery`、普通 HTA、`certutil -hashfile`、普通应用目录 `icacls` 均保持 clean。`D:\CMD.bat.infected` 维持 malicious 0.8245 / `KillWin,Ransom`。
+- `scripts.py` / `scripts_fallback.py` 修正类型导入与导出清理；scan 包 21 个模块清理未用导入/变量和 f-string 占位，不改变功能。
+验证：`pytest tests/test_script_intent.py -q` 119 passed；关联脚本回归 243 passed；清理模块回归 114 passed；`compileall -q dreamav/scan` 与 109 个模块导入通过。
+
+## 2027-01-01（数据完整性、审计日志与动态网络边界全面加固）
+
+- 隔离区（`dreamav/scan/quarantine.py`）：增加可重入锁串行化写入/还原/删除/校验/PQ 迁移；还原失败时清理本次创建的半截目标文件；显式拒绝 v2 元数据缺少 `envelope`、AAD header SHA256 不匹配及未知版本条目，避免静默按旧 XOR 路径误读。
+- 安全日志（`dreamav/report/security_log.py`）：对主体、动作、结果、详情与进程路径做单行净化，阻断文件名/证据内换行伪造日志条目；启动加载同时参考 `.1` 轮转备份的最大序号，轮转后重启不再从 `【1】` 重排。
+- 信任库（`dreamav/trust/store.py`）：损坏的 `trust.json` 会保留现场并记录 `load_error`，不再自动导入旧白名单后覆盖；路径统一经 NUL/长度校验；`add_file` 以 stat-哈希-stat 双比对检测哈希期间文件被替换；备注/来源长度限制，异常大小不再抛未捕获异常。
+- 证据包（`dreamav/gui_web/trace.py`）：ZIP 先写同目录临时文件再原子替换，失败清理临时文件，避免留下损坏包；新增 `manifest.sha256` 校验清单并在返回值给出 `manifest_sha256`。
+- 内核网址拦截同步（`dreamav/network/wfp_url_guard.py`）：修复临时域名列表下发后，下一次完整网址库同步被“库未变化/数量一致”错误跳过的问题；后台循环先清唤醒标记再同步，避免同步期间通知丢失。
+- WFP 局域网动态边界（`dreamav/network/wfp_policy.py`）：`_subnets_from_interfaces` 同时支持 IPv4 与 IPv6 网段并过滤回环/未指定/组播/IPv4 映射；Windows psutil IPv6 缺少 netmask 时按当前 IPv6 地址集合缓存查询 PowerShell 前缀结果，使“仅局域网”在 IPv6 下也跟随已连接接口网段。
+- 新增回归 `tests/test_data_integrity_hardening.py`（11 项）。
+验证：`pytest` 新增测试与隔离区/信任库/安全日志/报告/威胁溯源/WFP 网址与网络边界测试 81 passed；追加信任/日志中心/安全报告/签名回归 56 passed；本机 `system_local_subnets()` 实测同时返回 IPv4 与 `fe80::/64`、`2409:...::/64` 等 IPv6 局域网网段。
+
+## 2027-01-01（界面美化：Aesthetic 10.7 第四十六轮）
+
+- 工具箱常用区合并为细线五栏、两个分组改细线手风琴；关于页路径/诊断/键值改透明分栏；设置快捷键行透明细线；高级防护改全宽下划线页签与透明开关；时间线改连续细线列表，展开态与窄窗动作顺序收口；文件保护、指纹、网络、日志、启动项、信任区、烛龙与 AI 设置残留灰底/轻阴影清零。
+- `dreamav/gui_web/webui/beauty.css` 末尾追加 Aesthetic 10.7（46.1–46.9，文件 28315 行）；未改 `index.html`、`app.js`、后端与版本号，保留全部控件 ID/事件/文案/悬停提示，无安全评分、无“防护体检”。
+验证：22 个 1440 浅色视图巡检 grayBoxes/grads/shadows 全 0；25 张探针（1440 浅/深、760/520 窄窗）全 0 且无横向溢出；9 个 UI 回归测试 42 passed in 14.69s；截图归档 `data/reports/ui_round46_polish/`。
+
+## 2027-01-01（脚本破坏行为意图图谱与 `CMD.bat.infected` 漏检修复）
+
+- 新增自研脚本破坏行为分析引擎 `dreamav/scan/script_intent.py`（Script Intent Graph）：内容优先解码并解析 BAT/CMD/PowerShell/VBS/JS 语法，区分真实执行与 echo/rem/注释/查询，支持 `^` 转义、`set` 静态变量、`%v:~a,b%` 子串、变量展开 `&` 命令、PowerShell `-EncodedCommand`/`FromBase64String`（含 gzip/deflate）解码和 VBS `Run/Exec`/`wmic process call create`/`cmd /c` 递归；按引导破坏、卷影/备份销毁、注册表关键蜂群删除、系统目录/磁盘清空、安全软件解除、账户后门与下载执行链进行证据组合，单个严重原语判可疑，两类及以上独立严重原语或达到组合分判恶意。
+- 修复 `D:\CMD.bat.infected` 漏检：识别 `bcdedit /delete {current} /f`、`reg delete "HKLM\SYSTEM" /f`、`vssadmin delete shadows /all /quiet`，完整扫描由 clean 0.0 改为 malicious，检测名 `Motif:Ransom.Generic`，意图证据分 0.8245。
+- 意图层对称叠加到 `scripts.analyze` 的 Rust 字节直通、Rust 文本与 Python 回退路径（`scripts.py` / `scripts_fallback.py`），保留 `ScriptResult` 0.74 封顶与双后端同信号同分；引擎 `engine.py` 在意图判定 malicious 时抬为恶意并把 families 纳入威胁分类，检测名归 `Motif`。
+- 自研 CLI：`python -m dreamav.scan.script_intent <file|dir> [-v] [--json]`，支持目录递归、人类可读与 JSON 输出。
+验证：真实样本 `D:\CMD.bat.infected` 独立引擎 malicious 0.8245，DreamAV 引擎 malicious 0.9 / `Motif:Ransom.Generic`；新增回归 `pytest tests/test_script_intent.py -q` 77 passed（恶意语料 34/34 检出、良性语料 33/33 无误报，含 `CMD.bat.infected` 与编码/去混淆/引擎集成用例）；关联回归 241 passed。
+
+## 2027-01-01（检测命名归因与扫描误报修复）
+
+- 修复扫描结果全部署名 `Neuron:*`：融合模型在附加证据前的原始判定单独记录为 `model_verdict`，只有 tree/CNN/vision 自身给出可疑或恶意（或 PE 结构模型有效）才归 `Neuron`；YARA、结构启发式、kNN、脚本/宏/格式链归 `Motif`，烛龙仅在自有 DNA/HVM/overlay/感染修复等原生核心驱动时归 `Zhulong`，其余回退 `Genome`。
+- 烛龙（`dreamav/cobra/dispatcher.py`）新增 `native_verdict` / `native_score` 独立记账：复用主扫描器已计算的宏、脚本、格式结论时不再视为烛龙独立告警，只有对应核心独立运行及自有 DNA、感染修复等证据才计入原生判定。
+- 降低误报：仅含 `Root Entry` 的空 CFB/OLE 占位容器（`~DF*.TMP`）不再报 `ole_gibberish_streams`；可信签名或 Windows catalog 签名的系统目录组件不再因模型分与单条结构启发式被抬为可疑；有效签名链的内核驱动（含本机测试签名驱动）在无确定性恶意证据且 tree<0.95、cnn<0.8 时按安全处理；Bun/ripgrep 运行时（`ripgrep.pdb` + `.buildid` 节）的结构启发式不再抬到可疑。
+验证：用空 whitelist 重扫 `gui_scan_20270101_224727_734.jsonl` 中原 80 个非 clean 项，77 clean / 3 suspicious；剩余 `666.dmp` 与含恶意命令/EICAR 的 `CHANGELOG_before_reformat.md`、`yara_cache_test.bin` 属真实可疑证据。`pytest tests/test_cobra_engine.py tests/test_static_intel.py tests/test_nonpe_formats.py tests/test_realtime_scan.py -q` → 58 passed。
+
 ## 2027-01-01（烛龙 DNA 家族库 第 20 轮）
 
 - 烛龙 DNA 库新增 christian-michoal/yara-rules、kirkderp/yara、z0mb13w4r/yara-rules、eSentire/yara-rules、cgsec-labs/nemesiis-kuaigominer-2026、meese-enterprises/yara-rules、struttonpigeon/cobaltstrike-yara、Wortexz/ClickFix-NodeRAT、boredchilada/cyfar-detections、RustyNoob-619/YARA 十个许可兼容来源（MIT / CC0-1.0 / MIT / MIT / DRL 1.1 / BSD-3-Clause / MIT / DRL 1.1 / Apache-2.0 / CC0-1.0），新增 56 个种子家族、450 个片段。
 - 导入器为上述来源新增规则元数据、目录/规则名适配与按家族聚合逻辑，仅收具名恶意家族规则，跳过通用工具、Webshell/漏洞利用与行为模板，并继续经过严格字面量过滤与背景过滤；导入器单测新增第 20 轮映射覆盖。
 - DNA 库达到 68 个许可来源、843 个家族 / 160,181 个片段（767 个种子家族 / 8,775 个种子片段）；运行时含 EICAR 共 844 个家族 / 160,187 个片段，同步更新第三方声明与 65 份许可文本。
 验证：50,000 条白样本 DNA 扫描 0 命中（80.24s，6 进程）；导入器回归 5 passed；DNA/Cobra 回归 37 passed, 1 skipped；运行时 DNADatabase 统计 844 家族 / 160,187 片段。
+
+## 2027-01-01（构建：0.0.0.108 最新完整发布包）
+
+- 使用当前源树与最新打包脚本重新构建并发布 `dist\DreamAV` 与 `dist\DreamAV-0.0.0.108-win64.zip`（171,568,311 字节，约 163.6 MB，1818 个条目）；发布包含 Aesthetic 10.6 第四十五轮主界面重做与主动防御概览移除“防护体检”，并包含最新 `desktop.html.gz` 内嵌 WebUI、Rust 核心三件套（`dreamav_core.dll` / `dreamav-realtime.exe` / `dreamav-core-cli.exe`）与已签名驱动包。
+- 本次构建前重新构建并签名 DreamAVKernel 0.20.1 与 DreamAVApiGuard 驱动包；DreamAVWfp / DreamAVFilter / DreamAVArp 随现有已签名包打包。旧 `dist` 内容与旧构建输出已清理，保留其他任务目录。
+验证：`DreamAV.exe --version` 输出 `DreamAV 0.0.0.108`；zip `testzip()` 无损坏条目（1818 条）；包内 `beauty.css` / `index.html` / `app.js` 与源树 SHA-256 一致；`desktop.html.gz` 解压 3,583,360 字符，含 Aesthetic 10.6 且不存在 `id="guard-health-card"`；Rust 三件套与 `target\release` 哈希一致；驱动包哈希与 `bin\x64\Release` 一致。
 
 ## 2027-01-01（许可协议修正：统一 DreamAV 私有许可）
 
@@ -263,6 +381,29 @@
 - 30,000 条白样本误报抽检：为 Python 扩展和 Go 工具链加入路径/结构限定的豁免，签名加壳判定封顶为可疑，硬误报由 19 条降至 4 条。
 - 新增 PowerShell 配置文件恶意指标、日志策略与执行策略只读巡检。
 验证：tests/test_detection_quality_087.py 等联合回归 17 passed / 2 skipped。
+
+## 2027-01-01（界面：Aesthetic 10.6 第四十五轮——主界面重做 / 移除防护体检）
+
+- 默认安全扫描首页重做为连续扫描工作台：概览改透明 3 栏基线 + 底部细线（1240×79px）；模式 / 目标 / 位置 / 方案合并为白色细线工作台（1240×63 / 62 / 69 / 44px，底部 14px 圆角）；3 个扫描模式去图标色块，改透明标签 + 2px 品牌蓝底线，`推荐` 改纯蓝文字；目标条和路径行去胶囊边框（8 个路径仅保留 12px 线图标 + 10.7px 文字）；“引擎/深度”按钮与激活态透明无灰底；扫描强度去灰底分段控件改下划线式；扫描结果空态收紧为 110px 高；`.scan / .results / .page-foot / .overview` 统一 1240px 居中；760 / 520px 概览保持 3 列紧凑、标题左对齐且无横向溢出。
+- 主动防御概览移除“防护体检”卡片（删除 `index.html` 的 `#guard-health-card`，`GUARD_SECTIONS.overview` 不再包含它）；页签改 40px 透明下划线式，8 个防护组件与“显示高级选项”去边框灰底改透明细线列表；保留 `#defense-posture-card` 与其他既有控件、ID、事件、文案与悬停提示，不引入安全评分。
+- 变更文件：`dreamav/gui_web/webui/beauty.css`（追加 805 行，共 27549 行）、`index.html`（删 16 行）、`app.js`；`packaging/build.ps1` 版本正则兼容四段版本号（0.0.0.108）；不改后端与版本号。
+验证：9 个 UI 回归测试文件 42 passed in 15.26s；8 个探针画面全部 grayBoxes 0 / grads 0 / shadows 0，首页 1440 浅 / 深色与 760 / 520px 均无横向溢出，主动防御 hasHealthCard = False / hasHealthText = False；界面说明见 `docs/UI_AESTHETIC_106.md`。
+
+## 2027-01-01（界面：Aesthetic 10.5 第四十四轮——计划与历史 / 报告）
+
+- 工作区顶部页签 `.ws-tabs` 去灰底胶囊改下划线式（44px 高、透明底、底部 1px 细线，激活项品牌蓝 + 2px 下划线）；日志中心、计划与历史、报告与设置工作区共用生效。
+- 计划与历史：4 张统计卡合并为 1180×69px 单条分段条（4 等分、竖线、20px 数字）；6 张卡片统一 14px 圆角 / 16×18px 内边距；标题状态徽标与计划 / 排除计数去胶囊；可移动盘 / 加固巡检 / 我的计划 / 扫描排除空态与更多只读巡检全部去灰底改透明细线；表单输入统一 32px / 8px 圆角。最近扫描 30 条由独立灰底圆角卡改为 2 栏透明细线行（每行 59px，操作按钮 26px，保留内部滚动 452×2273px）；灰底圆角块 38→0。
+- 报告：5 张卡片统一 14px 圆角（1180×146 / 109 / 299 / 167 / 132px）；计数 / 未启用状态去灰胶囊改纯文字与语义点；3 个导出按钮统一 32px / 8px 圆角（禁用主按钮白底细边灰字）；路径框 32px；定时报告频率 / 时间统一 168×32px、8px 圆角，保存 / 立即生成 30px；备份输入 32px、导出 / 刷新 30px、审计刷新 28px；3 处空态改透明 39px；灰底圆角块 8→0，整页 scrollHeight 1144→1001px。
+- 760 / 520px 窄窗全部无横向溢出（760/760、520/520）；全部控件、ID、事件、文案与悬停提示保留，不引入安全评分；仅追加 `dreamav/gui_web/webui/beauty.css`（1705 行），不改 JS / HTML / 后端 / 版本号 / `dist/`。
+验证：9 个 UI 回归测试文件 42 passed in 17.47s；12 个计划 / 报告探针画面全部 grayBoxes 0 / grads 0 / shadows 0；界面说明见 `docs/UI_AESTHETIC_105.md`。
+
+## 2027-01-01（界面：Aesthetic 10.4 第四十三轮——威胁溯源 / 安全体验中心 / SandboxCatch）
+
+- 威胁溯源：概览改为 1180×97px 细线容器 + 3 格统计框；趋势与 ATT&CK 热点去独立灰底；筛选工具栏去外盒统一 32px 控件；100 条案件由 343 个灰底圆角块改为单容器 2 列细线表（每行 589×80px，保留内部滚动）；详情外层去投影，头部状态 / IOC 类型去胶囊，时间线步骤、攻击链视口与节点详情改白底细线，520px 下统计条不再推出屏外。
+- 安全体验中心：页签改下划线式；21 张效率卡片与 5 张隐私卡片统一 14px 细线卡片（1180px 宽，padding 16/18px）；场景 pill、工具栏按钮、`.enh-chip`、muted 行复选、空态虚线盒全部去灰底；通知列表保留独立滚动（354×1617px）并改透明细线行。
+- SandboxCatch：6 张卡片统一 14px 细线（padding 15/18/16px）；状态 chip 改 5px 圆点纯文字；操作勾选行去灰底改透明上下细线；输入框统一 32px / 8px 圆角，时长锁定 72×32px，样本路径 779px 弹性铺满，开始 / 停止 30px 白底细边；运行错误改透明说明行。
+- 全部控件、ID、事件与文案保留；仅追加 `dreamav/gui_web/webui/beauty.css`，不改 JS/HTML/后端/版本号/`dist/`。
+验证：9 个 UI 回归测试文件 42 passed in 15.15s；19 个探针画面全部 grayBoxes 0 / grads 0 / shadows 0；界面说明见 `docs/UI_AESTHETIC_104.md`。
 
 ## 2027-01-01（界面：Aesthetic 10.3 第四十二轮——启动项管理 / 引擎详情 / 烛龙引擎）
 

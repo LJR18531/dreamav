@@ -1,19 +1,24 @@
 """把「引导区 / 系统进程 / 启动项 / 服务与驱动 / 系统组件 / 系统关键位置」
-解析成可扫描的路径。
+解析成可扫描的路径，并与只读的语义巡检配合。
 
-界面里的复选框只是“范围选择”，真正扫描仍走统一的文件扫描管线：这里把每个范围
-展开成文件/目录列表，交给 ``WebApi.start_scan``。边界必须说清楚：
+界面里的复选框是“范围选择”：解析出的文件/目录交给统一文件扫描管线；同时
+``WebApi.start_scan`` / CLI ``--category`` 会对相应项目运行 ``live_scan`` 的
+只读语义巡检。边界说明：
 
-* **系统进程**展开成进程映像（exe）+ 已加载模块（DLL）的文件路径，
-  **不读取进程内存**——内存扫描尚未实现；
-* **引导区**没有经过验证的 bootkit 判定逻辑，明确标记为不可用，不拿 512 字节
-  乱猜一个判决；
-* 启动项尽量覆盖 Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、
-  IFEO Debugger、AeDebug 崩溃调试器与 BootExecute，但 VMI/浏览器扩展等持久化点没有覆盖；
-* 服务/驱动只扫 ImagePath 与 ServiceDll 指向的映像，不判断注册表配置语义。
+* **系统进程**：展开进程映像（exe）+ 已加载模块（DLL）做文件扫描，并执行只读
+  运行态巡检（命令行强特征、系统进程名伪装、私有可执行内存高置信 MZ/PE 线索）；
+  不做完整内存取证、不识别无 PE 头纯 shellcode、不结束进程；
+* **引导区**：由 BootGuard 只读扫描器直接分析 MBR/GPT/VBR 与 BIOS/UEFI 启动链，
+  不展开为文件路径（物理磁盘读取需要管理员权限）；
+* **启动项**：覆盖 Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、
+  IFEO Debugger、AeDebug、BootExecute、BHO、AppCertDlls、Winlogon Notify 与
+  Chrome/Edge/Brave 扩展目录；语义巡检另覆盖计划任务/启动劫持/注入配置/WMI/BITS；
+* **服务/驱动**：扫描 ImagePath 与 ServiceDll 指向的映像，并执行服务/驱动注册表
+  配置只读语义巡检。
 
 所有解析都是只读的（注册表读取、psutil 枚举、计划任务 XML 解析），不修改系统。
-结果按范围缓存 45 秒，避免界面反复勾选时重复枚举几百个进程。
+路径解析结果按范围缓存 45 秒，避免界面反复勾选时重复枚举几百个进程；语义巡检
+每次扫描实时执行。
 """
 
 from __future__ import annotations
@@ -40,14 +45,15 @@ CATEGORIES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "processes", "label": "系统进程",
-        "desc": "进程映像 + 已加载模块（磁盘文件，不是内存转储）", "available": True,
+        "desc": "进程映像、已加载模块与运行态/内存巡检（只读）", "available": True,
     },
     {
         "id": "autostart", "label": "启动项",
-        "desc": "Run、启动文件夹、计划任务、Winlogon 等", "available": True,
+        "desc": "Run、启动文件夹、计划任务、Winlogon 等（含语义巡检）", "available": True,
     },
     {
-        "id": "services", "label": "服务与驱动", "desc": "ImagePath / ServiceDll 映像",
+        "id": "services", "label": "服务与驱动",
+        "desc": "ImagePath / ServiceDll 映像与服务/驱动配置巡检",
         "available": True,
     },
     {
@@ -732,7 +738,8 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
 
     if category_id == "processes":
         raw = _process_image_paths() + _process_module_paths()
-        note = ("进程映像与已加载模块（DLL）；不读取进程内存（内存扫描未实现）；"
+        note = ("进程映像与已加载模块（DLL）磁盘扫描；运行时命令行异常、系统进程名伪装与"
+                "私有可执行内存高置信注入线索由只读进程巡检补充；"
                 "用户目录/无公司信息的模块优先")
     elif category_id == "autostart":
         raw = (_run_registry_paths() + _startup_folder_paths() + _scheduled_task_paths()
@@ -742,10 +749,10 @@ def _resolve_uncached(category_id: str) -> dict[str, Any]:
                + _browser_extension_paths())
         note = ("Run/RunOnce、启动文件夹、计划任务、Winlogon、AppInit_DLLs、IFEO Debugger、"
                 "AeDebug、BootExecute、BHO、AppCertDlls、Winlogon Notify、"
-                "Chrome/Edge/Brave 扩展目录；VMI 未覆盖")
+                "Chrome/Edge/Brave 扩展目录；另含启动项/计划任务/启动劫持/注入配置/WMI/BITS 语义巡检")
     elif category_id == "services":
         raw = _service_paths_from_registry() or _service_paths_from_psutil()
-        note = "服务/驱动的 ImagePath 与 Parameters\\ServiceDll；不判断注册表配置语义"
+        note = "服务/驱动的 ImagePath 与 Parameters\\ServiceDll；另含服务与驱动注册表配置语义巡检"
     elif category_id == "components":
         raw = _system_dirs()
         note = "System32 / SysWOW64（不含 WinSxS，避免几十万硬链接）"

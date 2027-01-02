@@ -1,4 +1,4 @@
-"""扫描排除项：用户明确指定不扫描的目录/文件。
+"""路径豁免（原「扫描排除」，现并入信任区）：用户明确指定不扫描的目录/文件。
 
 只影响 GUI/计划扫描的文件枚举；不改变 R3 实时监控、不改变引擎本身的判定。
 排除项按绝对路径前缀匹配；目录项包含其全部子项。禁止把磁盘根目录/系统关键目录
@@ -85,13 +85,13 @@ def _forbidden(path: str) -> str:
     norm = _norm(path)
     drive, tail = os.path.splitdrive(norm)
     if not tail or tail == "\\":
-        return "不能排除整个磁盘根目录"
+        return "不能把整个磁盘根目录加入目录信任"
     system = _norm(os.environ.get("SystemRoot") or r"C:\Windows")
     if norm == system or system.startswith(norm + "\\"):
-        return "不能排除 Windows 系统目录或其上级"
+        return "不能把 Windows 系统目录或其上级目录加入信任"
     for critical in _critical_dirs():
         if norm == critical or norm.startswith(critical + "\\"):
-            return "不能排除 Windows 系统关键目录（System32/SysWOW64/WinSxS 等）"
+            return "不能把 Windows 系统关键目录（System32/SysWOW64/WinSxS 等）加入信任"
     return ""
 
 
@@ -127,9 +127,9 @@ def add(path: str, *, kind: str = "auto",
     items = _read(target)
     key = _norm(resolved)
     if any(_norm(row.get("path") or "") == key for row in items):
-        raise ValueError("该路径已在排除列表中")
+        raise ValueError("该路径已在信任列表中")
     if len(items) >= _MAX:
-        raise ValueError(f"最多 {_MAX} 个排除项")
+        raise ValueError(f"最多 {_MAX} 个路径豁免项")
     items.append(item)
     _write(target, items)
     return item
@@ -217,5 +217,5 @@ def status(file_path: Path | str | None = None) -> dict[str, Any]:
         "ok": True,
         "items": items,
         "count": len(items),
-        "note": "排除项只影响 GUI/计划扫描的文件枚举；R3 主动防御不因排除项关闭。",
+        "note": "路径豁免只影响手动/定时扫描的文件枚举；R3 主动防御不受影响。",
     }

@@ -13,9 +13,21 @@ def test_etw_provider_and_capability_matrix_are_honest() -> None:
     assert caps["etw_file"] is True
     # 官方 ETW-TI 授权仍不可得；实验性 sidecar 路径单独标记。
     assert caps["etw_ti"] is False
-    assert isinstance(caps["etw_ti_experimental"], bool)
+    assert caps["etw_ti_experimental"] is False
     assert "testsigning" in caps["reason"]
     assert "PPL-like" in caps["reason"]
+
+
+def test_retired_trace_rejected_without_starting_logman(monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("no host calls")
+
+    monkeypatch.setattr(etw, "_is_admin", forbidden)
+    monkeypatch.setattr(etw, "_run", forbidden)
+    session = etw.TraceSession()
+    for result in (session.start(), session.start("ETW-TI")):
+        assert not result["ok"] and "已停用" in result["error"]
+    assert not session.status()["running"]
 
 
 def test_parse_events_includes_event_data(tmp_path: Path) -> None:

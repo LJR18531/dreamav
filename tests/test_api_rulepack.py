@@ -144,8 +144,14 @@ def test_evaluate_rejects_non_api_call_context():
           "file_target": r"C:\Users\Public\ntoskrnl.bak"},
          "dreamav.api.impact.move_boot_kernel_ntoskrnl"),
         ("DeviceIoControl",
-         {"file_path": r"\\.\PhysicalDrive0", "ioctl_code": 0x00070004},
-         "dreamav.api.impact.ioctl_disk_write_data_untrusted"),
+         {"file_path": r"\\.\PhysicalDrive0", "ioctl_code": 0x0007C100},
+         "dreamav.api.impact.ioctl_delete_drive_layout_untrusted"),
+        ("NtFsControlFile",
+         {"image": TOOLS_APP, "operation": "device_control", "ioctl_code": 0x00090018},
+         "dreamav.api.impact.ioctl_lock_volume_untrusted"),
+        ("NtFsControlFile",
+         {"image": TOOLS_APP, "operation": "device_control", "ioctl_code": 0x00090020},
+         "dreamav.api.impact.ioctl_dismount_volume_untrusted"),
         ("LdrLoadDll",
          {"image": TOOLS_APP, "module": r"C:\Users\Public\evil.dll"},
          "dreamav.api.persistence.module_load_suspicious_public"),
@@ -227,6 +233,69 @@ def test_rulepack_matches_disk_write_and_write_access_cases():
     assert "dreamav.api.execution.cmd_powershell_iex" in script_dl
 
 
+def test_rulepack_matches_raw_device_write_data_events():
+    disk_write = _matched(_ctx("WriteFile", operation="device_write",
+                               file_path=r"\\.\PhysicalDrive0", size=65536))
+    assert "dreamav.api.impact.device_rawdisk_write_data" in disk_write
+
+    volume_write = _matched(_ctx("NtWriteFile", operation="device_write",
+                                 file_path=r"\\.\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+                                 size=4096))
+    assert "dreamav.api.impact.device_volume_write_data" in volume_write
+
+    vss_write = _matched(_ctx("WriteFile", operation="device_write",
+                              file_path=r"\\.\HarddiskVolumeShadowCopy1", size=4096))
+    assert "dreamav.api.impact.device_vss_write_data" in vss_write
+
+    drive_write = _matched(_ctx("WriteFile", operation="device_write",
+                                file_path=r"\\.\C:", size=512))
+    assert "dreamav.api.impact.device_rawvolume_drive_write_data" in drive_write
+    drive_open = _matched(_ctx("CreateFileW", operation="device_open",
+                               file_path=r"\\.\C:", desired_access=0xC0000002))
+    assert "dreamav.api.impact.device_rawvolume_drive_write" in drive_open
+    drive_read = _matched(_ctx("CreateFileW", operation="device_open",
+                               file_path=r"\\.\C:", desired_access=0x80000000))
+    assert "dreamav.api.discovery.device_rawvolume_drive_read_suspicious" in drive_read
+    assert "dreamav.api.impact.device_rawvolume_drive_write" not in drive_read
+
+    trusted = _matched(_ctx("WriteFile", image=PROGRAM_FILES_APP,
+                            operation="device_write",
+                            file_path=r"\\.\PhysicalDrive0", size=512))
+    assert "dreamav.api.impact.device_rawdisk_write_data" not in trusted
+    trusted_drive = _matched(_ctx("WriteFile", image=PROGRAM_FILES_APP,
+                                  operation="device_write",
+                                  file_path=r"\\.\C:", size=512))
+    assert "dreamav.api.impact.device_rawvolume_drive_write_data" not in trusted_drive
+
+    section_drive = _matched(_ctx("NtCreateSection", operation="section",
+                                  file_path=r"\\.\C:", protection=4))
+    assert "dreamav.api.impact.section_rawdisk_write" in section_drive
+    section_disk = _matched(_ctx("NtCreateSection", operation="section",
+                                 file_path=r"\\.\PhysicalDrive0", protection=4))
+    assert "dreamav.api.impact.section_rawdisk_write" in section_disk
+    section_ex_disk = _matched(_ctx("NtCreateSectionEx", operation="section",
+                                    file_path=r"\\.\PhysicalDrive0", protection=4))
+    assert "dreamav.api.impact.section_rawdisk_write" in section_ex_disk
+    section_readonly = _matched(_ctx("NtCreateSection", operation="section",
+                                     file_path=r"\\.\C:", protection=2))
+    assert "dreamav.api.impact.section_rawdisk_write" not in section_readonly
+    section_trusted = _matched(_ctx("NtCreateSection", image=PROGRAM_FILES_APP,
+                                    operation="section", file_path=r"\\.\C:",
+                                    protection=4))
+    assert "dreamav.api.impact.section_rawdisk_write" not in section_trusted
+
+    nt_disk_open = _matched(_ctx("CreateFileW", operation="device_open",
+                                 file_path=r"\\.\Harddisk0\DR0",
+                                 desired_access=0xC0000002))
+    assert "dreamav.api.impact.device_rawdisk_write" in nt_disk_open
+    nt_part_write = _matched(_ctx("WriteFile", operation="device_write",
+                                  file_path=r"\\?\Harddisk0\Partition1", size=512))
+    assert "dreamav.api.impact.device_rawdisk_write_data" in nt_part_write
+    gather_write = _matched(_ctx("NtWriteFileGather", operation="device_write",
+                                 file_path=r"\\.\PhysicalDrive0", size=4096))
+    assert "dreamav.api.impact.device_rawdisk_write_data" in gather_write
+
+
 def test_rulepack_catches_lolbin_command_lines():
     assert "dreamav.api.execution.cmd_certutil_download" in _matched(_ctx(
         "CreateProcessW",
@@ -270,7 +339,7 @@ def test_rulepack_catches_lolbin_command_lines():
         ("DeleteFileW", {"image": APPDATA_APP,
                          "file_path": r"C:\Users\Alice\AppData\Local\Temp\cache.tmp"}),
         ("DeviceIoControl", {"image": PROGRAM_FILES_APP,
-                             "file_path": r"\\.\PhysicalDrive0", "ioctl_code": 0x00070004}),
+                             "file_path": r"\\.\PhysicalDrive0", "ioctl_code": 0x0007C100}),
         ("CreateProcessW", {"image": APPDATA_APP,
                             "command_line": "powershell.exe -NoProfile -File .\\build.ps1"}),
     ],
@@ -1489,8 +1558,8 @@ CHROME_PROC = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 
 def test_rulepack_fifth_wave_metadata():
-    assert rp.API_RULEPACK_VERSION == "1.4.0"
-    assert len(rp.BUILTIN_API_RULES) >= 761
+    assert rp.API_RULEPACK_VERSION == "1.8.0"
+    assert len(rp.BUILTIN_API_RULES) >= 763
     summary = rp.rulepack_summary()
     assert summary["enforcements"]["block"] >= 520
     assert summary["enforcements"]["alert"] >= 241
@@ -1892,3 +1961,111 @@ def test_rulepack_fifth_wave_normal_system_calls_stay_clean():
              registry_path=r"HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters"
                            r"\Protocol_Catalog9\Catalog_Entries\000000000001",
              value_name="PackedCatalogItem", value_data="VendorLSP"))
+
+
+def test_dll_search_path_rulepack_hits_and_benign_controls():
+    risky = "dreamav.api.persistence.dll_search_path_risky_dir"
+    relative = "dreamav.api.persistence.dll_search_path_relative"
+    assert risky in _matched(_ctx(
+        "SetDllDirectoryW", image=PUBLIC, pid=1000, target_pid=1000,
+        module=r"C:\Users\Public\plugins"))
+    assert risky in _matched(_ctx(
+        "AddDllDirectory", image=PUBLIC, pid=1000, target_pid=1000,
+        module=r"\\fileserver\share\plugins"))
+    assert relative in _matched(_ctx(
+        "SetDllDirectoryA", image=PROGRAM_FILES_APP, pid=1000, target_pid=1000,
+        module=r"..\plugins"))
+    assert relative in _matched(_ctx(
+        "AddDllDirectory", image=PROGRAM_FILES_APP, pid=1000, target_pid=1000,
+        module=r"C:plugins"))
+    for module_path in (r"C:\Windows\System32\plugins", r"C:\Program Files\App\plugins",
+                        ""):
+        matched = _matched(_ctx(
+            "SetDllDirectoryW", image=PROGRAM_FILES_APP, pid=1000, target_pid=1000,
+            module=module_path))
+        assert risky not in matched
+        assert relative not in matched
+
+
+def test_knowndlls_delete_and_section_process_rulepack_hits_and_controls():
+    known_delete = "dreamav.api.persistence.reg_knowndlls_delete_suspicious"
+    section_process = "dreamav.api.memory_injection.process_create_section_handle_suspicious"
+    known_key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs"
+    assert known_delete in _matched(_ctx(
+        "RegDeleteValueW", image=PUBLIC, registry_path=known_key, value_name="version"))
+    assert known_delete in _matched(_ctx(
+        "NtDeleteKey", image=TOOLS_APP, registry_path=known_key + r"\version"))
+    assert known_delete not in _matched(_ctx(
+        "RegDeleteValueW", image=r"C:\Windows\System32\services.exe",
+        registry_path=known_key, value_name="version"))
+    for api_name in ("NtCreateProcess", "NtCreateProcessEx"):
+        assert section_process in _matched(_ctx(
+            api_name, image=PUBLIC, section_handle=0x1430, pid=1000, target_pid=2000))
+    assert section_process not in _matched(_ctx(
+        "NtCreateProcessEx", image=r"C:\Windows\System32\smss.exe",
+        section_handle=0x1430, pid=1000, target_pid=2000))
+    assert section_process not in _matched(_ctx(
+        "NtCreateProcessEx", image=PUBLIC, section_handle=0, pid=1000, target_pid=2000))
+
+
+def test_dll_module_delete_move_link_rulepack_hits_and_controls():
+    delete_system = "dreamav.api.persistence.delete_system_dll_module"
+    move_system = "dreamav.api.persistence.move_system_dll_module"
+    delete_program = "dreamav.api.persistence.delete_program_dll_module"
+    move_program = "dreamav.api.persistence.move_program_dll_module"
+    link_system = "dreamav.api.persistence.link_dll_into_system_dir"
+    link_program = "dreamav.api.persistence.link_dll_into_program_dir"
+    sys_dll = r"C:\Windows\System32\version.dll"
+    sys_wow_dll = r"C:\Windows\SysWOW64\version.dll"
+    prog_dll = r"C:\Program Files\Vendor\App\plugin.dll"
+    prog_x86_ocx = r"C:\Program Files (x86)\Vendor\App\plugin.ocx"
+    pub_dll = r"C:\Users\Public\fake.dll"
+
+    assert delete_system in _matched(_ctx(
+        "DeleteFileW", image=PUBLIC, file_path=sys_dll))
+    assert delete_system in _matched(_ctx(
+        "DeleteFileW", image=TOOLS_APP, file_path=sys_wow_dll))
+    assert delete_system not in _matched(_ctx(
+        "DeleteFileW", image=r"C:\Windows\System32\servicing.exe", file_path=sys_dll))
+    assert delete_system not in _matched(_ctx(
+        "DeleteFileW", image=PROGRAM_FILES_APP, file_path=sys_dll))
+
+    assert move_system in _matched(_ctx(
+        "MoveFileExW", image=PUBLIC, file_path=sys_dll, file_target=pub_dll))
+    assert move_system not in _matched(_ctx(
+        "MoveFileExW", image=r"C:\Windows\System32\servicing.exe",
+        file_path=sys_wow_dll, file_target=r"C:\Windows\System32\old.dll"))
+
+    assert delete_program in _matched(_ctx(
+        "DeleteFileW", image=PUBLIC, file_path=prog_dll))
+    assert delete_program in _matched(_ctx(
+        "DeleteFileW", image=APPDATA_APP, file_path=prog_x86_ocx))
+    assert delete_program not in _matched(_ctx(
+        "DeleteFileW", image=PROGRAM_FILES_APP, file_path=prog_dll))
+    assert delete_program not in _matched(_ctx(
+        "DeleteFileW", image=r"C:\Windows\System32\trusted.exe", file_path=prog_dll))
+    assert move_program in _matched(_ctx(
+        "MoveFileExW", image=PUBLIC, file_path=prog_dll, file_target=pub_dll))
+    assert move_program not in _matched(_ctx(
+        "MoveFileExW", image=PROGRAM_FILES_APP,
+        file_path=prog_dll, file_target=r"C:\Program Files\Vendor\App\plugin.bak"))
+
+    for api_name in ("CreateHardLinkW", "CreateSymbolicLinkA"):
+        assert link_system in _matched(_ctx(
+            api_name, image=PUBLIC, file_path=sys_dll, file_target=pub_dll))
+    assert link_system not in _matched(_ctx(
+        "CreateHardLinkW", image=r"C:\Windows\System32\trusted.exe",
+        file_path=sys_dll, file_target=pub_dll))
+    assert link_system not in _matched(_ctx(
+        "CreateHardLinkW", image=PROGRAM_FILES_APP, file_path=sys_dll, file_target=pub_dll))
+    for api_name in ("CreateSymbolicLinkW", "CreateHardLinkA"):
+        assert link_program in _matched(_ctx(
+            api_name, image=PUBLIC, file_path=prog_dll, file_target=pub_dll))
+    assert link_program in _matched(_ctx(
+        "CreateSymbolicLinkW", image=APPDATA_APP,
+        file_path=prog_x86_ocx, file_target=pub_dll))
+    assert link_program not in _matched(_ctx(
+        "CreateHardLinkW", image=PROGRAM_FILES_APP,
+        file_path=prog_dll, file_target=r"C:\Program Files\Vendor\App\real.dll"))
+    assert link_program not in _matched(_ctx(
+        "CreateSymbolicLinkW", image=PUBLIC, file_path=pub_dll, file_target=pub_dll))

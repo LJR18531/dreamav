@@ -333,6 +333,21 @@ def test_registry_object_delete_after_read_and_backtick_obfuscation_is_sensitive
     assert "sensitive_registry_write" in decision.factors["hard_factors"]
 
 
+def test_registry_path_string_concatenation_is_normalized_and_sensitive() -> None:
+    command = (
+        "powershell -w hidden -Command \"Set-ItemProperty -Path "
+        "('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\' + 'Run') "
+        "-Name X -Value calc.exe\""
+    )
+    decision = judge_hidden_powershell(
+        _SYS_PS, command, parent_name="explorer.exe",
+        parent_exe=r"C:\Windows\explorer.exe",
+        process_trust=_SYS_TRUST, parent_trust=_SYS_TRUST,
+    )
+    assert decision.allow is False
+    assert "sensitive_registry_write" in decision.factors["hard_factors"]
+
+
 def test_registry_variable_path_set_itemproperty_is_sensitive() -> None:
     command = (
         "powershell -w hidden -Command \"$k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; "
@@ -601,3 +616,101 @@ def test_process_callback_does_not_synchronously_call_trust_evaluate(monkeypatch
         assert events and events[0]["action"] == "allowed"
     finally:
         guard.stop()
+
+
+def test_workbuddy_style_signed_app_relative_build_script_is_allowed() -> None:
+    """火绒误报样例：已签名 WorkBuddy 隐藏 PowerShell 执行相对构建脚本应放行。"""
+    cmd = (
+        r'C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE -NoProfile '
+        r'-NonInteractive -WindowStyle Hidden -Command "Set-ExecutionPolicy -Scope Process '
+        r'-ExecutionPolicy Bypass -Force'
+        "\n"
+        r"Set-Location 'C:\Users\AORUSXTREME\WorkBuddy\2026-11-09-15-43-33\PersonalToolkit'"
+        "\n"
+        r"& .\build-installer.ps1 *> build-1.3.5.log"
+        "\n"
+        r'"EXIT=$LASTEXITCODE"'
+        "\n"
+        r'Get-Content build-1.3.5.log -Tail 50"'
+    )
+    parent = r"C:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe"
+    publisher = {
+        "level": "publisher", "signature": "embedded", "publisher": "WorkBuddy",
+        "reason": "有效签名",
+    }
+    warm = judge_hidden_powershell(
+        _SYS_PS, cmd, parent_name="WorkBuddy-app.exe", parent_exe=parent,
+        process_trust=_SYS_TRUST, parent_trust=publisher,
+    )
+    assert warm.allow is True
+    assert warm.score < 4
+    assert warm.factors.get("hard_factors") == []
+    assert "relative_local_execution" in warm.factors.get("matched_factors", [])
+
+    # 首次事件尚未预热到父进程签名缓存时也不能因相对路径误报。
+    cold = judge_hidden_powershell(
+        _SYS_PS, cmd, parent_name="WorkBuddy-app.exe", parent_exe=parent,
+        process_trust=_SYS_TRUST, parent_trust=None,
+    )
+    assert cold.allow is True
+    assert cold.factors.get("hard_factors") == []
+
+
+@pytest.mark.parametrize("command", [
+    r'''powershell -w hidden -c "& 'C:\Users\Public\payload.ps1'"''',
+    r'''powershell -w hidden -c "& C:\Users\Public\payload.ps1"''',
+    r'''powershell -w hidden -c "& 'C:\Users\Public\evil.exe'"''',
+    r'''powershell -w hidden -c ". 'C:\Users\me\AppData\Local\Temp\payload.ps1'"''',
+    r'''powershell -w hidden -c "& $env:TEMP\payload.ps1"''',
+    r'''powershell -w hidden -c "& 'C:\ProgramData\payload.exe'"''',
+    r'''powershell -w hidden -c "Start-Process C:\ProgramData\evil.exe"''',
+    r'''powershell -w hidden -c "& '\\server\share\payload.ps1'"''',
+])
+def test_quoted_or_direct_user_path_invocation_is_hard_evidence(command: str) -> None:
+    decision = judge_hidden_powershell(
+        _SYS_PS, command, parent_name="explorer.exe",
+        parent_exe=r"C:\Windows\explorer.exe",
+        process_trust=_SYS_TRUST, parent_trust=_SYS_TRUST,
+    )
+    assert decision.allow is False
+    assert "user_path_invocation" in decision.factors["hard_factors"]
+
+
+@pytest.mark.parametrize("parent_name, parent_exe, should_allow", [
+    ("explorer.exe", r"C:\Windows\explorer.exe", False),
+    ("cmd.exe", r"C:\Windows\System32\cmd.exe", False),
+    ("WorkBuddy-app.exe", r"C:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe", True),
+    ("Code.exe", r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe", True),
+])
+def test_relative_script_invocation_requires_signed_publisher_parent(
+    parent_name: str, parent_exe: str, should_allow: bool,
+) -> None:
+    if parent_name == "WorkBuddy-app.exe":
+        parent_trust = {"level": "publisher", "signature": "embedded",
+                        "publisher": "WorkBuddy", "reason": "有效签名"}
+    elif parent_name == "Code.exe":
+        parent_trust = {"level": "publisher", "signature": "embedded",
+                        "publisher": "Microsoft Corporation", "reason": "有效签名",
+                        "user_writable": True}
+    else:
+        parent_trust = _SYS_TRUST
+    decision = judge_hidden_powershell(
+        _SYS_PS, r'powershell -w hidden -c "Set-Location C:\Users\me\proj; & .\build.ps1"',
+        parent_name=parent_name, parent_exe=parent_exe,
+        process_trust=_SYS_TRUST, parent_trust=parent_trust,
+    )
+    assert decision.allow is should_allow, (parent_name, decision.factors)
+
+
+def test_signed_microsoft_pwsh_in_user_appdata_is_not_treated_as_impostor() -> None:
+    exe = r"C:\Users\me\AppData\Local\Programs\PowerShell\7\pwsh.exe"
+    trust = {"level": "publisher", "signature": "embedded",
+             "publisher": "Microsoft Corporation", "reason": "有效签名",
+             "user_writable": True}
+    decision = judge_hidden_powershell(
+        exe, r'pwsh -w hidden -c "Get-Process"',
+        parent_name="explorer.exe", parent_exe=r"C:\Windows\explorer.exe",
+        process_trust=trust, parent_trust=_SYS_TRUST,
+    )
+    assert decision.allow is True
+    assert "untrusted_process" not in decision.factors.get("matched_factors", [])

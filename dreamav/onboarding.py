@@ -4,22 +4,23 @@
 
 1. ``probe_setup``：只读探测 DreamAVKernel / DreamAVWfp / DreamAVFilter / DreamAVArp / DreamAVApiGuard 是否就绪；
 2. ``install_drivers``：在已提权进程中调用 driver/ 下的安装脚本（UAC 由调用方请求）；
-3. ``enable_runtime_protection``：对 DreamAVKernel 启用 self-only PPL-like 自保护
-   与关键进程句柄保护，供独立诊断/首次指引使用。
+3. ``enable_runtime_protection``：请求进程句柄保护，供独立诊断/首次指引使用。
 
 边界：
 - 测试签名驱动只能在开启 test signing、关闭 Secure Boot 的隔离/测试机加载；
   这不是可对外分发的 WHQL/正式签名方案。
 - 安装脚本安装的是本仓库构建出的包；本模块不会下载或替换驱动。
-- “self-PPL”是 DreamAVKernel 对调用进程自身的 EPROCESS 字节修改，不是
-  Microsoft 官方 PPL/ELAM 授权。
+- 旧版 self-PPL 已停用，不能将句柄保护等同于 Microsoft PPL/ELAM 授权。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -34,7 +35,7 @@ COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter")
 # and the kernel API interception driver (DreamAVApiGuard).
 PARTNER_COMPONENTS: tuple[str, ...] = ("kernel", "wfp", "filter", "arp", "api_guard")
 COMPONENT_LABELS = {
-    "kernel": "DreamAVKernel 内核控制驱动（注册表/进程阻止、BYOVD 哈希、self-PPL、句柄保护）",
+    "kernel": "DreamAVKernel 内核控制驱动（注册表/进程阻止、BYOVD 哈希、句柄保护）",
     "wfp": "DreamAVWfp 网络过滤驱动（WFP ALE callout）",
     "filter": "DreamAVFilter 文件微过滤器（执行门控/文件事件）",
     "arp": "DreamAVArp NDIS 轻量筛选器（ARP 欺骗检测与阻断）",
@@ -58,10 +59,53 @@ PAYLOAD_PACKAGE_DIRS = {
     "api_guard": "DreamAVApiGuardPackage",
 }
 PAYLOAD_EXTRA_FILES = {
+    "kernel": ("driver/kernel-package.ps1", "bin/x64/Release/build-info.json",
+               "bin/x64/Release/DreamAVKernel.sys", "bin/x64/Release/DreamAVKernel.inf"),
     "filter": ("driver/filter-package.ps1",),
+    "arp": ("driver/arp-package.ps1", "bin/x64/Release/DreamAVArpPackage/build-info.json"),
 }
 
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
+
+
+def _check_arp_payload(package: Path) -> None:
+    """提权前只校验清单与包内容；INF 身份、目录签名及信任仍由安装脚本复核。"""
+    from .policy_reload import MAX_POLICY_BYTES, decode_policy_json
+
+    def check_file(path: Path) -> None:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"{path.name} 为空或不是普通文件")
+
+    manifest = package / "build-info.json"
+    check_file(manifest)
+    with manifest.open("rb") as stream:
+        info = decode_policy_json(stream.read(MAX_POLICY_BYTES + 1))
+    if (not isinstance(info, dict) or info.get("driver") != "DreamAVArp"
+            or info.get("configuration") != "Release" or info.get("driver_version") != "1.1.0.0"
+            or type(info.get("abi")) is not int or info["abi"] != 1):
+        raise ValueError("需要 DreamAVArp Release 1.1.0.0（ABI 1）清单")
+    if info.get("signature") not in ("test-only", "production"):
+        raise ValueError("缺少有效的 DreamAVArp 签名声明")
+
+    names = ("DreamAVArp.inf", "DreamAVArp.sys", "dreamavarp.cat")
+    files = info.get("files")
+    if not isinstance(files, list) or len(files) != len(names):
+        raise ValueError("DreamAVArp 文件清单不完整")
+    hashes: dict[str, str] = {}
+    for entry in files:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                or not isinstance(entry.get("sha256"), str)):
+            raise ValueError("DreamAVArp 文件清单格式无效")
+        hashes[entry["name"].lower()] = entry["sha256"].lower()
+    # 只从固定路径读取，不将清单中的名字拼入路径。三项各出现一次才会全部匹配。
+    for name in names:
+        path = package / name
+        check_file(path)
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != hashes.get(name.lower()):
+                raise ValueError(f"{name} 缺少唯一匹配的 SHA-256 摘要")
 
 
 def driver_payload_status(
@@ -82,6 +126,11 @@ def driver_payload_status(
             for suffix in (".sys", ".inf", ".cat"):
                 if not list(package.glob(f"*{suffix}")):
                     missing.append(str(package / f"*{suffix}"))
+            if name == "arp" and (package / "build-info.json").is_file():
+                try:
+                    _check_arp_payload(package)
+                except (OSError, ValueError, RecursionError) as exc:
+                    missing.append(f"{package / 'build-info.json'}：{exc}")
         for relative in PAYLOAD_EXTRA_FILES.get(name, ()):
             if not (root / relative).is_file():
                 missing.append(str(root / relative))
@@ -136,103 +185,150 @@ def clear_declined(data_dir: Path | str | None = None) -> dict[str, Any]:
     return document
 
 
-def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
-    """只读探测三个驱动；不安装、不启动、不修改策略。"""
-    root = Path(project_root or PROJECT_ROOT)
-    result: dict[str, Any] = {
-        "ok": True, "admin": is_admin(), "root": str(root),
-        "components": {}, "missing": [], "ready": False, "error": "",
+def _kernel_access_error(info: dict[str, Any]) -> str:
+    from .r0.client import readiness_error
+
+    error = readiness_error(info)
+    if not error and info.get("read_only") is not False:
+        return "DreamAVKernel 未确认当前连接可写"
+    return error
+
+
+def _probe_kernel() -> dict[str, Any]:
+    from .r0.client import probe
+
+    r0 = probe()
+    available = r0.get("available") is True
+    callbacks = r0.get("callbacks") if isinstance(r0.get("callbacks"), dict) else {}
+    missing = [name for name in ("object", "process", "image", "thread")
+               if callbacks.get(name) is not True]
+    error = r0.get("error") or _kernel_access_error(r0)
+    if not error and missing:
+        error = "DreamAVKernel 未确认注册回调：" + "、".join(missing)
+    # 已注册回调只说明可下发策略，不代表已有规则或目标正在受保护。
+    return {
+        "installed": available, "available": available, "ready": available and not error,
+        "protocol_version": r0.get("protocol_version"), "read_only": r0.get("read_only"),
+        "driver_version": r0.get("driver_version"),
+        "driver_version_text": r0.get("driver_version_text", ""),
+        "callbacks": dict(callbacks), "hash_unlimited": bool(r0.get("driver_hash_unlimited")),
+        "self_ppl": False, "error": str(error or ""),
     }
-    components: dict[str, Any] = result["components"]  # type: ignore[assignment]
-    try:
-        from .r0.client import probe as r0_probe
 
-        r0 = r0_probe()
-        components["kernel"] = {
-            "installed": bool(r0.get("available")),
-            "ready": bool(r0.get("available")),
-            "available": bool(r0.get("available")),
-            "driver_version": r0.get("driver_version"),
-            "driver_version_text": r0.get("driver_version_text", ""),
-            "hash_unlimited": bool(r0.get("driver_hash_unlimited")),
-            "self_ppl": bool(r0.get("self_protection")),
-            "error": str(r0.get("error") or ""),
-        }
-    except Exception as exc:  # noqa: BLE001
-        components["kernel"] = {"installed": False, "ready": False, "available": False,
+
+def _probe_wfp() -> dict[str, Any]:
+    from .network import wfp_client
+
+    wfp = wfp_client.driver_status()
+    loaded = wfp.get("loaded") is True
+    capabilities = wfp.get("capabilities") if isinstance(wfp.get("capabilities"), dict) else {}
+    version = wfp.get("version")
+    match = re.fullmatch(r"([0-9]{1,5})\.([0-9]{1,3})\.([0-9]{1,3})", str(version))
+    requires = "1.2.0+ (ABI 2, 默认拒绝)"
+    error = wfp.get("error")
+    if not error and (not loaded or wfp.get("ready") is not True):
+        error = "DreamAVWfp 未加载或过滤引擎尚未就绪"
+    if not error and (type(wfp.get("abi")) is not int or wfp["abi"] != wfp_client.ABI
+                      or capabilities.get("default_deny") is not True
+                      or not match or tuple(map(int, match.groups())) < (1, 2, 0)):
+        error = f"DreamAVWfp 版本或能力不匹配，需要 {requires}"
+    return {
+        "installed": loaded, "available": loaded, "ready": loaded and not error,
+        "loaded": wfp.get("loaded"), "version": version, "abi": wfp.get("abi"),
+        "capabilities": dict(capabilities), "rule_count": wfp.get("rule_count"),
+        "requires": requires, "error": str(error or ""),
+    }
+
+
+def _probe_filter() -> dict[str, Any]:
+    from .r0 import filter_client
+
+    # 只读状态端口与执行门控的独占 broker 端口分离，不能用连接后者来试探。
+    flt = filter_client.filter_status()
+    available = flt.get("available") is True
+    version = flt.get("version")
+    error = flt.get("error")
+    if available and (type(version) is not int or version != filter_client.PROTOCOL_VERSION):
+        error = error or f"DreamAVFilter 需要协议版本 {filter_client.PROTOCOL_VERSION}"
+    ready = available and not error
+    # filter_status 将 ULONG 标志解码为整数；字符串和其他非零值不是有效标志。
+    connected = isinstance(flt.get("connected"), int) and flt["connected"] == 1
+    gate_enabled = isinstance(flt.get("gate_enabled"), int) and flt["gate_enabled"] == 1
+    pid = flt.get("broker_pid")
+    return {
+        "installed": available, "available": available, "ready": ready,
+        "port": filter_client.STATUS_PORT, "version": version,
+        "connected": connected, "gate_enabled": gate_enabled, "broker_pid": pid,
+        "active": ready and connected and gate_enabled and type(pid) is int and pid > 0,
+        "error": str(error or ""),
+    }
+
+
+def _probe_arp() -> dict[str, Any]:
+    from .network import arp_client
+
+    arp = arp_client.probe()
+    available = arp.get("available") is True
+    compatible = (type(arp.get("version")) is int and type(arp.get("driver_version")) is int
+                  and arp_client.compatible_status(arp))
+    ready = available and compatible and not arp.get("error")
+    interfaces = arp.get("attached_interfaces")
+    return {
+        "installed": available, "available": available, "ready": ready,
+        "version": arp.get("version"), "driver_version": arp.get("driver_version"),
+        "requires": "1.1.0 (ABI 1)", "mode": arp.get("mode"),
+        "attached_interfaces": interfaces,
+        "active": (ready and arp.get("active") is True and arp.get("mode") in ("monitor", "block")
+                   and type(interfaces) is int and interfaces > 0),
+        "error": str(arp.get("error") or (arp_client.VERSION_ERROR if available and not compatible else "")),
+    }
+
+
+def _probe_api_guard() -> dict[str, Any]:
+    from .r0 import api_guard_client
+
+    guard = api_guard_client.probe()
+    available = guard.get("available") is True
+    error = guard.get("error")
+    if available and not error:
+        error = api_guard_client.readiness_error(guard.get("version"), guard)
+    ready = available and not error and guard.get("ready", True) is True
+    count = guard.get("rule_count")
+    return {
+        "installed": available, "available": available, "ready": ready,
+        "driver_version": guard.get("driver_version"), "abi_version": guard.get("abi_version"),
+        "mode": guard.get("mode"), "rule_count": count, "enabled": guard.get("enabled"),
+        "active": ready and type(count) is int and count > 0,
+        "callback_mask": guard.get("callback_mask"),
+        "callback_names": list(guard.get("callback_names") or []),
+        "error": str(error or ""),
+    }
+
+
+def probe_setup(project_root: Path | str | None = None) -> dict[str, Any]:
+    """只读探测五个组件；默认安装只要求三个就绪，active 另据实际策略状态报告。"""
+    components: dict[str, Any] = {}
+    probes = {"kernel": _probe_kernel, "wfp": _probe_wfp, "filter": _probe_filter,
+              "arp": _probe_arp, "api_guard": _probe_api_guard}
+    for name, probe in probes.items():
+        try:
+            components[name] = probe()
+        except Exception as exc:  # noqa: BLE001 - 单个组件出错不掩盖其他组件的状态
+            components[name] = {"installed": False, "available": False, "ready": False,
                                 "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .network import wfp_client
-
-        wfp = wfp_client.driver_status()
-        capabilities = wfp.get("capabilities") if isinstance(wfp.get("capabilities"), dict) else {}
-        capable = bool(capabilities.get("default_deny"))
-        components["wfp"] = {
-            "installed": bool(wfp.get("loaded")),
-            "ready": bool(wfp.get("ready") and capable),
-            "loaded": wfp.get("loaded"),
-            "version": wfp.get("version"),
-            "abi": wfp.get("abi"),
-            "capabilities": dict(capabilities),
-            "requires": "1.2.0+ (ABI 2, 默认拒绝)",
-            "error": str(wfp.get("error") or ("" if capable or not wfp.get("ready") else
-                                             "DreamAVWfp 版本过旧，需要 1.2.0 或更高版本")),
-        }
-    except Exception as exc:  # noqa: BLE001
-        components["wfp"] = {"installed": False, "ready": False, "loaded": False,
-                             "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .r0.filter_client import probe_filter
-
-        flt = probe_filter()
-        components["filter"] = {
-            "installed": bool(flt.get("available")),
-            "ready": bool(flt.get("available")),
-            "available": bool(flt.get("available")),
-            "port": flt.get("port", ""),
-            "error": str(flt.get("error") or ""),
-        }
-    except Exception as exc:  # noqa: BLE001
-        components["filter"] = {"installed": False, "ready": False, "available": False,
-                                "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .network import arp_client
-
-        arp = arp_client.probe()
-        components["arp"] = {
-            "installed": bool(arp.get("available")),
-            "ready": bool(arp.get("available")),
-            "available": bool(arp.get("available")),
-            "version": arp.get("version"),
-            "mode": arp.get("mode"),
-            "attached_interfaces": arp.get("attached_interfaces"),
-            "error": str(arp.get("error") or ""),
-        }
-    except Exception as exc:  # noqa: BLE001
-        components["arp"] = {"installed": False, "ready": False, "available": False,
-                             "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .r0 import api_guard_client
-
-        guard = api_guard_client.probe()
-        components["api_guard"] = {
-            "installed": bool(guard.get("available")),
-            "ready": bool(guard.get("available")),
-            "available": bool(guard.get("available")),
-            "driver_version": guard.get("driver_version"),
-            "abi_version": guard.get("abi_version"),
-            "mode": guard.get("mode"),
-            "rule_count": guard.get("rule_count"),
-            "callback_names": list(guard.get("callback_names") or []),
-            "error": str(guard.get("error") or ""),
-        }
-    except Exception as exc:  # noqa: BLE001
-        components["api_guard"] = {"installed": False, "ready": False, "available": False,
-                                   "error": f"{type(exc).__name__}: {exc}"}
-    missing = [name for name in COMPONENTS if not components[name].get("ready")]
-    result["missing"] = missing
-    result["ready"] = not missing
-    return result
+            if name in ("filter", "arp", "api_guard"):
+                components[name]["active"] = False
+            elif name == "kernel":
+                components[name]["self_ppl"] = False
+            elif name == "wfp":
+                components[name]["loaded"] = False
+    missing = [name for name in COMPONENTS if not components[name]["ready"]]
+    partner_missing = [name for name in PARTNER_COMPONENTS if not components[name]["ready"]]
+    return {
+        "ok": True, "admin": is_admin(), "root": str(Path(project_root or PROJECT_ROOT)),
+        "components": components, "error": "", "missing": missing, "ready": not missing,
+        "partner_missing": partner_missing, "partner_ready": not partner_missing,
+    }
 
 
 def first_run_state(project_root: Path | str | None = None,
@@ -393,15 +489,14 @@ def enable_runtime_protection(
     names: Iterable[str] = ("lsass.exe",),
     protect_self: bool = True,
 ) -> dict[str, Any]:
-    """对当前进程启用 self-PPL 近似自保护，并登记关键进程句柄保护。
-
-    返回的 ``applied`` 来自驱动状态查询，不以调用成功冒充已生效。该函数在
-    独立进程里执行时只保护那个进程；Guard 启动时会对自己重复相同步骤。
-    """
+    """请求关键进程句柄保护；不向新旧驱动发送已停用的 self-PPL 写请求。"""
     own = client is None
     errors: list[str] = []
-    result: dict[str, Any] = {"ok": False, "self_ppl": {}, "key_process": {},
-                              "admin": is_admin(), "errors": errors}
+    result: dict[str, Any] = {
+        "ok": False, "key_process": {}, "admin": is_admin(), "errors": errors,
+        "self_ppl": {"supported": False, "applied": False, "skipped": True,
+                     "status": {"applied": False, "error": "旧版 self-PPL 已停用"}},
+    }
     if own:
         try:
             from .r0.client import R0Client
@@ -412,13 +507,13 @@ def enable_runtime_protection(
             return result
     try:
         try:
-            enabled = client.set_self_protection(True)
-            state = client.self_protection_status()
-            result["self_ppl"] = {"enable": enabled, "status": state}
-            if not (enabled.get("ok") and state.get("applied")):
-                errors.append("self-PPL 未实际生效")
+            # 必须检查将用于写入的同一连接，不能信任先前探测或其他句柄的状态。
+            error = _kernel_access_error(client.version())
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"self-PPL 失败：{type(exc).__name__}: {exc}")
+            error = f"读取 DreamAVKernel 版本失败：{type(exc).__name__}: {exc}"
+        if error:
+            errors.append(error)
+            return result
         try:
             from .r0.system_protection import protect_system_processes
 
@@ -434,11 +529,13 @@ def enable_runtime_protection(
                 errors.append(str(protected.get("error") or "关键进程句柄保护未启用"))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"关键进程句柄保护失败：{type(exc).__name__}: {exc}")
-        if hasattr(client, "protection_status"):
-            try:
-                result["protection_status"] = client.protection_status()
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"读取保护状态失败：{type(exc).__name__}: {exc}")
+        try:
+            status = result["protection_status"] = client.protection_status()
+            if (status.get("object_callbacks_registered") is not True or status.get("enabled") is not True
+                    or type(status.get("protected_processes")) is not int or status["protected_processes"] < 1):
+                errors.append("未确认对象回调注册、句柄保护模式和受保护进程，不能认定防护已生效")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"读取保护状态失败：{type(exc).__name__}: {exc}")
         result["ok"] = not errors
         return result
     finally:

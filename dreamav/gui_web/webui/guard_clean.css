@@ -713,3 +713,27 @@ html[data-theme] #enhanced-defense-card .guard-events:has(> .panel-note:only-chi
   html[data-theme] #onboarding-card > .sandbox-actions { grid-column: 1; grid-row: 3; justify-content: flex-start; }
   html[data-theme] #network-enh-card .enh-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* ------------------------------------------------------------ 主动防御页总开关 */
+html[data-theme] .panel-view[data-view="guard"] #guard-master-card {
+  display: flex !important;
+  align-items: center;
+  padding: 14px 16px !important;
+}
+html[data-theme] #guard-master-card .guard-master-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+}
+html[data-theme] #guard-master-card .guard-master-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+html[data-theme] #guard-master-card .panel-note { margin: 0 !important; }
+html[data-theme] #guard-master-card .guard-master-switch { flex: 0 0 auto; gap: 10px; }
+html[data-theme] #guard-master-card .enh-switch-text { min-width: 3.8em; text-align: right; }
+html[data-theme] #guard-master-card .enh-switch:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+html[data-theme] #guard-master-card .status-chip.is-busy { opacity: .8; }

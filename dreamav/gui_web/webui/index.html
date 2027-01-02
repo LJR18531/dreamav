@@ -108,6 +108,7 @@
       </button>
     </div>
     <div class="rail-spacer"></div>
+    <button id="browser-exit" class="link-btn" type="button" hidden title="确认并退出 DreamAV 本地服务" aria-label="退出 DreamAV">退出</button>
   </nav>
 
   <div class="stage">
@@ -156,7 +157,7 @@
             <span class="overview-sub">R3 实时监控</span>
           </span>
         </button>
-        <button class="overview-item" type="button" data-overview="history" data-tone="muted">
+        <button class="overview-item" type="button" data-overview="reports" data-tone="muted">
           <span class="overview-icon"><svg class="icon"><use href="#i-clock"/></svg></span>
           <span class="overview-body">
             <span class="overview-kicker">上次扫描</span>
@@ -164,7 +165,7 @@
             <span class="overview-sub" id="overview-last-sub">还没有记录</span>
           </span>
         </button>
-        <button class="overview-item" type="button" data-overview="history" data-tone="muted">
+        <button class="overview-item" type="button" data-overview="reports" data-tone="muted">
           <span class="overview-icon"><svg class="icon"><use href="#i-alert"/></svg></span>
           <span class="overview-body">
             <span class="overview-kicker">历史威胁</span>
@@ -193,6 +194,32 @@
             <span class="status-chip is-busy" id="backend-status"><span class="status-dot"></span><span id="backend-status-text">正在连接本地引擎</span></span>
           </div>
         </div>
+
+        <section class="scan-board" id="scan-board" aria-label="扫描进度" hidden>
+          <div class="scan-board-head">
+            <div class="scan-board-heading">
+              <h2 class="scan-board-title" id="scan-board-title">正在进行快速扫描…</h2>
+            </div>
+            <div class="scan-board-side">
+              <span class="scan-board-elapsed" id="scan-board-elapsed">已用时间 00:00:00</span>
+              <button class="btn btn-secondary btn-sm scan-board-stop" type="button" id="scan-board-stop" title="停止当前扫描">
+                <svg class="icon"><use href="#i-stop"/></svg>停止
+              </button>
+            </div>
+          </div>
+          <div class="scan-board-current-row" aria-label="正在扫描的文件">
+            <svg class="icon scan-board-current-icon" aria-hidden="true"><use href="#i-file"/></svg>
+            <span class="scan-board-current-path" id="scan-board-current">正在准备扫描…</span>
+          </div>
+          <div class="scan-board-progress">
+            <div class="progress-track scan-board-track"><span class="progress-bar" id="scan-board-bar"></span></div>
+            <div class="scan-board-meta">
+              <span class="scan-board-phase" id="scan-board-phase">正在准备扫描…</span>
+              <span class="scan-board-stats" id="scan-board-stats">已扫描 0 个文件 · 0 个威胁</span>
+            </div>
+          </div>
+          <div class="scan-board-grid" id="scan-board-grid" role="list" aria-label="扫描项目"></div>
+        </section>
 
         <div class="modes" id="modes" role="group" aria-label="扫描方式">
           <button class="mode" type="button" data-mode="full">
@@ -230,9 +257,6 @@
             </div>
           </div>
           <div class="target-actions">
-            <label class="check safe-toggle" title="立即显示或隐藏本次扫描的安全文件；不再需要重新扫描">
-              <input type="checkbox" id="opt-show-clean" /><span>安全文件</span>
-            </label>
             <button class="btn btn-ghost btn-sm" type="button" id="toggle-options" aria-expanded="true" aria-controls="options" title="引擎选择 / 拆解深度">
               <svg class="icon"><use href="#i-sliders"/></svg><span>引擎/深度</span>
             </button>
@@ -241,6 +265,9 @@
             </button>
             <button class="btn btn-secondary" type="button" id="stop-scan" hidden>
               <svg class="icon"><use href="#i-stop"/></svg>停止
+            </button>
+            <button class="btn btn-secondary" type="button" id="pause-scan" hidden title="暂停后当前文件处理完即停，点「继续」恢复">
+              暂停
             </button>
           </div>
 
@@ -295,6 +322,7 @@
         </div>
 
         <div class="target-chips" id="target-chips" aria-label="已选扫描位置"></div>
+
         <div class="ux-plan-bar" id="scan-plans" role="group" aria-label="我的扫描方案">
           <span class="ux-plan-label"><svg class="icon"><use href="#i-sliders"/></svg>扫描方案</span>
           <div class="ux-plan-chips" id="scan-plan-chips"></div>
@@ -313,7 +341,7 @@
         <div class="path-add" id="path-add" hidden>
           <svg class="icon path-add-icon"><use href="#i-file"/></svg>
           <input class="path-input" id="path-input" type="text" spellcheck="false" autocomplete="off"
-                 placeholder="粘贴文件或文件夹路径，例如 C:\Windows\System32\notepad.exe" aria-label="添加扫描路径" />
+                 placeholder="粘贴文件或文件夹路径，例如 C:\Windows\System32\notepad.exe，也支持 %TEMP% 等环境变量" aria-label="添加扫描路径" />
           <button class="btn btn-secondary btn-sm" type="button" id="add-path">添加</button>
           <button class="btn btn-ghost btn-sm" type="button" id="pick-folders" title="打开目录树，一次勾选多个目录">选择目录…</button>
         </div>
@@ -328,12 +356,21 @@
         </button>
         <div class="drop-note" id="drop-note" hidden></div>
 
+        <div class="scan-resume-bar" id="scan-resume-bar" hidden>
+          <span class="scan-resume-text" id="scan-resume-text">上次扫描被中断</span>
+          <span class="scan-resume-actions">
+            <button class="btn btn-sm btn-primary" type="button" id="resume-scan-btn">继续上次扫描</button>
+            <button class="btn btn-sm btn-ghost" type="button" id="discard-resume-btn">放弃断点</button>
+          </span>
+        </div>
+
         <div class="progress-block" id="progress-block" hidden>
           <div class="progress-head">
             <span class="progress-phase" id="progress-phase">准备扫描…</span>
             <span class="progress-stats" id="progress-stats"></span>
           </div>
           <div class="progress-track"><span class="progress-bar" id="progress-bar"></span></div>
+          <div class="progress-current" id="progress-current" hidden></div>
         </div>
       </section>
 
@@ -366,14 +403,23 @@
               <option value="elapsed-desc">按耗时</option>
             </select>
             <button class="btn btn-sm btn-ghost" type="button" id="enh-result-fp-btn" title="把选中的结果标记为误报（用于人工复核记录）">标记误报</button>
+            <button class="btn btn-sm btn-ghost" type="button" id="enh-result-fp-feedback" title="把选中结果整理成 JSON 误报反馈包（路径、哈希与判定摘要），方便发给维护者复核">导出误报反馈包</button>
             <button class="btn btn-sm btn-ghost" type="button" id="btn-trust">加入信任</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine">隔离选中</button>
             <button class="btn btn-sm btn-danger-ghost" type="button" id="btn-quarantine-all" disabled>隔离全部恶意</button>
-            <button class="btn btn-sm btn-ghost" type="button" id="btn-export-results-csv">导出 CSV</button>
             <button class="btn btn-sm btn-ghost" type="button" id="enh-result-summary-btn" title="复制本次扫描统计与重点威胁明细（最多 20 条），便于粘贴到工单或聊天记录">复制摘要</button>
-            <button class="btn btn-sm btn-ghost" type="button" id="btn-report">
-              <svg class="icon"><use href="#i-download"/></svg>导出报告
-            </button>
+            <div class="trace-export" id="export-dropdown">
+              <button class="btn btn-sm btn-ghost" type="button" id="btn-export-results" aria-haspopup="menu" aria-expanded="false"
+                      title="把本次扫描结果导出到所选目录">
+                <svg class="icon"><use href="#i-download"/></svg>导出报告
+              </button>
+              <div class="trace-export-menu" id="export-results-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-export-scan="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                <button type="button" role="menuitem" data-export-scan="txt"><b>TXT</b><span>纯文本清单 · 含判定与 SHA-256</span></button>
+                <button type="button" role="menuitem" data-export-scan="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                <button type="button" role="menuitem" data-export-scan="json"><b>JSON</b><span>结构化原始数据</span></button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -460,7 +506,7 @@
       <div class="panel-body">
         <!-- 隔离区 -->
         <section class="panel-view" data-view="quarantine" hidden>
-          <p class="panel-desc">被隔离的文件以加密形式保存在本机，可批量还原或删除；还原前会先校验隔离副本，目标位置已有文件时默认不覆盖。自动清理默认关闭，保存设置不会删除任何文件。</p>
+          <p class="panel-desc">被隔离的文件以加密形式保存在本机，可批量还原或删除；还原前会先校验隔离副本，目标位置已有文件时默认不覆盖。过期判定与自动清理在「设置 → 隔离设置」中配置，修改设置不会删除任何文件。</p>
           <div class="panel-toolbar" hidden>
             <label class="checkbox-label"><input type="checkbox" id="select-all-quarantine" /><span>全选</span></label>
             <span class="spacer"></span>
@@ -480,21 +526,18 @@
             <div class="enh-card enh-auto-card">
               <div class="enh-card-head">
                 <div>
-                  <div class="enh-card-title">自动清理 <span class="enh-eib" data-tip="自动清理默认关闭。只有你手动打开开关并设置天数后，后台每小时最多检查一次；且只清理“打开开关之后新隔离、并且超过天数”的条目。打开开关前已存在的旧条目始终保留，必须在下方预览后手动确认清理。保存开关或天数本身不会删除任何文件。">i</span></div>
-                  <div class="enh-card-sub">默认关闭 · 修改天数或开关不会删除任何文件 · 仅处理开启后新隔离且已过期的条目</div>
+                  <div class="enh-card-title">过期清理 <span class="enh-eib" data-tip="过期阈值跟随「设置 → 隔离设置」中的保留天数（1–365 天）。自动清理的开关与天数在设置里配置；这里只做过期预览和手动清理，预览不会删除文件，手动清理需确认后才会永久删除。">i</span></div>
+                  <div class="enh-card-sub">按「设置 → 隔离设置」的保留天数判定过期 · 自动清理开关在设置中配置 · 预览不会删除任何文件</div>
                 </div>
                 <span class="enh-pill" id="enh-q-auto-state">未开启</span>
               </div>
               <div class="enh-auto-controls">
-                <label class="enh-switch"><input type="checkbox" id="enh-q-auto-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">开启自动清理（手动）</span></label>
-                <label class="enh-inline-field"><span>保留天数</span><input class="enh-input enh-input-num" id="enh-q-auto-days" type="number" min="1" max="3650" step="1" value="30" /><span>天</span></label>
-                <button class="btn btn-sm btn-primary" type="button" id="enh-q-auto-save">保存设置</button>
+                <span class="enh-muted" id="enh-q-expire-info">当前保留天数 30 天</span>
                 <span class="spacer"></span>
                 <button class="btn btn-sm btn-secondary" type="button" id="enh-q-preview-btn">预览过期项</button>
-                <button class="btn btn-sm btn-secondary" type="button" id="enh-q-auto-run" disabled>清理自动项…</button>
-                <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-q-manual-run">清理全部过期项…</button>
+                <button class="btn btn-sm btn-danger-ghost" type="button" id="enh-q-manual-run">清理过期项…</button>
               </div>
-              <div class="enh-auto-note" id="enh-q-auto-note">自动清理未开启；请手动勾选开关并保存。开启前已隔离的旧条目不会自动删除。</div>
+              <div class="enh-auto-note" id="enh-q-auto-note">过期判定与自动清理配置在「设置 → 隔离设置」；开启前已隔离的旧条目不会被自动删除。</div>
               <div class="enh-preview" id="enh-q-preview" hidden></div>
             </div>
             <div class="enh-toolbar">
@@ -529,7 +572,7 @@
 
         <!-- 信任区 -->
         <section class="panel-view" data-view="trust" hidden>
-          <p class="panel-desc">信任库按内容 SHA256 匹配，并记录来源路径；文件仍交给引擎扫描，命中信任库时由引擎快速返回。支持文件 / 仅哈希分类、临时信任（到期自动撤销）以及失效路径清理。</p>
+          <p class="panel-desc">信任区支持单个文件与整个目录：单个文件按内容 SHA256 匹配并记录来源路径，文件仍交给引擎扫描，命中信任库时快速返回；整个目录加入后不参与手动 / 定时扫描（R3 主动防御不受影响）。还支持仅哈希分类、临时信任（到期自动撤销）与失效路径清理。</p>
           <div class="panel-toolbar" hidden>
             <label class="checkbox-label"><input type="checkbox" id="select-all-trust" /><span>全选</span></label>
             <span class="spacer"></span>
@@ -546,6 +589,7 @@
               <select class="select enh-mini-select" id="enh-t-kind" aria-label="分类筛选">
                 <option value="all">全部分类</option>
                 <option value="file">文件信任</option>
+                <option value="dir">目录豁免</option>
                 <option value="hash">仅哈希</option>
                 <option value="temporary">临时信任</option>
               </select>
@@ -710,19 +754,38 @@
                   </select>
                 </label>
                 <span class="log-action-divider" aria-hidden="true"></span>
-                <button class="log-action-btn" type="button" id="btn-log-copy" title="按当前排序复制筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
-                <select id="log-export-format" class="select log-format-select" aria-label="单条导出格式" title="单条导出的文件格式">
+                <button class="log-action-btn" type="button" id="btn-log-copy" title="复制当前筛选出的日志文本"><svg class="icon"><use href="#i-copy"/></svg><span>复制</span></button>
+                <button class="log-action-btn" type="button" id="btn-log-select" aria-pressed="false" title="进入选择模式，勾选多条日志后用「导出」批量导出"><svg class="icon"><use href="#i-check"/></svg><span>选择</span></button>
+                <select id="log-export-format" class="select log-format-select" aria-hidden="true" tabindex="-1" hidden>
                   <option value="txt">TXT</option>
                   <option value="json">JSON</option>
                   <option value="csv">CSV</option>
+                  <option value="html">HTML</option>
                 </select>
-                <button class="log-action-btn" type="button" id="btn-log-export" title="按所选格式导出当前筛选结果"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                <div class="trace-export" id="log-export-dropdown">
+                  <button class="log-action-btn" type="button" id="btn-log-export" aria-haspopup="menu" aria-expanded="false" title="导出当前筛选结果或所选日志到导出目录"><svg class="icon"><use href="#i-download"/></svg><span>导出</span></button>
+                  <div class="trace-export-menu" id="log-export-menu" role="menu" hidden>
+                    <button type="button" role="menuitem" data-export-log="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                    <button type="button" role="menuitem" data-export-log="txt"><b>TXT</b><span>纯文本清单</span></button>
+                    <button type="button" role="menuitem" data-export-log="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                    <button type="button" role="menuitem" data-export-log="json"><b>JSON</b><span>结构化原始数据</span></button>
+                  </div>
+                </div>
                 <button class="log-action-btn" type="button" id="btn-log-export-batch" title="选择多个日志来源批量导出为 ZIP 压缩包或合并为单个文件"><svg class="icon"><use href="#i-archive"/></svg><span>批量导出</span></button>
                 <button class="log-action-btn" type="button" id="btn-log-settings" title="设置日志大小上限、查看占用与清空全部日志"><svg class="icon"><use href="#i-sliders"/></svg><span id="btn-log-settings-label">日志大小</span></button>
                 <button class="log-action-btn log-action-danger" type="button" id="btn-log-clear" title="清空当前来源的日志"><svg class="icon"><use href="#i-trash"/></svg><span>清空</span></button>
               </div>
             </div>
             <div class="log-export-result" id="log-export-result" hidden></div>
+            <div class="log-select-bar" id="log-select-bar" hidden>
+              <span class="log-select-info" id="log-select-info">已选 0 条</span>
+              <button class="mini-btn" type="button" id="btn-log-select-all">全选当前</button>
+              <button class="mini-btn" type="button" id="btn-log-select-invert">反选</button>
+              <button class="mini-btn" type="button" id="btn-log-select-clear">清空</button>
+              <span class="log-select-hint">勾选后用上方「导出」导出所选</span>
+              <span class="spacer"></span>
+              <button class="mini-btn" type="button" id="btn-log-select-exit">退出选择</button>
+            </div>
             <div class="log-list-wrap">
               <div class="log-list-head" aria-hidden="true"><span>级别</span><span>时间</span><span>分类</span><span>事件</span></div>
               <div class="log-list" id="log-list" tabindex="-1" role="log" aria-label="日志列表"></div>
@@ -840,6 +903,18 @@
               <option value="info">信息</option>
             </select>
             <label class="enh-check enh-timeline-check" title="只显示已标记的关键事件"><input type="checkbox" id="timeline-marked-only" /><span>仅看关键标记</span></label>
+            <div class="trace-export" id="timeline-export-dropdown">
+              <button class="btn btn-sm btn-ghost" type="button" id="timeline-export-btn" aria-haspopup="menu" aria-expanded="false" disabled
+                      title="导出当前筛选的时间线事件（最多 1000 条）到所选目录，包含关键标记与备注">
+                <svg class="icon"><use href="#i-download"/></svg>导出
+              </button>
+              <div class="trace-export-menu" id="timeline-export-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-export-timeline="csv"><b>CSV</b><span>表格 · Excel 可直接打开</span></button>
+                <button type="button" role="menuitem" data-export-timeline="txt"><b>TXT</b><span>纯文本清单 · 含祖先链与备注</span></button>
+                <button type="button" role="menuitem" data-export-timeline="html"><b>HTML</b><span>自包含可视化报告</span></button>
+                <button type="button" role="menuitem" data-export-timeline="json"><b>JSON</b><span>结构化原始数据</span></button>
+              </div>
+            </div>
             <button class="btn btn-sm btn-ghost" type="button" id="timeline-export-csv" disabled title="导出当前筛选已加载的时间线事件（最多 1000 条），包含关键标记与备注">导出 CSV</button>
             <button class="btn btn-sm btn-icon" type="button" id="timeline-refresh" title="刷新时间线">
               <svg class="icon"><use href="#i-refresh"/></svg>
@@ -1260,7 +1335,7 @@
           </div>
 
           <div class="panel-card" id="suite-shred-card">
-            <div class="enh-card-head"><div><div class="enh-card-title">安全文件粉碎</div><div class="enh-card-sub">优先由 R0 内核驱动完成多遍随机覆写、刷新、截断与删除（支持 POSIX 删除）；驱动未加载或版本过旧时回退 R3 用户态覆写并如实标注引擎。先生成计划并二次确认，拒绝系统目录、符号链接与关键系统文件；SSD/快照介质无法保证物理彻底擦除。</div></div><span class="enh-pill" id="suite-shred-pill">就绪</span></div>
+            <div class="enh-card-head"><div><div class="enh-card-title">安全文件粉碎</div><div class="enh-card-sub">先生成计划并二次确认，拒绝系统目录、符号链接与关键系统文件。SSD 或快照介质无法保证物理彻底擦除。</div></div><span class="enh-pill" id="suite-shred-pill">就绪</span></div>
             <div class="enh-toolbar">
               <input class="enh-input" id="suite-shred-path" placeholder="输入要粉碎的文件或目录绝对路径" />
               <input class="enh-input" id="suite-shred-passes" type="number" min="1" max="7" value="3" title="覆写遍数 1-7" style="max-width:96px" />
@@ -1270,7 +1345,7 @@
               <button class="btn btn-sm btn-primary" type="button" id="suite-shred-plan">生成粉碎计划</button>
               <button class="btn btn-sm btn-danger-ghost" type="button" id="suite-shred-exec" disabled>确认并执行粉碎</button>
             </div>
-            <div class="enh-muted" id="suite-shred-engine-info">R0 引擎检测中…</div>
+            <div class="enh-muted" id="suite-shred-engine-info">旧版内核粉碎已停用，当前仅提供用户态引擎。</div>
             <div class="enh-muted" id="suite-shred-plan-info">尚未生成粉碎计划；不会自动粉碎任何文件。</div>
             <div class="enh-list enh-compact" id="suite-shred-plan-list"><div class="enh-empty">输入路径后生成计划，确认文件清单后再执行</div></div>
             <div class="enh-muted" id="suite-shred-history-info">粉碎历史：读取中…</div>
@@ -1498,33 +1573,185 @@
             <div class="enh-muted" id="suite-mitigation-summary">只读体检；未覆盖项表示使用 Windows 默认，仅对显式关闭核心防护给出关注提示。</div>
             <div class="enh-list enh-compact" id="suite-mitigation-list"><div class="enh-empty">点击「扫描漏洞利用缓解」检查系统级 DEP/ASLR/SEHOP/CFG 等配置</div></div>
           </div>
-        </section>
 
-        <!-- 高级防护中心 -->
-        <section class="panel-view" data-view="advanced" data-active-tab="common" hidden>
-          <p class="panel-desc" data-i18n="adv.subtitle">软件安装拦截、驱动控制、程序执行控制、敏感数据权限、零信任勒索、智能日志、密码保护、爆破询问、流量内容抓取、加密流量与后量子证书、Web 排除项、高启发范围、0 日攻击行为链、NPU 加速、内存自适应优化、可选外部引擎、密码管理器、身份泄漏监控、隐私清理、浏览器插件管理与多语言界面。</p>
-          <div class="clarity-tabs" id="adv-tabs" role="tablist" aria-label="高级防护分类">
-            <button class="clarity-tab is-active" type="button" role="tab" aria-selected="true" data-adv-tab="common">常用防护</button>
-            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="system">系统控制</button>
-            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="network">网络与隐私</button>
-            <button class="clarity-tab" type="button" role="tab" aria-selected="false" data-adv-tab="ui">界面语言</button>
-          </div>
-          <div class="panel-card" id="adv-overview-card">
-            <div class="enh-card-head">
-              <div>
-                <div class="enh-card-title" data-i18n="adv.title">高级防护中心</div>
-                <div class="enh-card-sub" data-i18n="adv.dnd.note">免打扰只影响通知展示，不关闭任何防护与拦截。</div>
-              </div>
-              <span class="enh-pill" id="adv-overview-pill">读取中…</span>
-            </div>
+          <div class="panel-card" id="suite-defender-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Microsoft Defender 防护配置与排除项体检</div><div class="enh-card-sub" title="只读读取 HKLM\\SOFTWARE\\Microsoft\\Windows Defender 及其 Policies、Real-Time Protection、Exclusions 子键与 WinDefend 服务启动类型，检查防病毒/实时保护/行为监控/脚本扫描是否被关闭、WinDefend 是否禁用、PUA/云保护/样本提交配置，以及路径、扩展名、进程排除项（含通配符、磁盘根目录与用户可写目录）；不修改注册表或策略、不调用 Defender 接口、不联网；配置线索请结合是否使用第三方杀毒软件判断。">只读检查 Defender 防护开关、服务状态与排除项配置。</div></div><span class="enh-pill" id="suite-defender-pill">未扫描</span></div>
             <div class="enh-toolbar">
-              <button class="btn btn-sm btn-primary" type="button" id="adv-refresh-all" data-i18n="adv.refresh">刷新</button>
-              <span class="enh-muted" id="adv-overview-meta">—</span>
+              <button class="btn btn-sm btn-primary" type="button" id="suite-defender-scan">扫描 Defender 配置</button>
             </div>
-            <div class="enh-list enh-compact" id="adv-checklist"><div class="enh-empty">读取中…</div></div>
+            <div class="enh-muted" id="suite-defender-summary">只读体检；不修改策略、不调用 Defender 接口、不联网，仅给出配置风险线索。</div>
+            <div class="enh-list enh-compact" id="suite-defender-list"><div class="enh-empty">点击「扫描 Defender 配置」检查防护开关、WinDefend 服务与排除项</div></div>
           </div>
-          <div id="adv-cards">
-            <div class="panel-card"><div class="enh-empty">正在加载高级防护中心…</div></div>
+
+          <div class="panel-card" id="suite-rdp-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">远程桌面（RDP）安全配置体检</div><div class="enh-card-sub" title="只读读取 Terminal Server、RDP-Tcp 与 Terminal Services 策略下的 RDP 开关、NLA（UserAuthentication）、安全层（SecurityLayer）、最小加密级别（MinEncryptionLevel）、端口和剪贴板/驱动器重定向配置；RDP 已禁用时不产生弱配置告警，未配置项按系统默认处理；不修改注册表、不启停服务、不打开端口、不发起网络连接。">只读检查 RDP 开关、NLA、安全层与最小加密级别。</div></div><span class="enh-pill" id="suite-rdp-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-rdp-scan">扫描 RDP 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-rdp-summary">只读体检；不修改注册表、不启停服务、不打开端口或发起网络连接。</div>
+            <div class="enh-list enh-compact" id="suite-rdp-list"><div class="enh-empty">点击「扫描 RDP 配置」检查远程桌面开关、NLA、安全层与加密级别</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-officemacro-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Microsoft Office 宏安全与受信任位置体检</div><div class="enh-card-sub" title="只读读取 HKCU/HKLM 下 Office 各版本的 Word/Excel/PowerPoint/Access Security 配置与 Trusted Locations，检查 VBAWarnings 是否启用所有宏或取值异常、BlockContentExecutionFromInternet 是否显式放行 Internet 宏、AccessVBOM 是否允许程序化访问 VBA 工程，以及受信任位置是否指向磁盘根目录、临时目录、下载目录或公共目录；未配置项按 Office 默认处理不告警；不修改注册表、不启动 Office、不读取文档内容、不联网。">只读检查 Office 宏安全级别、Internet 宏策略、VBA 工程访问与受信任位置。</div></div><span class="enh-pill" id="suite-officemacro-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-officemacro-scan">扫描 Office 宏安全</button>
+            </div>
+            <div class="enh-muted" id="suite-officemacro-summary">只读体检；不修改注册表、不启动 Office、不读取文档内容、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-officemacro-list"><div class="enh-empty">点击「扫描 Office 宏安全」检查宏安全级别与受信任位置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-credential-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Windows 凭据保护与登录凭据配置体检</div><div class="enh-card-sub" title="只读读取 WDigest UseLogonCredential、LSA RunAsPPL/RunAsPPLBoot、LmCompatibilityLevel、NoLmHash、RestrictAnonymousSAM、LimitBlankPasswordUse、Winlogon AutoAdminLogon 与 DefaultPassword 是否存在（绝不读取或返回密码值）、以及 CredSSP AllowEncryptionOracle 策略/系统配置；未配置项按默认处理不告警；不修改注册表、不调用 LSA/凭据接口、不导出任何密码或凭据、不联网。">只读检查 WDigest 明文缓存、LSA 保护、NTLM/匿名限制、自动登录与 CredSSP 配置。</div></div><span class="enh-pill" id="suite-credential-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-credential-scan">扫描凭据保护配置</button>
+            </div>
+            <div class="enh-muted" id="suite-credential-summary">只读体检；不读取或返回密码值，不修改注册表、不调用 LSA/凭据接口、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-credential-list"><div class="enh-empty">点击「扫描凭据保护配置」检查 WDigest、LSA、自动登录与 CredSSP 设置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-appcontrol-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">AppLocker / WDAC 与漏洞驱动阻止列表体检</div><div class="enh-card-sub" title="只读读取 AppLocker 策略（SrpV2）各规则类型的 EnforcementMode、AppIDSvc 服务启动类型、WDAC 活动策略目录中 .cip 文件数量，以及 CI\\Config\\VulnerableDriverBlocklistEnable 开关；不读取策略内容、不修改 AppLocker/WDAC/CI 策略、不启停服务、不加载驱动、不联网。">只读检查 AppLocker 策略模式、AppIDSvc、WDAC 活动策略与易受攻击驱动阻止列表。</div></div><span class="enh-pill" id="suite-appcontrol-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-appcontrol-scan">扫描应用控制配置</button>
+            </div>
+            <div class="enh-muted" id="suite-appcontrol-summary">只读体检；不修改应用控制策略、不启停服务、不加载驱动、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-appcontrol-list"><div class="enh-empty">点击「扫描应用控制配置」检查 AppLocker、WDAC 与漏洞驱动阻止列表</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-uac-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">UAC 与管理员令牌策略体检</div><div class="enh-card-sub" title="只读读取 HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System 下的 EnableLUA、ConsentPromptBehaviorAdmin、PromptOnSecureDesktop、LocalAccountTokenFilterPolicy、FilterAdministratorToken 与 EnableVirtualization；未配置项按系统默认处理不告警；UAC 已关闭时不重复叠加提权提示行为告警；不修改注册表、不调整 UAC、不发起提权操作、不联网。">只读检查 UAC 开关、管理员提升提示、安全桌面与远程令牌过滤策略。</div></div><span class="enh-pill" id="suite-uac-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-uac-scan">扫描 UAC 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-uac-summary">只读体检；不修改注册表、不调整 UAC、不发起提权操作、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-uac-list"><div class="enh-empty">点击「扫描 UAC 配置」检查 UAC 总开关、提升提示与安全桌面设置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-smb-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">SMB 协议、签名与空会话安全体检</div><div class="enh-card-sub" title="只读读取 LanmanServer、LanmanWorkstation、LanmanWorkstation 策略与 mrxsmb10 服务配置，检查服务端/客户端 SMB 签名、空会话访问与命名管道/共享暴露、AllowInsecureGuestAuth（策略优先）、EnablePlainTextPassword 与 SMB1 协议；未配置项按默认处理，空列表不告警；不枚举或修改共享、不修改注册表、不启停服务、不访问网络、不联网。">只读检查 SMB 签名、空会话、来宾登录、明文口令与 SMB1 协议配置。</div></div><span class="enh-pill" id="suite-smb-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-smb-scan">扫描 SMB 协议配置</button>
+            </div>
+            <div class="enh-muted" id="suite-smb-summary">只读体检；不枚举或修改共享、不修改注册表、不启停服务、不访问网络。</div>
+            <div class="enh-list enh-compact" id="suite-smb-list"><div class="enh-empty">点击「扫描 SMB 协议配置」检查签名、空会话、来宾登录与 SMB1</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-firewallprofile-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Windows 防火墙配置文件开关体检</div><div class="enh-card-sub" title="只读读取域/专用/公用三个防火墙配置文件的本地配置与组策略配置（EnableFirewall、DefaultInboundAction、DisableNotifications 等），组策略优先于本地值；防火墙关闭、默认允许入站为高关注，启用状态下关闭通知为低关注；未配置项按系统默认处理不告警；不修改防火墙配置、不启停服务、不调用 netsh/PowerShell、不联网。">只读检查组策略与本地防火墙开关、默认入站动作与通知设置。</div></div><span class="enh-pill" id="suite-firewallprofile-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-firewallprofile-scan">扫描防火墙配置文件</button>
+            </div>
+            <div class="enh-muted" id="suite-firewallprofile-summary">只读体检；不修改防火墙配置、不启停服务、不调用 netsh/PowerShell、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-firewallprofile-list"><div class="enh-empty">点击「扫描防火墙配置文件」检查域、专用与公用配置文件的防火墙开关</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-remoteaccess-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">远程访问服务与 WinRM 配置体检</div><div class="enh-card-sub" title="只读读取 WinRM、RemoteRegistry、Telnet、OpenSSH sshd 的启动类型与 WSMan 的 AllowUnencrypted/AuthBasic；WSMan 配置不可访问或服务未安装按默认处理不告警；禁用正常，手动启动低关注，自动启动中关注，Telnet 未禁用与 WinRM 允许未加密为高关注；不包含 RDP（由 RDP 专项体检覆盖）；不启停服务、不修改注册表、不执行命令、不联网。">只读检查 WinRM、RemoteRegistry、Telnet、OpenSSH 服务启动类型与 WSMan 认证/加密设置。</div></div><span class="enh-pill" id="suite-remoteaccess-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-remoteaccess-scan">扫描远程访问配置</button>
+            </div>
+            <div class="enh-muted" id="suite-remoteaccess-summary">只读体检；不启停服务、不修改注册表、不执行命令、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-remoteaccess-list"><div class="enh-empty">点击「扫描远程访问配置」检查 WinRM、RemoteRegistry、Telnet 与 sshd</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-netlogonldap-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Netlogon 安全通道与域控 LDAP 体检</div><div class="enh-card-sub" title="只读读取 Netlogon\Parameters 的 RequireSignOrSeal、SignSecureChannel、SealSecureChannel、RequireStrongKey、DisablePasswordChange、MaximumPasswordAge，以及域控 NTDS\Parameters 的 LDAPServerIntegrity、LdapEnforceChannelBinding；Netlogon 显式关闭签名/加密/强密钥或禁用计算机账户密码更新、密码周期超过 30 天为中/高关注；域控存在 NTDS 参数但未配置签名或通道绑定时按默认未加固提示；未配置 Netlogon 值按系统安全默认不告警；不修改注册表、不调用 LSA/Netlogon、不访问域控制器、不联网。">只读检查 Netlogon 安全通道签名/加密/强密钥、机器账户密码更新与域控 LDAP 签名/通道绑定。</div></div><span class="enh-pill" id="suite-netlogonldap-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-netlogonldap-scan">扫描 Netlogon / LDAP 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-netlogonldap-summary">只读体检；不修改注册表、不调用 LSA/Netlogon、不访问域控制器、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-netlogonldap-list"><div class="enh-empty">点击「扫描 Netlogon / LDAP 配置」检查安全通道与域控 LDAP 加固</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-powershellpolicy-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">PowerShell 日志策略与执行策略体检</div><div class="enh-card-sub" title="只读读取 Windows PowerShell 与 PowerShell 7 的 ScriptBlockLogging、ModuleLogging、Transcription、ProtectedEventLogging 策略及执行策略（MachinePolicy/UserPolicy 优先于 HKCU/HKLM ShellIds）；显式关闭日志或日志策略已配置但缺脚本块日志为低关注；生效执行策略为 Unrestricted/Bypass 为中关注；未配置日志策略与执行策略时不告警；只读，不修改注册表/执行策略、不运行脚本、不加载 PowerShell 引擎、不联网。">只读检查 PowerShell 脚本块/模块/转录日志策略与生效执行策略。</div></div><span class="enh-pill" id="suite-powershellpolicy-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-powershellpolicy-scan">扫描 PowerShell 策略</button>
+            </div>
+            <div class="enh-muted" id="suite-powershellpolicy-summary">只读体检；不修改注册表/执行策略、不运行脚本、不加载 PowerShell 引擎、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-powershellpolicy-list"><div class="enh-empty">点击「扫描 PowerShell 策略」检查日志策略与执行策略</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-attacksurface-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Defender 攻击面缩减体检（CFA / 网络保护 / ASR）</div><div class="enh-card-sub" title="只读读取受控文件夹访问（EnableControlledFolderAccess）、网络保护（EnableNetworkProtection）与 ASR 规则（ExploitGuard_ASR_Rules / ASR\Rules）的策略键与本地键，策略优先于本地值；生效 CFA/网络保护为 0（关闭）为中关注、为 2（仅审核）或取值异常为低关注；ASR 全局开关为 0 为中关注，ASR 规则被禁用/仅审核/异常或存在 ASR 键但未配置规则为低关注；未配置键按系统默认不告警；只读，不修改注册表/Defender 设置、不调用 Defender 接口、不联网。">只读检查 Defender 受控文件夹访问、网络保护与攻击面缩减（ASR）规则配置。</div></div><span class="enh-pill" id="suite-attacksurface-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-attacksurface-scan">扫描攻击面缩减配置</button>
+            </div>
+            <div class="enh-muted" id="suite-attacksurface-summary">只读体检；不修改注册表/Defender 设置、不调用 Defender 接口、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-attacksurface-list"><div class="enh-empty">点击「扫描攻击面缩减配置」检查 CFA、网络保护与 ASR 规则</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-winlogonintegrity-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Winlogon 登录链完整性体检</div><div class="enh-card-sub" title="只读读取 HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon 的 Shell、Userinit 与 Notify 子键；Shell 不是标准 explorer.exe、Userinit 不是标准 userinit.exe 或追加额外命令、Notify 下存在子键为高关注；未配置/空值不告警；只读，不修改注册表、不加载 DLL、不执行任何程序、不联网。">只读检查 Winlogon Shell、Userinit 与 Notify 持久化入口是否被篡改。</div></div><span class="enh-pill" id="suite-winlogonintegrity-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-winlogonintegrity-scan">扫描 Winlogon 登录链</button>
+            </div>
+            <div class="enh-muted" id="suite-winlogonintegrity-summary">只读体检；不修改注册表、不加载 DLL、不执行任何程序、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-winlogonintegrity-list"><div class="enh-empty">点击「扫描 Winlogon 登录链」检查 Shell、Userinit 与 Notify</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-smartscreen-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">SmartScreen 与 Web 内容信誉体检</div><div class="enh-card-sub" title="只读读取组策略 EnableSmartScreen/ShellSmartScreenLevel、Explorer SmartScreenEnabled 与 AppHost EnableWebContentEvaluation；策略优先于 Explorer，策略显式关闭为高关注并只报根因，策略仅 Warn 或级别异常为低关注；策略缺失或无效时 Explorer Off 为高关注、Warn 或异常为低关注；AppHost 显式关闭为中关注、异常为低关注；未配置按系统默认不告警；只读，不修改注册表/浏览器策略、不访问网络、不调用 SmartScreen 云接口。">只读检查 SmartScreen 组策略、Explorer 筛选器与 Web 内容评估开关。</div></div><span class="enh-pill" id="suite-smartscreen-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-smartscreen-scan">扫描 SmartScreen 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-smartscreen-summary">只读体检；不修改注册表/浏览器策略、不访问网络、不调用 SmartScreen 云接口。</div>
+            <div class="enh-list enh-compact" id="suite-smartscreen-list"><div class="enh-empty">点击「扫描 SmartScreen 配置」检查策略与本地筛选器开关</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-nameresolution-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">LLMNR / NetBIOS / mDNS 名称解析体检</div><div class="enh-card-sub" title="只读读取 LLMNR 组策略 EnableMulticast（0 禁用/1 启用）、mDNS 配置 Dnscache\Parameters\EnableMdns（0 禁用/1 启用）与 NetBT 接口 NetbiosOptions（0 随 DHCP、1 启用、2 禁用）；未配置项按系统默认不告警，仅对显式启用或异常取值给出低关注提示；只读，不修改注册表或网络适配器、不发送 LLMNR/mDNS 查询、不访问网络。">只读检查 LLMNR、NetBIOS over TCP/IP 与 mDNS 名称解析配置。</div></div><span class="enh-pill" id="suite-nameresolution-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-nameresolution-scan">扫描名称解析配置</button>
+            </div>
+            <div class="enh-muted" id="suite-nameresolution-summary">只读体检；不修改注册表或网络适配器、不发送 LLMNR/mDNS 查询、不访问网络。</div>
+            <div class="enh-list enh-compact" id="suite-nameresolution-list"><div class="enh-empty">点击「扫描名称解析配置」检查 LLMNR、NetBIOS 与 mDNS</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-networkdiscovery-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">网络发现与 WebDAV 客户端服务体检</div><div class="enh-card-sub" title="只读读取 WebClient、SSDPSRV、upnphost、FDResPub、fdPHost 服务 Start 注册表值；WebClient 自动启动为中关注（WebDAV/HTTP UNC 暴露面），SSDP/UPnP/功能发现服务自动启动合并为低关注提示，未安装/手动/禁用不告警，非 2/3/4 启动类型给低关注提示；只读，不启停服务、不修改注册表、不访问网络、不发起设备发现。">只读检查 WebDAV 客户端、SSDP/UPnP 与功能发现服务的启动类型。</div></div><span class="enh-pill" id="suite-networkdiscovery-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-networkdiscovery-scan">扫描网络发现服务</button>
+            </div>
+            <div class="enh-muted" id="suite-networkdiscovery-summary">只读体检；不启停服务、不修改注册表、不访问网络、不发起设备发现。</div>
+            <div class="enh-list enh-compact" id="suite-networkdiscovery-list"><div class="enh-empty">点击「扫描网络发现服务」检查 WebClient 与设备发现服务</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-ifeosecurity-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">IFEO 与 SilentProcessExit 劫持配置体检</div><div class="enh-card-sub" title="只读读取 HKLM 64/32 位视图 Image File Execution Options 的 Debugger、VerifierDlls、GlobalFlag 以及 SilentProcessExit 下的 MonitorProcess/ReportingMode；敏感系统进程或暂存/用户可写/远程路径配置为高关注，解释器 Debugger/SilentProcessExit 为需关注或高关注，普通受控调试配置仅低关注提示；不修改注册表、不加载 DLL、不执行程序、不联网。">只读检查 Image File Execution Options（Debugger / VerifierDlls / SilentProcessExit）劫持配置。</div></div><span class="enh-pill" id="suite-ifeosecurity-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-ifeosecurity-scan">扫描 IFEO 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-ifeosecurity-summary">只读体检；不修改注册表、不加载 DLL、不执行程序、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-ifeosecurity-list"><div class="enh-empty">点击「扫描 IFEO 配置」检查 Debugger、VerifierDlls 与 SilentProcessExit</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-proxysecurity-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">WinINET 代理与 PAC 自动配置体检</div><div class="enh-card-sub" title="只读读取 HKLM/HKCU 组策略及用户/机器 Internet Settings 的 ProxyEnable、ProxyServer、AutoConfigURL、AutoDetect、ProxyOverride；PAC 指向本地/UNC 路径或 URL 内嵌凭据为高关注，非策略 PAC/非常规协议/无效 URL 为需关注，回环代理/代理启用但无服务器为低关注，正常组策略 HTTPS PAC 不告警；不修改代理配置、不访问 PAC URL、不联网。">只读检查 WinINET 代理开关与 PAC 自动代理配置来源。</div></div><span class="enh-pill" id="suite-proxysecurity-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-proxysecurity-scan">扫描代理与 PAC 配置</button>
+            </div>
+            <div class="enh-muted" id="suite-proxysecurity-summary">只读体检；不修改代理配置、不访问 PAC URL、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-proxysecurity-list"><div class="enh-empty">点击「扫描代理与 PAC 配置」检查 WinINET 代理与自动代理配置</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-scripthost-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">Windows 脚本宿主与脚本文件关联体检</div><div class="enh-card-sub" title="只读读取 Windows Script Host Enabled 本地/组策略配置及 .vbs/.vbe/.js/.jse/.wsf/.wsh/.hta 默认宿主关联命令；关联指向高风险解释器、用户可写/临时/远程路径为高关注，默认打开方式为编辑器等非 WSH 宿主仅低关注提示；不修改注册表、不执行脚本、不联网。">只读检查 Windows Script Host 开关与脚本扩展名默认宿主关联是否被篡改。</div></div><span class="enh-pill" id="suite-scripthost-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-scripthost-scan">扫描脚本宿主关联</button>
+            </div>
+            <div class="enh-muted" id="suite-scripthost-summary">只读体检；不修改注册表、不执行脚本、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-scripthost-list"><div class="enh-empty">点击「扫描脚本宿主关联」检查 WSH 策略与 .vbs/.js/.hta 等文件关联</div></div>
+          </div>
+
+          <div class="panel-card" id="suite-autorunpolicy-card">
+            <div class="enh-card-head"><div><div class="enh-card-title">自动播放与自动运行策略体检</div><div class="enh-card-sub" title="只读读取 HKCU/HKLM 策略中的 NoAutorun、NoDriveTypeAutoRun、NoAutoplayfornonVolume 与 AutoPlayHandlers 的 DisableAutoplay；显式启用自动运行或未禁用可移动介质自动运行为需关注，未配置加固策略仅低关注提示；不修改策略、不挂载或扫描可移动介质、不联网。">只读检查自动播放与自动运行策略是否被显式开启或缺少加固。</div></div><span class="enh-pill" id="suite-autorunpolicy-pill">未扫描</span></div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="suite-autorunpolicy-scan">扫描自动播放策略</button>
+            </div>
+            <div class="enh-muted" id="suite-autorunpolicy-summary">只读体检；不修改策略、不挂载或扫描可移动介质、不联网。</div>
+            <div class="enh-list enh-compact" id="suite-autorunpolicy-list"><div class="enh-empty">点击「扫描自动播放策略」检查 AutoPlay/AutoRun 策略配置</div></div>
           </div>
         </section>
 
@@ -1806,295 +2033,7 @@
           </div>
         </section>
 
-        <!-- 计划扫描与历史 -->
-        <section class="panel-view" data-view="schedule" hidden>
-          <p class="panel-desc">
-            按本机时间自动发起快速/全盘扫描或套用已保存的扫描方案，并保留最近 200 次扫描摘要。
-            计划只在 DreamAV 主程序（含托盘）运行时生效，不会注册系统服务；退出后不会假装仍在防护。
-          </p>
-          <div class="schedule-stats">
-            <div class="schedule-stat"><b id="schedule-next">—</b><span>下一次运行</span></div>
-            <div class="schedule-stat"><b id="schedule-active">0</b><span>启用中的计划</span></div>
-            <div class="schedule-stat"><b id="history-runs">0</b><span>历史扫描</span></div>
-            <div class="schedule-stat"><b id="history-threats">0</b><span>历史威胁</span></div>
-          </div>
 
-          <div class="panel-card">
-            <div class="card-title">可移动盘
-              <span><button class="btn btn-ghost btn-sm" type="button" id="removable-autorun-audit">检查 autorun.inf</button>
-              <button class="btn btn-ghost btn-sm" type="button" id="removable-refresh">刷新</button></span>
-            </div>
-            <p class="panel-note">插入 U 盘/移动硬盘时自动提示；开启下方开关后，插入时自动做一次快速扫描。点「扫描」可手动查杀，点「安全弹出」走系统弹出流程；「检查 autorun.inf」只读识别自动运行入口，不执行盘内程序。</p>
-            <label class="check"><input type="checkbox" id="removable-auto" /><span>插入后自动快速扫描</span></label>
-            <div class="removable-list" id="removable-list">
-              <p class="panel-note">正在检测可移动盘…</p>
-            </div>
-            <div class="removable-list" id="removable-autorun-list"></div>
-          </div>
-
-          <div class="panel-card" id="hardening-audit-card">
-            <div class="card-title">服务与 Hosts 加固巡检
-              <span><span class="startup-badge" id="service-audit-badge">未巡检</span>
-              <button class="btn btn-ghost btn-sm" type="button" id="service-audit-refresh">巡检服务</button>
-              <button class="btn btn-ghost btn-sm" type="button" id="hosts-audit-refresh">检查 Hosts</button></span>
-            </div>
-            <p class="panel-note" id="hardening-audit-summary">只读巡检 Windows 服务/驱动配置与 hosts 文件：识别未加引号服务路径、用户可写目录服务、可疑脚本命令、敏感域名劫持与 hosts 路径篡改；不启停服务、不修改注册表或 hosts。</p>
-            <div class="guard-events" id="service-audit-list"><p class="panel-note">点击「巡检服务」开始只读检查。</p></div>
-            <div class="guard-events" id="hosts-audit-list"></div>
-            <details class="rule-editor" id="hardening-more-audit">
-              <summary>更多只读巡检：计划任务 / 启动劫持 / 启动项风险 / Shell 扩展与 BHO / COM 服务器劫持 / 文件关联 / 网络配置 / SMB 共享 / 驱动服务 / 注入与调试配置 / UAC 提权与辅助功能 / 网络协议栈与网络提供程序 / 防火墙与端口转发 / 远程访问与 OpenSSH / 凭据暴露面 / PowerShell 配置与日志 / 登录自动执行点 / 应用兼容性垫片 / svchost 托管服务 / 待重启文件操作 / Firefox 策略与配置 / 浏览器策略与扩展 / 浏览器本机消息宿主 / DNS 与 NRPT / 默认路由与 ARP / 持久化 / 安全基线 / WMI 订阅 / 环境变量 / 受信任根证书 / Office 宏与加载项</summary>
-              <div class="card-title">计划任务
-                <span><span class="startup-badge" id="task-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="task-audit-refresh">巡检计划任务</button></span>
-              </div>
-              <p class="panel-note" id="task-audit-summary">只读解析 Windows 计划任务定义：识别用户可写目录动作、脚本宿主/下载/隐藏窗口/编码参数、隐藏任务、UNC/相对路径与损坏项；不注册、不运行、不删除任务，不调用 schtasks。</p>
-              <div class="guard-events" id="task-audit-list"><p class="panel-note">点击「巡检计划任务」开始只读检查。</p></div>
-              <div class="card-title">启动劫持
-                <span><span class="startup-badge" id="hijack-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="hijack-audit-refresh">检查启动劫持</button></span>
-              </div>
-              <p class="panel-note" id="hijack-audit-summary">只读检查 IFEO Debugger/SilentProcessExit、Winlogon Shell/Userinit/Notify、AppInit_DLLs、CMD AutoRun 与登录脚本；不修改注册表、不加载 DLL、不执行命令。</p>
-              <div class="guard-events" id="hijack-audit-list"><p class="panel-note">点击「检查启动劫持」开始只读检查。</p></div>
-              <div class="card-title">启动项风险
-                <span><span class="startup-badge" id="startup-risk-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="startup-risk-refresh">检查启动项</button></span>
-              </div>
-              <p class="panel-note" id="startup-risk-summary">只读检查注册表 Run/RunOnce（含 WOW6432/Policies）与启动目录项（含 .lnk 目标解析）：识别临时/公共目录、用户可写脚本、脚本宿主编码/隐藏/下载命令、远程路径与失效项；不修改或禁用启动项、不执行命令、不加载 DLL。</p>
-              <div class="guard-events" id="startup-risk-list"><p class="panel-note">点击「检查启动项」开始只读检查。</p></div>
-              <div class="card-title">Shell 扩展与 BHO 劫持
-                <span><span class="startup-badge" id="shellex-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="shellex-audit-refresh">检查 Shell 扩展</button></span>
-              </div>
-              <p class="panel-note" id="shellex-audit-summary">只读检查资源管理器右键菜单/属性页/拖放处理程序、ShellExecuteHooks、ShellIconOverlayIdentifiers 与浏览器辅助对象（BHO）：解析 CLSID 的 InprocServer32/LocalServer32，识别暂存目录、远程 UNC/URL、用户可写目录、未限定路径与 HKCU 覆盖 HKLM 的不同 DLL；不加载 DLL、不修改注册表。</p>
-              <div class="guard-events" id="shellex-audit-list"><p class="panel-note">点击「检查 Shell 扩展」开始只读检查。</p></div>
-              <div class="card-title">文件关联
-                <span><span class="startup-badge" id="assoc-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="assoc-audit-refresh">检查文件关联</button></span>
-              </div>
-              <p class="panel-note" id="assoc-audit-summary">只读检查 exe/com/bat/cmd/scr/pif/lnk/reg/hta 的扩展名默认类与打开命令：识别被改为脚本宿主/用户可写目录/UNC 远程路径的命令；不修改注册表、不执行命令。</p>
-              <div class="guard-events" id="assoc-audit-list"><p class="panel-note">点击「检查文件关联」开始只读检查。</p></div>
-              <div class="card-title">网络配置
-                <span><span class="startup-badge" id="netcfg-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-audit-refresh">检查网络配置</button></span>
-              </div>
-              <p class="panel-note" id="netcfg-audit-summary">只读检查系统代理/PAC 自动配置脚本、机器级 WinHTTP 代理、代理环境变量（HTTP_PROXY 等）、Winsock LSP 分层服务与 Winsock 命名空间提供程序（NSP）DLL：识别远程 PAC、用户可写 PAC、外部/SOCKS/本机代理、异常代理环境变量与用户可写或非系统目录 LSP/NSP；不修改代理或网络配置、不加载 DLL、不发网络请求。每次检查会记录配置快照并留痕后续变更。</p>
-              <div class="guard-events" id="netcfg-audit-list"><p class="panel-note">点击「检查网络配置」开始只读检查。</p></div>
-              <div class="card-title">网络配置变更记录
-                <span><span class="startup-badge" id="netcfg-history-badge">未加载</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-history-refresh">刷新变更记录</button></span>
-              </div>
-              <p class="panel-note" id="netcfg-history-summary">记录代理/PAC、Winsock LSP、Winsock 命名空间提供程序（NSP）、WinHTTP、DNS、NRPT、IPv4 默认路由、网关 ARP 与 hosts 的快照变化；变更者优先读取 Windows 安全日志 4657 / Sysmon 13，未检测到时明确标注未归因，不编造操作者。</p>
-              <div class="guard-events" id="netcfg-history-list"><p class="panel-note">点击「刷新变更记录」查看最近变更。</p></div>
-              <div class="card-title">SMB 共享与安全设置
-                <span><span class="startup-badge" id="smb-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="smb-audit-refresh">检查 SMB 暴露</button></span>
-              </div>
-              <p class="panel-note" id="smb-audit-summary">只读检查本机 SMB 共享（路径、是否内置管理共享与共享级 ACL）与 SMB 服务端/客户端/LSA 安全参数：识别暴露磁盘根目录/Windows/用户配置目录的共享、Guest/匿名或 Everyone 过宽授权、未强制 SMB 签名、不安全来宾登录、空会话与明文密码/弱 NTLM 设置；不修改共享/ACL/注册表、不连接远端共享、不发网络探测请求。</p>
-              <div class="guard-events" id="smb-audit-list"><p class="panel-note">点击「检查 SMB 暴露」开始只读检查。</p></div>
-              <div class="card-title">驱动服务
-                <span><span class="startup-badge" id="driver-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="driver-audit-refresh">检查驱动服务</button></span>
-              </div>
-              <p class="panel-note" id="driver-audit-summary">只读检查 Windows 内核/文件系统/识别器驱动服务的注册表 ImagePath 与 Start：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、带命令行参数或脚本宿主、非标准目录驱动及残留失效项；不加载或卸载驱动、不启动或停止服务、不修改注册表。</p>
-              <div class="guard-events" id="driver-audit-list"><p class="panel-note">点击「检查驱动服务」开始只读检查。</p></div>
-              <div class="card-title">注入与调试配置
-                <span><span class="startup-badge" id="injection-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="injection-audit-refresh">检查注入与调试配置</button></span>
-              </div>
-              <p class="panel-note" id="injection-audit-summary">只读检查 AppCertDlls 注入 DLL、AeDebug 崩溃调试器（64/32 位与当前用户）、WER LocalDumps 本地转储目录（全局/按映像）与 BootExecute 启动执行项：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、脚本宿主与非标准自定义路径；系统默认配置视为正常，按映像转储只对系统/高权限进程告警。不修改注册表、不加载 DLL、不执行调试器、不触发崩溃转储。</p>
-              <div class="guard-events" id="injection-audit-list"><p class="panel-note">点击「检查注入与调试配置」开始只读检查。</p></div>
-              <div class="card-title">UAC 提权与辅助功能
-                <span><span class="startup-badge" id="uac-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="uac-audit-refresh">检查 UAC 与辅助功能</button></span>
-              </div>
-              <p class="panel-note" id="uac-audit-summary">只读检查 HKCU/HKLM 高风险文件类型与协议（ms-settings、mscfile、exefile、cmdfile、batfile、piffile、comfile、scrfile、lnkfile、Folder、* 的 runas）的 Shell 命令覆盖，以及 sethc/osk/utilman/magnify/narrator/AtBroker/DisplaySwitch/charmap 等登录界面辅助功能系统程序的 catalog 签名、发布者与版本 OriginalFilename：识别 fodhelper/eventvwr 等 UAC 绕过覆盖、用户可写/临时/远程命令与 cmd.exe 替换粘滞键后门；不修改注册表、不替换或删除文件、不执行命令。</p>
-              <div class="guard-events" id="uac-audit-list"><p class="panel-note">点击「检查 UAC 与辅助功能」开始只读检查。</p></div>
-              <div class="card-title">网络协议栈与网络提供程序
-                <span><span class="startup-badge" id="network-stack-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="network-stack-audit-refresh">检查网络协议栈</button></span>
-              </div>
-              <p class="panel-note" id="network-stack-audit-summary">只读检查 LLMNR/mDNS 多播名称解析策略、各接口 NetBIOS over TCP/IP 与 NetBT 全局参数、IPv6 过渡隧道（DisabledComponents 与 Teredo/6to4/ISATAP 服务启动类型）、网络提供程序顺序 ProviderOrder 及其 ProviderPath、64/32 位 Netsh 辅助 DLL：识别组播名称解析投毒/NTLM 中继面、用户可写/临时/远程/脚本宿主路径与非内置网络提供程序；不修改注册表或网络设置、不加载 DLL、不执行 netsh 或任何命令、不发起网络请求。</p>
-              <div class="guard-events" id="network-stack-audit-list"><p class="panel-note">点击「检查网络协议栈」开始只读检查。</p></div>
-              <div class="card-title">持久化位置
-                <span><span class="startup-badge" id="persist-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="persist-audit-refresh">检查持久化</button></span>
-              </div>
-              <p class="panel-note" id="persist-audit-summary">只读检查 LSA 安全/认证/通知包、凭据提供程序与打印监视器/处理器 DLL：识别用户可写目录、UNC/远程路径、可疑脚本命令与未知密码筛选器；不修改注册表、不加载 DLL、不执行命令。</p>
-              <div class="guard-events" id="persist-audit-list"><p class="panel-note">点击「检查持久化」开始只读检查。</p></div>
-              <div class="card-title">系统安全基线
-                <span><span class="startup-badge" id="baseline-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="baseline-audit-refresh">检查安全基线</button></span>
-              </div>
-              <p class="panel-note" id="baseline-audit-summary">只读检查 UAC、Defender 策略与排除项、SmartScreen、防火墙配置文件、SMBv1、RDP/NLA、PowerShell 执行策略与 LSA 保护，并给出可操作加固建议；不修改系统设置。</p>
-              <div class="guard-events" id="baseline-audit-list"><p class="panel-note">点击「检查安全基线」开始只读检查。</p></div>
-              <div class="card-title">WMI 事件订阅
-                <span><span class="startup-badge" id="wmi-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="wmi-audit-refresh">检查 WMI 订阅</button></span>
-              </div>
-              <p class="panel-note" id="wmi-audit-summary">只读查询 root/subscription 的 WMI 事件过滤器、事件消费者与绑定关系：识别命令行消费者、脚本消费者、可疑参数与用户可写路径；Windows 内置 SCM 事件日志订阅视为正常。不创建/修改/删除订阅、不执行消费者命令或脚本。</p>
-              <div class="guard-events" id="wmi-audit-list"><p class="panel-note">点击「检查 WMI 订阅」开始只读检查。</p></div>
-              <div class="card-title">PATH 与环境变量
-                <span><span class="startup-badge" id="path-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="path-audit-refresh">检查 PATH/环境变量</button></span>
-              </div>
-              <p class="panel-note" id="path-audit-summary">只读检查系统/用户 PATH、ComSpec/SystemRoot/windir/PATHEXT/PSModulePath 与 App Paths 注册项：识别系统 PATH 中的用户可写目录、UNC/相对路径/空条目、被篡改的命令解释器与受保护程序名覆盖；不修改注册表或环境变量、不执行命令。</p>
-              <div class="guard-events" id="path-audit-list"><p class="panel-note">点击「检查 PATH/环境变量」开始只读检查。</p></div>
-              <div class="card-title">DNS / NRPT / 浏览器安全 DNS
-                <span><span class="startup-badge" id="dns-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="dns-audit-refresh">检查 DNS/NRPT</button></span>
-              </div>
-              <p class="panel-note" id="dns-audit-summary">只读检查各网卡 IPv4/IPv6 DNS（静态与 DHCP 下发）、全局/组策略 DNS 覆盖、NRPT 名称解析策略与 Edge/Chrome 安全 DNS（DoH）：识别回环 DNS、全局/组策略覆盖、通配或敏感域名 NRPT 劫持规则与外部 DoH 配置；不修改注册表或浏览器设置、不发起 DNS/网络请求。</p>
-              <div class="guard-events" id="dns-audit-list"><p class="panel-note">点击「检查 DNS/NRPT」开始只读检查。</p></div>
-              <div class="card-title">默认路由与 ARP 网关
-                <span><span class="startup-badge" id="route-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="route-audit-refresh">检查路由/ARP</button></span>
-              </div>
-              <p class="panel-note" id="route-audit-summary">只读检查 IPv4 默认路由、接口地址与 ARP 邻居缓存：识别下一跳不在本地子网的异常默认路由、网关 MAC 同时对应其他 IP（ARP 欺骗线索）、同一 IP 跨接口 MAC 冲突与静态网关 ARP 项；不修改路由表、不发送 ARP 请求、不加载驱动。</p>
-              <div class="guard-events" id="route-audit-list"><p class="panel-note">点击「检查路由/ARP」开始只读检查。</p></div>
-              <div class="card-title">浏览器策略与扩展
-                <span><span class="startup-badge" id="browser-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="browser-audit-refresh">检查浏览器劫持</button></span>
-              </div>
-              <p class="panel-note" id="browser-audit-summary">只读检查 Edge/Chrome 策略（强制主页/启动页、强制安装扩展、浏览器级代理、DoH）与配置文件中的扩展：识别非官方更新源/解包扩展及可疑策略；不修改浏览器设置、不联网、不执行扩展代码。</p>
-              <div class="guard-events" id="browser-audit-list"><p class="panel-note">点击「检查浏览器劫持」开始只读检查。</p></div>
-              <div class="card-title">COM 服务器劫持（HKCU 覆盖）
-                <span><span class="startup-badge" id="com-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="com-audit-refresh">检查 COM 劫持</button></span>
-              </div>
-              <p class="panel-note" id="com-audit-summary">只读枚举当前用户 COM 服务器注册（HKCU 64/32 位视图）并与 HKLM 同 CLSID 比对：识别 HKCU 覆盖 HKLM 的 CLSID 劫持、用户可写目录/临时目录/UNC 远程路径/脚本宿主服务器，以及失效注册；不修改注册表、不加载 DLL、不实例化 COM、不执行命令。</p>
-              <div class="guard-events" id="com-audit-list"><p class="panel-note">点击「检查 COM 劫持」开始只读检查。</p></div>
-              <div class="card-title">防火墙与端口转发
-                <span><span class="startup-badge" id="fw-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="fw-audit-refresh">检查防火墙/端口转发</button></span>
-              </div>
-              <p class="panel-note" id="fw-audit-summary">只读检查 Windows 防火墙已启用的入站允许规则与 netsh portproxy 端口转发：识别脚本宿主/临时目录入站放行、任意程序开放高危端口（RDP/SMB/RPC/SSH/WinRM 等）、无限制入站规则与异常端口转发；不调用 netsh、不修改或删除规则、不探测端口。</p>
-              <div class="guard-events" id="fw-audit-list"><p class="panel-note">点击「检查防火墙/端口转发」开始只读检查。</p></div>
-              <div class="card-title">浏览器本机消息宿主
-                <span><span class="startup-badge" id="nm-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="nm-audit-refresh">检查本机消息宿主</button></span>
-              </div>
-              <p class="panel-note" id="nm-audit-summary">只读枚举 Chrome/Edge/Firefox/Chromium/Brave 的 NativeMessagingHosts 注册表（HKLM/HKCU、64/32 位视图）并解析宿主清单 JSON：识别暂存/公共目录、UNC/远程路径、脚本宿主/批处理宿主、用户可写目录宿主、机器级用户可写清单、通配符允许来源与 HKCU 覆盖 HKLM；不修改注册表或清单、不执行宿主程序、不启动浏览器、不联网。</p>
-              <div class="guard-events" id="nm-audit-list"><p class="panel-note">点击「检查本机消息宿主」开始只读检查。</p></div>
-              <div class="card-title">远程访问与 OpenSSH
-                <span><span class="startup-badge" id="ra-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="ra-audit-refresh">检查远程访问</button></span>
-              </div>
-              <p class="panel-note" id="ra-audit-summary">只读检查 RDP（启用状态/NLA/安全层/加密级别/端口）、远程协助、WinRM/RemoteRegistry/Telnet 服务启动类型与 WSMan 未加密/Basic 认证、OpenSSH sshd_config（root 登录/口令认证/空口令/GatewayPorts/StrictModes/AuthorizedKeysFile）与授权公钥（弱 RSA/DSA、强制命令、通配来源、管理员密钥）；不修改配置、不启停服务、不连接远程主机、不做 SSH 握手。</p>
-              <div class="guard-events" id="ra-audit-list"><p class="panel-note">点击「检查远程访问」开始只读检查。</p></div>
-              <div class="card-title">凭据暴露面
-                <span><span class="startup-badge" id="cred-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="cred-audit-refresh">检查凭据暴露</button></span>
-              </div>
-              <p class="panel-note" id="cred-audit-summary">只读检查 Winlogon 自动登录（AutoAdminLogon/DefaultPassword 明文口令）、WDigest UseLogonCredential 明文缓存与 Panther/Sysprep 无人值守安装文件残留凭据（Password/AdministratorPassword/cpassword）：报告与界面不回显任何口令原文，不解析 DOCTYPE/ENTITY；不修改注册表或文件、不执行命令、不联网。</p>
-              <div class="guard-events" id="cred-audit-list"><p class="panel-note">点击「检查凭据暴露」开始只读检查。</p></div>
-              <div class="card-title">PowerShell 配置与日志
-                <span><span class="startup-badge" id="ps-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="ps-audit-refresh">检查 PS 配置</button></span>
-              </div>
-              <p class="panel-note" id="ps-audit-summary">只读检查 Windows PowerShell / PowerShell 7 配置文件（AllUsers/CurrentUser profile.ps1 等，按高置信度指标识别 AMSI 绕过、Defender 排除/关闭保护、LSASS 转储/Mimikatz、下载执行调用链、-EncodedCommand/Base64、Reflection.Assembly 加载与超长 Base64 块，不回显脚本内容）、日志组策略与执行策略；不修改配置、不运行脚本、不加载 PowerShell 引擎、不联网。</p>
-              <div class="guard-events" id="ps-audit-list"><p class="panel-note">点击「检查 PS 配置」开始只读检查。</p></div>
-              <div class="card-title">登录自动执行点
-                <span><span class="startup-badge" id="la-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="la-audit-refresh">检查登录自动执行</button></span>
-              </div>
-              <p class="panel-note" id="la-audit-summary">只读检查 Active Setup StubPath（HKLM/HKCU、64/32 位视图，覆盖/用户可写/暂存/远程/脚本宿主）、屏幕保护程序 SCRNSAVE.EXE 与组策略登录/启动脚本（scripts.ini/psscripts.ini 引用及目录内脚本高置信指标）：识别登录阶段持久化与登录时执行的恶意脚本，脚本内容不回显；不修改注册表/文件、不执行命令、不加载 DLL、不联网。</p>
-              <div class="guard-events" id="la-audit-list"><p class="panel-note">点击「检查登录自动执行」开始只读检查。</p></div>
-              <div class="card-title">应用兼容性垫片
-                <span><span class="startup-badge" id="ac-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="ac-audit-refresh">检查兼容性垫片</button></span>
-              </div>
-              <p class="panel-note" id="ac-audit-summary">只读检查 AppCompatFlags 的 InstalledSDB 数据库路径、Custom 垫片引用（HKCU 自定义垫片、敏感系统程序目标、未知或缺失数据库）与 Layers 兼容层设置（远程目标、可自动提权程序的 RUNASADMIN、暂存/用户可写目录程序）：识别应用兼容性垫片持久化（MITRE T1546.011）与异常兼容层；不修改注册表/文件、不加载 SDB、不执行程序、不联网。</p>
-              <div class="guard-events" id="ac-audit-list"><p class="panel-note">点击「检查兼容性垫片」开始只读检查。</p></div>
-              <div class="card-title">svchost 托管服务
-                <span><span class="startup-badge" id="sh-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="sh-audit-refresh">检查 svchost 服务</button></span>
-              </div>
-              <p class="panel-note" id="sh-audit-summary">只读检查 svchost 托管服务的 Parameters\ServiceDll 路径（用户可写/暂存/远程 DLL、非标准目录、非 .dll 目标）与 Svchost 服务组成员清单（服务组缺失、服务不在组清单、成员服务并非 svchost 托管），识别 ServiceDll 劫持与服务配置篡改；不修改注册表/服务、不加载 DLL、不启停服务、不联网。</p>
-              <div class="guard-events" id="sh-audit-list"><p class="panel-note">点击「检查 svchost 服务」开始只读检查。</p></div>
-              <div class="card-title">待重启文件操作
-                <span><span class="startup-badge" id="po-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="po-audit-refresh">检查待重启操作</button></span>
-              </div>
-              <p class="panel-note" id="po-audit-summary">只读检查会话管理器 PendingFileRenameOperations / PendingFileRenameOperations2 待重启文件队列：待删除按目录聚合（系统核心目录删除提示），待移动逐条识别远程来源、临时/用户可写来源替换系统核心或安全软件文件、受信任来源更新替换等组合；不修改/清空队列、不注册新操作、不重启系统。</p>
-              <div class="guard-events" id="po-audit-list"><p class="panel-note">点击「检查待重启操作」开始只读检查。</p></div>
-              <div class="card-title">Firefox 策略与配置
-                <span><span class="startup-badge" id="ff-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="ff-audit-refresh">检查 Firefox</button></span>
-              </div>
-              <p class="panel-note" id="ff-audit-summary">只读检查 Firefox 策略（HKLM/HKCU Policies\Mozilla\Firefox 与安装目录 distribution\policies.json）与用户配置目录（prefs.js/user.js）：识别强制远端代理/PAC、强制扩展（非 Mozilla 源）、强制主页、DoH 策略、禁用更新，以及更新地址被改为非 Mozilla 主机、PAC 指向用户可写目录、关闭扩展签名校验、autoconfig 启动脚本、自定义 DoH 与 user.js 强制主页；不修改策略/配置/扩展、不启动浏览器、不联网。</p>
-              <div class="guard-events" id="ff-audit-list"><p class="panel-note">点击「检查 Firefox」开始只读检查。</p></div>
-              <div class="card-title">受信任根证书
-                <span><span class="startup-badge" id="cert-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="cert-audit-refresh">检查根证书</button></span>
-              </div>
-              <p class="panel-note" id="cert-audit-summary">只读枚举 Cert:\LocalMachine\Root 与 Cert:\CurrentUser\Root 受信任根证书：识别 MITM/抓包代理根（Yakit/Fiddler/Burp/机器名根等）、私有/测试根、未知自签名根、安全软件 TLS 审查根、SHA-1/弱密钥与过期/未生效证书；不导入/导出/删除证书、不修改信任库、不发起网络请求。</p>
-              <div class="guard-events" id="cert-audit-list"><p class="panel-note">点击「检查根证书」开始只读检查。</p></div>
-              <div class="card-title">Office 宏与加载项
-                <span><span class="startup-badge" id="office-audit-badge">未巡检</span>
-                <button class="btn btn-ghost btn-sm" type="button" id="office-audit-refresh">检查 Office 宏</button></span>
-              </div>
-              <p class="panel-note" id="office-audit-summary">只读检查 Office 宏安全设置（VBAWarnings/AccessVBOM/BlockContentExecutionFromInternet）、受信任位置（HKLM/HKCU/组策略）与 COM/VBA 加载项：识别启用所有宏不提示、受信任位置指向暂存/公共/网络/宽泛目录、用户可写目录自动加载项与启动目录 VBA 加载项；不修改 Office 设置、不注册/卸载加载项、不执行宏、不加载 DLL。</p>
-              <div class="guard-events" id="office-audit-list"><p class="panel-note">点击「检查 Office 宏」开始只读检查。</p></div>
-            </details>
-          </div>
-
-          <div class="panel-card">
-            <div class="card-title">新建计划</div>
-            <div class="schedule-form">
-              <label class="tc-sched-field"><span>计划名称</span><input class="path-input" id="schedule-name" placeholder="计划名称（例如：每天下班前快扫）" maxlength="60" /></label>
-              <label class="tc-sched-field"><span>重复</span><select class="select" id="schedule-kind">
-                <option value="daily">每天</option>
-                <option value="weekly">每周</option>
-              </select></label>
-              <label class="tc-sched-field"><span>时间</span><input class="path-input schedule-time" id="schedule-time" type="time" value="09:00" step="60" /></label>
-              <label class="tc-sched-field"><span>扫描模式</span><select class="select" id="schedule-mode" title="可选内置扫描模式，或套用扫描页「我的扫描方案」中保存的方案">
-                <option value="quick">快速扫描</option>
-                <option value="full">全盘深度扫描</option>
-                <option value="custom">指定目录</option>
-              </select></label>
-            </div>
-            <p class="schedule-plan-hint" id="schedule-plan-hint" hidden></p>
-            <input class="path-input schedule-targets" id="schedule-targets"
-                   placeholder="指定目录：每行一个路径（仅内置「指定目录」模式使用）"
-                   spellcheck="false" hidden />
-            <div class="schedule-weekdays" id="schedule-weekdays" hidden>
-              <label class="check"><input type="checkbox" value="0" /><span>一</span></label>
-              <label class="check"><input type="checkbox" value="1" /><span>二</span></label>
-              <label class="check"><input type="checkbox" value="2" /><span>三</span></label>
-              <label class="check"><input type="checkbox" value="3" /><span>四</span></label>
-              <label class="check"><input type="checkbox" value="4" /><span>五</span></label>
-              <label class="check"><input type="checkbox" value="5" /><span>六</span></label>
-              <label class="check"><input type="checkbox" value="6" /><span>日</span></label>
-            </div>
-            <div class="sandbox-actions">
-              <button class="btn btn-primary btn-sm" type="button" id="schedule-add">添加计划</button>
-              <button class="btn btn-ghost btn-sm" type="button" id="schedule-refresh">刷新</button>
-              <span class="panel-note" id="schedule-note"></span>
-            </div>
-          </div>
-
-          <div class="panel-card">
-            <div class="card-title">我的计划 <span class="guard-count" id="schedule-count">0</span></div>
-            <div class="schedule-list" id="schedule-list"><p class="panel-note">正在读取…</p></div>
-          </div>
-
-          <div class="panel-card">
-            <div class="card-title">扫描排除 <span class="guard-count" id="exclusion-count">0</span></div>
-            <p class="panel-note">排除的目录/文件不参与 GUI 和计划扫描；R3 主动防御不受影响。</p>
-            <div class="url-search-row">
-              <input class="path-input" id="exclusion-input" placeholder="绝对路径，例如 D:\VM\vms" spellcheck="false" />
-              <button class="btn btn-secondary btn-sm" type="button" id="exclusion-add">添加</button>
-            </div>
-            <div class="entry-list" id="exclusion-list"><p class="panel-note">还没有排除项。</p></div>
-          </div>
-
-          <div class="panel-card">
-            <div class="card-title">最近扫描
-              <button class="btn btn-ghost btn-sm" type="button" id="history-clear">清空历史</button>
-            </div>
-            <div class="history-list" id="history-list"><p class="panel-note">还没有扫描历史。</p></div>
-          </div>
-        </section>
 
         <!-- 启动项管理 -->
         <section class="panel-view" data-view="startup" hidden>
@@ -2164,17 +2103,26 @@
           </div>
         </section>
 
-        <!-- 主动防御（R3 用户态） -->
+        <!-- 主动防御（R3 用户态）：只保留防护状态与防护体检，其余配置在设置页 -->
         <section class="panel-view" data-view="guard" hidden>
           <p class="panel-desc">
-            R3 用户态主动防御监控文件落地、注册表、自启动、进程、服务/驱动、计划任务、浏览器设置与自我保护。首选后端可选微软 WESP 事件监控或自研 DreamAVKernel R0（进程阻止、注册表写前阻断、关键进程句柄保护与 self-PPL）；规则中心的命令行 / 注册表 / 文件规则在两种后端下统一生效。内存防护默认由 DreamAVKernel 内核扫描/结束（驱动未加载时显式回退 R3）；R0 文件防护独立运行，默认关闭。
+            R3 用户态主动防御监控文件落地、注册表、自启动、进程、服务/驱动、计划任务、浏览器设置与自我保护。首选后端可选微软 WESP 事件监控或自研 DreamAVKernel R0（进程阻止、注册表写前阻断、关键进程句柄保护）；规则中心的命令行 / 注册表 / 文件规则在两种后端下统一生效。内存防护默认由 DreamAVKernel 内核扫描/结束（驱动未加载时显式回退 R3）；R0 文件防护独立运行，默认关闭。
           </p>
-          <div class="subtabs" role="tablist" aria-label="主动防御分区">
-            <button class="subtab is-active" type="button" data-guard-tab="overview">概览</button>
-            <button class="subtab" type="button" data-guard-tab="defense">病毒防御</button>
-            <button class="subtab" type="button" data-guard-tab="driver">驱动后端</button>
-            <button class="subtab" type="button" data-guard-tab="network">网络 / ETW</button>
-            <button class="subtab" type="button" data-guard-tab="rules">规则中心</button>
+
+          <div class="panel-card guard-master-card" id="guard-master-card">
+            <div class="guard-master-row">
+              <div class="guard-master-copy">
+                <div class="card-title">主动防御开关
+                  <span class="status-chip" id="guard-master-chip"><span class="status-dot"></span><span id="guard-master-chip-text">未启动</span></span>
+                </div>
+                <p class="panel-note" id="guard-master-desc">打开后按「设置与关于 → 主动防御」里保存的策略启动防护；关闭会停止主动防御与 WESP。启停均会先弹窗确认。</p>
+              </div>
+              <label class="enh-switch guard-master-switch" title="开启 / 关闭主动防御">
+                <input type="checkbox" id="guard-master-toggle" role="switch" aria-label="主动防御开关" />
+                <span class="enh-switch-track"></span>
+                <span class="enh-switch-text" id="guard-master-label">已关闭</span>
+              </label>
+            </div>
           </div>
 
           <div class="panel-card" id="wesp-card">
@@ -2279,40 +2227,14 @@
           </div>
 
           <div class="panel-card" id="self-ppl-card">
-            <div class="card-title">实验性 PPL 近似自保护
-              <span class="startup-badge" id="self-ppl-badge">未读取</span>
+            <div class="card-title">旧版 self-PPL
+              <span class="startup-badge" id="self-ppl-badge">已停用</span>
             </div>
             <p class="panel-note">
-              仅作用于当前 DreamAV 进程。驱动直接改写 EPROCESS 的 Protection / SignatureLevel /
-              SectionSignatureLevel，让内核句柄访问判定把它当作 PPL；这不是 Microsoft PPL/ELAM 授权，
-              任何内核驱动都能改回去，可能影响该进程后续加载映像/动态代码。默认关闭，启用前会弹窗确认。
+              当前版本不修改 Windows 私有进程结构。守护进程的句柄保护使用独立的对象回调，不代表 Microsoft PPL 或 ELAM 授权。
             </p>
-            <div class="kv"><span>当前进程</span><b id="self-ppl-pid">—</b></div>
-            <div class="kv"><span>Protection / 签名</span><b id="self-ppl-values">—</b></div>
-            <div class="sandbox-actions">
-              <button class="btn btn-primary btn-sm" type="button" id="self-ppl-enable" disabled>启用实验性自保护</button>
-              <button class="btn btn-danger-ghost btn-sm" type="button" id="self-ppl-disable" disabled>关闭</button>
-              <button class="btn btn-ghost btn-sm" type="button" id="self-ppl-refresh">刷新</button>
-            </div>
-            <p class="panel-note" id="self-ppl-note">未加载 DreamAVKernel 时不可用。</p>
           </div>
 
-          <div class="panel-card" id="guard-health-card">
-            <div class="card-head-row">
-              <div class="card-title">防护体检</div>
-              <span class="health-grade" id="guard-health-grade">评估中</span>
-            </div>
-            <div class="health-overview" id="guard-health-overview">
-              <div class="health-emblem" id="guard-health-emblem" data-tone="neutral" aria-hidden="true">
-                <svg class="icon" aria-hidden="true"><use id="guard-health-emblem-use" href="#i-shield"/></svg>
-              </div>
-              <div class="health-summary-wrap">
-                <div class="health-summary" id="guard-health-summary">正在评估主动防御配置…</div>
-                <div class="health-sub" id="guard-health-sub">逐项检查运行状态、后端、模式、内存防护与规则覆盖，并给出处理建议</div>
-              </div>
-            </div>
-            <div class="health-checks" id="guard-health-checks"></div>
-          </div>
 
           <div class="panel-card" id="defense-posture-card">
             <div class="card-head-row">
@@ -2374,9 +2296,9 @@
             <label class="check"><input type="checkbox" id="guard-realtime" checked /><span>实时文件扫描：文件落地立即查杀（烛龙感染快速通道 + 完整引擎 + HVM 虚拟脱壳）</span></label>
             <label class="check"><input type="checkbox" id="guard-realtime-hvm" checked /><span>实时扫描启用 HVM 指令沙盘（对强壳/VM 壳 PE 虚拟脱壳并复核内存候选）</span></label>
             <label class="check"><input type="checkbox" id="guard-realtime-repair" checked /><span>感染型 PE 自动清毒：先把原件加密备份到隔离区，再清除病毒代码并把修复后的宿主写回原位（仅 protect 模式）</span></label>
-            <label class="check"><input type="checkbox" id="guard-self-ppl" checked /><span>self-only PPL-like 自保护（加载 DreamAVKernel 后自动启用当前 Guard 进程；实验性，非官方 PPL/ELAM）</span></label>
-            <label class="check"><input type="checkbox" id="guard-etw-ti" checked /><span>ETW-TI 内核行为源（需 DreamAVKernel；告警远程内存/线程操作，实验性）</span></label>
-            <label class="check"><input type="checkbox" id="guard-vulnerable-driver" /><span>漏洞驱动拦截（BYOVD；需 DreamAVKernel 0.13.11+，按名单与路径拒绝驱动服务加载）</span></label>
+            <label class="check"><input type="checkbox" id="guard-self-ppl" checked /><span>守护进程句柄保护（需兼容的 DreamAVKernel 对象回调，非 PPL）</span></label>
+            <label class="check"><input type="checkbox" id="guard-etw-ti" disabled /><span>ETW-TI 实验性采集已停用（普通 ETW 进程监控不受影响）</span></label>
+            <label class="check"><input type="checkbox" id="guard-vulnerable-driver" /><span>漏洞驱动策略（需兼容的 DreamAVKernel；可阻止命中的服务 ImagePath 写入，映像加载后命中仅告警）</span></label>
             <label class="check"><input type="checkbox" id="guard-r0-block" /><span>高置信判定联动 R0 精确阻止（需 DreamAVKernel；把不可信调用方加入进程阻止名单）</span></label>
             <label class="check"><input type="checkbox" id="guard-r0-registry" /><span>系统加固注册表 R0 写前阻断（需 DreamAVKernel；命中的加固键在写入前被拒绝）</span></label>
             <label class="check"><input type="checkbox" id="guard-key-process" /><span>关键进程句柄保护（R0 对象回调保护 LSASS 等 System32 关键进程，并默认保护 DreamAV 自身）</span></label>
@@ -2740,10 +2662,10 @@
             <div class="card-title">ETW / ETW-TI
               <span><button class="btn btn-ghost btn-sm" type="button" id="etw-refresh">刷新</button></span>
             </div>
-            <p class="panel-note">此页通过 logman/tracerpt 捕获 ETW provider。Guard 的进程启动监控在管理员且实时 sidecar 随包时优先走 ETW，失败自动回退 psutil 轮询。ETW-TI 是受保护提供程序，测试模式下也可能返回拒绝访问；不会伪造事件。</p>
+            <p class="panel-note">此页通过 logman/tracerpt 捕获普通 ETW 事件。ETW-TI 是受保护的提供程序，检测到它不代表可以订阅；该采集路径已停用。</p>
             <div class="guard-form">
               <select class="select" id="etw-provider">
-                <option value="etw-ti">ETW-TI</option>
+                <option value="kernel-process">进程事件（Kernel-Process）</option>
                 <option value="sysmon">Sysmon</option>
                 <option value="powershell">PowerShell</option>
               </select>
@@ -2867,6 +2789,7 @@
 
           <div class="panel-card" id="guard-status-card">
             <div class="card-title">防护状态</div>
+            <p class="panel-note" id="guard-status-verdict" style="margin:2px 0 8px;">正在读取防护状态…</p>
             <div class="kv"><span>运行</span><b id="guard-running">—</b></div>
             <div class="kv"><span>R0 内核</span><b id="guard-r0">—</b></div>
             <div class="kv"><span>管理员</span><b id="guard-admin">—</b></div>
@@ -3153,7 +3076,7 @@
             </div>
           </section>
           <details class="tool-group tool-group-fold" data-tool-group="protect" id="tool-group-protect">
-            <summary><span>防护与隐私</span><small>文件保护、高级防护、安全体验与网址库</small></summary>
+            <summary><span>防护与隐私</span><small>文件保护、安全体验、网址库与安全加固</small></summary>
             <div class="tool-grid">
               <button class="tool-link" type="button" data-toolbox-target="fileprotect" data-tool-search="高级文件保护 fileprotect 文件 权限 加密 过滤">
                 <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-fileprotect"/></svg></span>
@@ -3163,11 +3086,6 @@
               <button class="tool-link" type="button" data-toolbox-target="suite" data-tool-search="安全体验中心 场景 免打扰 保险库 解除占用 邮件 隐私 通知 右键">
                 <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-compass"/></svg></span>
                 <span class="tool-link-copy"><b>安全体验中心</b><small>场景免打扰、保险库、邮件与隐私工具</small></span>
-                <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
-              </button>
-              <button class="tool-link" type="button" data-toolbox-target="advanced" data-tool-search="高级防护中心 安装拦截 驱动控制 程序执行 零信任 网络 密码 清理 插件">
-                <span class="tool-link-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
-                <span class="tool-link-copy"><b>高级防护中心</b><small>细粒度规则、隐私与系统防护</small></span>
                 <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
               </button>
               <button class="tool-link" type="button" data-toolbox-target="urls" data-tool-search="恶意网址库 urls 网址 域名 钓鱼 拦截">
@@ -3200,9 +3118,220 @@
                 <span class="tool-link-copy"><b>SandboxCatch</b><small>沙箱联动与云镜动态分析</small></span>
                 <svg class="icon tool-link-arrow" aria-hidden="true"><use href="#i-chevron-right"/></svg>
               </button>
+              <button class="tool-link" type="button" id="tool-link-hardening-legacy" hidden disabled aria-hidden="true">安全加固（已迁入设置页）</button>
             </div>
           </details>
           <p class="ws-empty" id="toolbox-empty" hidden>没有匹配的工具，换一个关键词试试。</p>
+        </section>
+
+        <!-- 安全加固（工具箱 · 防护与隐私） -->
+        <section class="panel-view" data-view="hardening" hidden>
+          <p class="panel-desc">只读巡检 Windows 服务/驱动、Hosts 文件，以及计划任务、启动项、Shell 扩展、网络配置、浏览器策略与安全基线等加固面；不启停服务、不修改注册表或系统设置、不加载驱动。</p>
+          <div class="panel-card" id="hardening-audit-card">
+            <div class="card-title">服务与 Hosts 加固巡检
+              <span><span class="startup-badge" id="service-audit-badge">未巡检</span>
+              <button class="btn btn-ghost btn-sm" type="button" id="service-audit-refresh">巡检服务</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="hosts-audit-refresh">检查 Hosts</button></span>
+            </div>
+            <p class="panel-note" id="hardening-audit-summary">只读巡检 Windows 服务/驱动配置与 hosts 文件：识别未加引号服务路径、用户可写目录服务、可疑脚本命令、敏感域名劫持与 hosts 路径篡改；不启停服务、不修改注册表或 hosts。</p>
+            <div class="guard-events" id="service-audit-list"><p class="panel-note">点击「巡检服务」开始只读检查。</p></div>
+            <div class="guard-events" id="hosts-audit-list"></div>
+            <details class="rule-editor" id="hardening-more-audit">
+              <summary>更多只读巡检：计划任务 / 启动劫持 / 启动项风险 / Shell 扩展与 BHO / COM 服务器劫持 / 文件关联 / 网络配置 / SMB 共享 / 驱动服务 / 注入与调试配置 / UAC 提权与辅助功能 / 网络协议栈与网络提供程序 / 防火墙与端口转发 / 远程访问与 OpenSSH / 凭据暴露面 / PowerShell 配置与日志 / 登录自动执行点 / 应用兼容性垫片 / svchost 托管服务 / 待重启文件操作 / Firefox 策略与配置 / 浏览器策略与扩展 / 浏览器本机消息宿主 / DNS 与 NRPT / 默认路由与 ARP / 持久化 / 安全基线 / WMI 订阅 / 环境变量 / 受信任根证书 / Office 宏与加载项</summary>
+              <div class="card-title">计划任务
+                <span><span class="startup-badge" id="task-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="task-audit-refresh">巡检计划任务</button></span>
+              </div>
+              <p class="panel-note" id="task-audit-summary">只读解析 Windows 计划任务定义：识别用户可写目录动作、脚本宿主/下载/隐藏窗口/编码参数、隐藏任务、UNC/相对路径与损坏项；不注册、不运行、不删除任务，不调用 schtasks。</p>
+              <div class="guard-events" id="task-audit-list"><p class="panel-note">点击「巡检计划任务」开始只读检查。</p></div>
+              <div class="card-title">启动劫持
+                <span><span class="startup-badge" id="hijack-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="hijack-audit-refresh">检查启动劫持</button></span>
+              </div>
+              <p class="panel-note" id="hijack-audit-summary">只读检查 IFEO Debugger/SilentProcessExit、Winlogon Shell/Userinit/Notify、AppInit_DLLs、CMD AutoRun 与登录脚本；不修改注册表、不加载 DLL、不执行命令。</p>
+              <div class="guard-events" id="hijack-audit-list"><p class="panel-note">点击「检查启动劫持」开始只读检查。</p></div>
+              <div class="card-title">启动项风险
+                <span><span class="startup-badge" id="startup-risk-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="startup-risk-refresh">检查启动项</button></span>
+              </div>
+              <p class="panel-note" id="startup-risk-summary">只读检查注册表 Run/RunOnce（含 WOW6432/Policies）与启动目录项（含 .lnk 目标解析）：识别临时/公共目录、用户可写脚本、脚本宿主编码/隐藏/下载命令、远程路径与失效项；不修改或禁用启动项、不执行命令、不加载 DLL。</p>
+              <div class="guard-events" id="startup-risk-list"><p class="panel-note">点击「检查启动项」开始只读检查。</p></div>
+              <div class="card-title">Shell 扩展与 BHO 劫持
+                <span><span class="startup-badge" id="shellex-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="shellex-audit-refresh">检查 Shell 扩展</button></span>
+              </div>
+              <p class="panel-note" id="shellex-audit-summary">只读检查资源管理器右键菜单/属性页/拖放处理程序、ShellExecuteHooks、ShellIconOverlayIdentifiers 与浏览器辅助对象（BHO）：解析 CLSID 的 InprocServer32/LocalServer32，识别暂存目录、远程 UNC/URL、用户可写目录、未限定路径与 HKCU 覆盖 HKLM 的不同 DLL；不加载 DLL、不修改注册表。</p>
+              <div class="guard-events" id="shellex-audit-list"><p class="panel-note">点击「检查 Shell 扩展」开始只读检查。</p></div>
+              <div class="card-title">文件关联
+                <span><span class="startup-badge" id="assoc-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="assoc-audit-refresh">检查文件关联</button></span>
+              </div>
+              <p class="panel-note" id="assoc-audit-summary">只读检查 exe/com/bat/cmd/scr/pif/lnk/reg/hta 的扩展名默认类与打开命令：识别被改为脚本宿主/用户可写目录/UNC 远程路径的命令；不修改注册表、不执行命令。</p>
+              <div class="guard-events" id="assoc-audit-list"><p class="panel-note">点击「检查文件关联」开始只读检查。</p></div>
+              <div class="card-title">网络配置
+                <span><span class="startup-badge" id="netcfg-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-audit-refresh">检查网络配置</button></span>
+              </div>
+              <p class="panel-note" id="netcfg-audit-summary">只读检查系统代理/PAC 自动配置脚本、机器级 WinHTTP 代理、代理环境变量（HTTP_PROXY 等）、Winsock LSP 分层服务与 Winsock 命名空间提供程序（NSP）DLL：识别远程 PAC、用户可写 PAC、外部/SOCKS/本机代理、异常代理环境变量与用户可写或非系统目录 LSP/NSP；不修改代理或网络配置、不加载 DLL、不发网络请求。每次检查会记录配置快照并留痕后续变更。</p>
+              <div class="guard-events" id="netcfg-audit-list"><p class="panel-note">点击「检查网络配置」开始只读检查。</p></div>
+              <div class="card-title">网络配置变更记录
+                <span><span class="startup-badge" id="netcfg-history-badge">未加载</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="netcfg-history-refresh">刷新变更记录</button></span>
+              </div>
+              <p class="panel-note" id="netcfg-history-summary">记录代理/PAC、Winsock LSP、Winsock 命名空间提供程序（NSP）、WinHTTP、DNS、NRPT、IPv4 默认路由、网关 ARP 与 hosts 的快照变化；变更者优先读取 Windows 安全日志 4657 / Sysmon 13，未检测到时明确标注未归因，不编造操作者。</p>
+              <div class="guard-events" id="netcfg-history-list"><p class="panel-note">点击「刷新变更记录」查看最近变更。</p></div>
+              <div class="card-title">SMB 共享与安全设置
+                <span><span class="startup-badge" id="smb-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="smb-audit-refresh">检查 SMB 暴露</button></span>
+              </div>
+              <p class="panel-note" id="smb-audit-summary">只读检查本机 SMB 共享（路径、是否内置管理共享与共享级 ACL）与 SMB 服务端/客户端/LSA 安全参数：识别暴露磁盘根目录/Windows/用户配置目录的共享、Guest/匿名或 Everyone 过宽授权、未强制 SMB 签名、不安全来宾登录、空会话与明文密码/弱 NTLM 设置；不修改共享/ACL/注册表、不连接远端共享、不发网络探测请求。</p>
+              <div class="guard-events" id="smb-audit-list"><p class="panel-note">点击「检查 SMB 暴露」开始只读检查。</p></div>
+              <div class="card-title">驱动服务
+                <span><span class="startup-badge" id="driver-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="driver-audit-refresh">检查驱动服务</button></span>
+              </div>
+              <p class="panel-note" id="driver-audit-summary">只读检查 Windows 内核/文件系统/识别器驱动服务的注册表 ImagePath 与 Start：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、带命令行参数或脚本宿主、非标准目录驱动及残留失效项；不加载或卸载驱动、不启动或停止服务、不修改注册表。</p>
+              <div class="guard-events" id="driver-audit-list"><p class="panel-note">点击「检查驱动服务」开始只读检查。</p></div>
+              <div class="card-title">注入与调试配置
+                <span><span class="startup-badge" id="injection-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="injection-audit-refresh">检查注入与调试配置</button></span>
+              </div>
+              <p class="panel-note" id="injection-audit-summary">只读检查 AppCertDlls 注入 DLL、AeDebug 崩溃调试器（64/32 位与当前用户）、WER LocalDumps 本地转储目录（全局/按映像）与 BootExecute 启动执行项：识别临时/下载/公共可写目录、用户可写目录、UNC/远程路径、脚本宿主与非标准自定义路径；系统默认配置视为正常，按映像转储只对系统/高权限进程告警。不修改注册表、不加载 DLL、不执行调试器、不触发崩溃转储。</p>
+              <div class="guard-events" id="injection-audit-list"><p class="panel-note">点击「检查注入与调试配置」开始只读检查。</p></div>
+              <div class="card-title">UAC 提权与辅助功能
+                <span><span class="startup-badge" id="uac-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="uac-audit-refresh">检查 UAC 与辅助功能</button></span>
+              </div>
+              <p class="panel-note" id="uac-audit-summary">只读检查 HKCU/HKLM 高风险文件类型与协议（ms-settings、mscfile、exefile、cmdfile、batfile、piffile、comfile、scrfile、lnkfile、Folder、* 的 runas）的 Shell 命令覆盖，以及 sethc/osk/utilman/magnify/narrator/AtBroker/DisplaySwitch/charmap 等登录界面辅助功能系统程序的 catalog 签名、发布者与版本 OriginalFilename：识别 fodhelper/eventvwr 等 UAC 绕过覆盖、用户可写/临时/远程命令与 cmd.exe 替换粘滞键后门；不修改注册表、不替换或删除文件、不执行命令。</p>
+              <div class="guard-events" id="uac-audit-list"><p class="panel-note">点击「检查 UAC 与辅助功能」开始只读检查。</p></div>
+              <div class="card-title">网络协议栈与网络提供程序
+                <span><span class="startup-badge" id="network-stack-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="network-stack-audit-refresh">检查网络协议栈</button></span>
+              </div>
+              <p class="panel-note" id="network-stack-audit-summary">只读检查 LLMNR/mDNS 多播名称解析策略、各接口 NetBIOS over TCP/IP 与 NetBT 全局参数、IPv6 过渡隧道（DisabledComponents 与 Teredo/6to4/ISATAP 服务启动类型）、网络提供程序顺序 ProviderOrder 及其 ProviderPath、64/32 位 Netsh 辅助 DLL：识别组播名称解析投毒/NTLM 中继面、用户可写/临时/远程/脚本宿主路径与非内置网络提供程序；不修改注册表或网络设置、不加载 DLL、不执行 netsh 或任何命令、不发起网络请求。</p>
+              <div class="guard-events" id="network-stack-audit-list"><p class="panel-note">点击「检查网络协议栈」开始只读检查。</p></div>
+              <div class="card-title">持久化位置
+                <span><span class="startup-badge" id="persist-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="persist-audit-refresh">检查持久化</button></span>
+              </div>
+              <p class="panel-note" id="persist-audit-summary">只读检查 LSA 安全/认证/通知包、凭据提供程序与打印监视器/处理器 DLL：识别用户可写目录、UNC/远程路径、可疑脚本命令与未知密码筛选器；不修改注册表、不加载 DLL、不执行命令。</p>
+              <div class="guard-events" id="persist-audit-list"><p class="panel-note">点击「检查持久化」开始只读检查。</p></div>
+              <div class="card-title">系统安全基线
+                <span><span class="startup-badge" id="baseline-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="baseline-audit-refresh">检查安全基线</button></span>
+              </div>
+              <p class="panel-note" id="baseline-audit-summary">只读检查 UAC、Defender 策略与排除项、SmartScreen、防火墙配置文件、SMBv1、RDP/NLA、PowerShell 执行策略与 LSA 保护，并给出可操作加固建议；不修改系统设置。</p>
+              <div class="guard-events" id="baseline-audit-list"><p class="panel-note">点击「检查安全基线」开始只读检查。</p></div>
+              <div class="card-title">WMI 事件订阅
+                <span><span class="startup-badge" id="wmi-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="wmi-audit-refresh">检查 WMI 订阅</button></span>
+              </div>
+              <p class="panel-note" id="wmi-audit-summary">只读查询 root/subscription 的 WMI 事件过滤器、事件消费者与绑定关系：识别命令行消费者、脚本消费者、可疑参数与用户可写路径；Windows 内置 SCM 事件日志订阅视为正常。不创建/修改/删除订阅、不执行消费者命令或脚本。</p>
+              <div class="guard-events" id="wmi-audit-list"><p class="panel-note">点击「检查 WMI 订阅」开始只读检查。</p></div>
+              <div class="card-title">PATH 与环境变量
+                <span><span class="startup-badge" id="path-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="path-audit-refresh">检查 PATH/环境变量</button></span>
+              </div>
+              <p class="panel-note" id="path-audit-summary">只读检查系统/用户 PATH、ComSpec/SystemRoot/windir/PATHEXT/PSModulePath 与 App Paths 注册项：识别系统 PATH 中的用户可写目录、UNC/相对路径/空条目、被篡改的命令解释器与受保护程序名覆盖；不修改注册表或环境变量、不执行命令。</p>
+              <div class="guard-events" id="path-audit-list"><p class="panel-note">点击「检查 PATH/环境变量」开始只读检查。</p></div>
+              <div class="card-title">DNS / NRPT / 浏览器安全 DNS
+                <span><span class="startup-badge" id="dns-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="dns-audit-refresh">检查 DNS/NRPT</button></span>
+              </div>
+              <p class="panel-note" id="dns-audit-summary">只读检查各网卡 IPv4/IPv6 DNS（静态与 DHCP 下发）、全局/组策略 DNS 覆盖、NRPT 名称解析策略与 Edge/Chrome 安全 DNS（DoH）：识别回环 DNS、全局/组策略覆盖、通配或敏感域名 NRPT 劫持规则与外部 DoH 配置；不修改注册表或浏览器设置、不发起 DNS/网络请求。</p>
+              <div class="guard-events" id="dns-audit-list"><p class="panel-note">点击「检查 DNS/NRPT」开始只读检查。</p></div>
+              <div class="card-title">默认路由与 ARP 网关
+                <span><span class="startup-badge" id="route-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="route-audit-refresh">检查路由/ARP</button></span>
+              </div>
+              <p class="panel-note" id="route-audit-summary">只读检查 IPv4 默认路由、接口地址与 ARP 邻居缓存：识别下一跳不在本地子网的异常默认路由、网关 MAC 同时对应其他 IP（ARP 欺骗线索）、同一 IP 跨接口 MAC 冲突与静态网关 ARP 项；不修改路由表、不发送 ARP 请求、不加载驱动。</p>
+              <div class="guard-events" id="route-audit-list"><p class="panel-note">点击「检查路由/ARP」开始只读检查。</p></div>
+              <div class="card-title">浏览器策略与扩展
+                <span><span class="startup-badge" id="browser-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="browser-audit-refresh">检查浏览器劫持</button></span>
+              </div>
+              <p class="panel-note" id="browser-audit-summary">只读检查 Edge/Chrome 策略（强制主页/启动页、强制安装扩展、浏览器级代理、DoH）与配置文件中的扩展：识别非官方更新源/解包扩展及可疑策略；不修改浏览器设置、不联网、不执行扩展代码。</p>
+              <div class="guard-events" id="browser-audit-list"><p class="panel-note">点击「检查浏览器劫持」开始只读检查。</p></div>
+              <div class="card-title">COM 服务器劫持（HKCU 覆盖）
+                <span><span class="startup-badge" id="com-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="com-audit-refresh">检查 COM 劫持</button></span>
+              </div>
+              <p class="panel-note" id="com-audit-summary">只读枚举当前用户 COM 服务器注册（HKCU 64/32 位视图）并与 HKLM 同 CLSID 比对：识别 HKCU 覆盖 HKLM 的 CLSID 劫持、用户可写目录/临时目录/UNC 远程路径/脚本宿主服务器，以及失效注册；不修改注册表、不加载 DLL、不实例化 COM、不执行命令。</p>
+              <div class="guard-events" id="com-audit-list"><p class="panel-note">点击「检查 COM 劫持」开始只读检查。</p></div>
+              <div class="card-title">防火墙与端口转发
+                <span><span class="startup-badge" id="fw-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="fw-audit-refresh">检查防火墙/端口转发</button></span>
+              </div>
+              <p class="panel-note" id="fw-audit-summary">只读检查 Windows 防火墙已启用的入站允许规则与 netsh portproxy 端口转发：识别脚本宿主/临时目录入站放行、任意程序开放高危端口（RDP/SMB/RPC/SSH/WinRM 等）、无限制入站规则与异常端口转发；不调用 netsh、不修改或删除规则、不探测端口。</p>
+              <div class="guard-events" id="fw-audit-list"><p class="panel-note">点击「检查防火墙/端口转发」开始只读检查。</p></div>
+              <div class="card-title">浏览器本机消息宿主
+                <span><span class="startup-badge" id="nm-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="nm-audit-refresh">检查本机消息宿主</button></span>
+              </div>
+              <p class="panel-note" id="nm-audit-summary">只读枚举 Chrome/Edge/Firefox/Chromium/Brave 的 NativeMessagingHosts 注册表（HKLM/HKCU、64/32 位视图）并解析宿主清单 JSON：识别暂存/公共目录、UNC/远程路径、脚本宿主/批处理宿主、用户可写目录宿主、机器级用户可写清单、通配符允许来源与 HKCU 覆盖 HKLM；不修改注册表或清单、不执行宿主程序、不启动浏览器、不联网。</p>
+              <div class="guard-events" id="nm-audit-list"><p class="panel-note">点击「检查本机消息宿主」开始只读检查。</p></div>
+              <div class="card-title">远程访问与 OpenSSH
+                <span><span class="startup-badge" id="ra-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ra-audit-refresh">检查远程访问</button></span>
+              </div>
+              <p class="panel-note" id="ra-audit-summary">只读检查 RDP（启用状态/NLA/安全层/加密级别/端口）、远程协助、WinRM/RemoteRegistry/Telnet 服务启动类型与 WSMan 未加密/Basic 认证、OpenSSH sshd_config（root 登录/口令认证/空口令/GatewayPorts/StrictModes/AuthorizedKeysFile）与授权公钥（弱 RSA/DSA、强制命令、通配来源、管理员密钥）；不修改配置、不启停服务、不连接远程主机、不做 SSH 握手。</p>
+              <div class="guard-events" id="ra-audit-list"><p class="panel-note">点击「检查远程访问」开始只读检查。</p></div>
+              <div class="card-title">凭据暴露面
+                <span><span class="startup-badge" id="cred-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="cred-audit-refresh">检查凭据暴露</button></span>
+              </div>
+              <p class="panel-note" id="cred-audit-summary">只读检查 Winlogon 自动登录（AutoAdminLogon/DefaultPassword 明文口令）、WDigest UseLogonCredential 明文缓存与 Panther/Sysprep 无人值守安装文件残留凭据（Password/AdministratorPassword/cpassword）：报告与界面不回显任何口令原文，不解析 DOCTYPE/ENTITY；不修改注册表或文件、不执行命令、不联网。</p>
+              <div class="guard-events" id="cred-audit-list"><p class="panel-note">点击「检查凭据暴露」开始只读检查。</p></div>
+              <div class="card-title">PowerShell 配置与日志
+                <span><span class="startup-badge" id="ps-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ps-audit-refresh">检查 PS 配置</button></span>
+              </div>
+              <p class="panel-note" id="ps-audit-summary">只读检查 Windows PowerShell / PowerShell 7 配置文件（AllUsers/CurrentUser profile.ps1 等，按高置信度指标识别 AMSI 绕过、Defender 排除/关闭保护、LSASS 转储/Mimikatz、下载执行调用链、-EncodedCommand/Base64、Reflection.Assembly 加载与超长 Base64 块，不回显脚本内容）、日志组策略与执行策略；不修改配置、不运行脚本、不加载 PowerShell 引擎、不联网。</p>
+              <div class="guard-events" id="ps-audit-list"><p class="panel-note">点击「检查 PS 配置」开始只读检查。</p></div>
+              <div class="card-title">登录自动执行点
+                <span><span class="startup-badge" id="la-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="la-audit-refresh">检查登录自动执行</button></span>
+              </div>
+              <p class="panel-note" id="la-audit-summary">只读检查 Active Setup StubPath（HKLM/HKCU、64/32 位视图，覆盖/用户可写/暂存/远程/脚本宿主）、屏幕保护程序 SCRNSAVE.EXE 与组策略登录/启动脚本（scripts.ini/psscripts.ini 引用及目录内脚本高置信指标）：识别登录阶段持久化与登录时执行的恶意脚本，脚本内容不回显；不修改注册表/文件、不执行命令、不加载 DLL、不联网。</p>
+              <div class="guard-events" id="la-audit-list"><p class="panel-note">点击「检查登录自动执行」开始只读检查。</p></div>
+              <div class="card-title">应用兼容性垫片
+                <span><span class="startup-badge" id="ac-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ac-audit-refresh">检查兼容性垫片</button></span>
+              </div>
+              <p class="panel-note" id="ac-audit-summary">只读检查 AppCompatFlags 的 InstalledSDB 数据库路径、Custom 垫片引用（HKCU 自定义垫片、敏感系统程序目标、未知或缺失数据库）与 Layers 兼容层设置（远程目标、可自动提权程序的 RUNASADMIN、暂存/用户可写目录程序）：识别应用兼容性垫片持久化（MITRE T1546.011）与异常兼容层；不修改注册表/文件、不加载 SDB、不执行程序、不联网。</p>
+              <div class="guard-events" id="ac-audit-list"><p class="panel-note">点击「检查兼容性垫片」开始只读检查。</p></div>
+              <div class="card-title">svchost 托管服务
+                <span><span class="startup-badge" id="sh-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="sh-audit-refresh">检查 svchost 服务</button></span>
+              </div>
+              <p class="panel-note" id="sh-audit-summary">只读检查 svchost 托管服务的 Parameters\ServiceDll 路径（用户可写/暂存/远程 DLL、非标准目录、非 .dll 目标）与 Svchost 服务组成员清单（服务组缺失、服务不在组清单、成员服务并非 svchost 托管），识别 ServiceDll 劫持与服务配置篡改；不修改注册表/服务、不加载 DLL、不启停服务、不联网。</p>
+              <div class="guard-events" id="sh-audit-list"><p class="panel-note">点击「检查 svchost 服务」开始只读检查。</p></div>
+              <div class="card-title">待重启文件操作
+                <span><span class="startup-badge" id="po-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="po-audit-refresh">检查待重启操作</button></span>
+              </div>
+              <p class="panel-note" id="po-audit-summary">只读检查会话管理器 PendingFileRenameOperations / PendingFileRenameOperations2 待重启文件队列：待删除按目录聚合（系统核心目录删除提示），待移动逐条识别远程来源、临时/用户可写来源替换系统核心或安全软件文件、受信任来源更新替换等组合；不修改/清空队列、不注册新操作、不重启系统。</p>
+              <div class="guard-events" id="po-audit-list"><p class="panel-note">点击「检查待重启操作」开始只读检查。</p></div>
+              <div class="card-title">Firefox 策略与配置
+                <span><span class="startup-badge" id="ff-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="ff-audit-refresh">检查 Firefox</button></span>
+              </div>
+              <p class="panel-note" id="ff-audit-summary">只读检查 Firefox 策略（HKLM/HKCU Policies\Mozilla\Firefox 与安装目录 distribution\policies.json）与用户配置目录（prefs.js/user.js）：识别强制远端代理/PAC、强制扩展（非 Mozilla 源）、强制主页、DoH 策略、禁用更新，以及更新地址被改为非 Mozilla 主机、PAC 指向用户可写目录、关闭扩展签名校验、autoconfig 启动脚本、自定义 DoH 与 user.js 强制主页；不修改策略/配置/扩展、不启动浏览器、不联网。</p>
+              <div class="guard-events" id="ff-audit-list"><p class="panel-note">点击「检查 Firefox」开始只读检查。</p></div>
+              <div class="card-title">受信任根证书
+                <span><span class="startup-badge" id="cert-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="cert-audit-refresh">检查根证书</button></span>
+              </div>
+              <p class="panel-note" id="cert-audit-summary">只读枚举 Cert:\LocalMachine\Root 与 Cert:\CurrentUser\Root 受信任根证书：识别 MITM/抓包代理根（Yakit/Fiddler/Burp/机器名根等）、私有/测试根、未知自签名根、安全软件 TLS 审查根、SHA-1/弱密钥与过期/未生效证书；不导入/导出/删除证书、不修改信任库、不发起网络请求。</p>
+              <div class="guard-events" id="cert-audit-list"><p class="panel-note">点击「检查根证书」开始只读检查。</p></div>
+              <div class="card-title">Office 宏与加载项
+                <span><span class="startup-badge" id="office-audit-badge">未巡检</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="office-audit-refresh">检查 Office 宏</button></span>
+              </div>
+              <p class="panel-note" id="office-audit-summary">只读检查 Office 宏安全设置（VBAWarnings/AccessVBOM/BlockContentExecutionFromInternet）、受信任位置（HKLM/HKCU/组策略）与 COM/VBA 加载项：识别启用所有宏不提示、受信任位置指向暂存/公共/网络/宽泛目录、用户可写目录自动加载项与启动目录 VBA 加载项；不修改 Office 设置、不注册/卸载加载项、不执行宏、不加载 DLL。</p>
+              <div class="guard-events" id="office-audit-list"><p class="panel-note">点击「检查 Office 宏」开始只读检查。</p></div>
+            </details>
+          </div>
         </section>
 
         <!-- 文件指纹校验 -->
@@ -3241,10 +3370,12 @@
         <section class="panel-view" data-view="settings" hidden>
           <div class="ws-hero">
             <div class="ws-hero-copy">
-              <h2>常用设置</h2>
-              <p>这里只放真正需要改的选项；其余细节留在对应防护页面中。</p>
+              <h2>基础设置</h2>
+              <p>这里只放日常会改的选项；防护配置在下方分区，风险较高的开发人员配置在「高级设置」。</p>
             </div>
           </div>
+          <details class="settings-group" id="settings-group-software">
+            <summary class="settings-group-title"><span class="settings-group-title-text">软件设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
           <div class="panel-card ws-card" id="settings-ui-mode-card">
             <div class="enh-card-head">
               <div>
@@ -3275,6 +3406,17 @@
               <button class="ws-choice" type="button" data-theme-set="system"><b>跟随系统</b><span>自动切换</span></button>
             </div>
           </div>
+          <div class="panel-card ws-card" id="settings-autostart-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">开机自启动</div>
+                <div class="enh-card-sub">登录 Windows 后自动启动 DreamAV；关闭窗口会驻留系统托盘，主动防御、定时扫描、可移动盘监测与自动更新继续在后台运行。</div>
+              </div>
+              <span class="enh-pill" id="settings-autostart-pill">读取中…</span>
+            </div>
+            <label class="enh-switch"><input type="checkbox" id="settings-autostart-toggle" /><span class="enh-switch-track"></span><span class="enh-switch-text">登录 Windows 后自动启动 DreamAV</span></label>
+            <p class="panel-note" id="settings-autostart-note">写入当前用户注册表启动项（HKCU Run），不需要管理员权限；修改立即生效。若界面使用 WebHost 宿主，登录后会直接打开主窗口，关闭即收进托盘。</p>
+          </div>
           <div class="panel-card ws-card" id="settings-links-card">
             <div class="enh-card-head">
               <div>
@@ -3288,6 +3430,197 @@
               <button class="ws-link" type="button" id="settings-open-driver"><b>驱动与组件</b><span>检查、安装并加载内核驱动、网络与文件过滤组件</span></button>
             </div>
           </div>
+          <!-- 原高级防护中心的「界面语言」卡片（advanced_suite.js 注入） -->
+          <div class="settings-adv-group" id="adv-group-software"></div>
+          </details>
+
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">查杀设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-scan-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">扫描结果</div>
+                <div class="enh-card-sub">控制扫描结果列表里安全项目的展示方式。</div>
+              </div>
+            </div>
+            <label class="check"><input type="checkbox" id="settings-show-clean" /><span>显示安全项目：把判定为安全的文件也列在结果里（默认只显示恶意、可疑和错误）</span></label>
+          </div>
+          <div class="panel-card ws-card" id="settings-removable-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">可移动盘</div>
+                <div class="enh-card-sub">插入 U 盘/移动硬盘时自动做一次快速扫描。</div>
+              </div>
+            </div>
+            <label class="check"><input type="checkbox" id="settings-removable-auto" /><span>插入后自动快速扫描</span></label>
+          </div>
+          <div class="settings-schedule-scope" id="settings-schedule-scope">
+            <div class="panel-card" id="settings-schedule-card">
+              <div class="card-title">定时查杀 <span class="guard-count" id="schedule-count">0</span></div>
+              <p class="panel-note" id="settings-schedule-note">按本机时间自动发起快速/全盘扫描或套用已保存的扫描方案。计划只在 DreamAV 主程序（含托盘）运行时生效，退出后不会在后台偷偷运行。</p>
+              <div class="schedule-form">
+                <label class="tc-sched-field"><span>计划名称</span><input class="path-input" id="schedule-name" placeholder="计划名称（例如：每天下班前快扫）" maxlength="60" /></label>
+                <label class="tc-sched-field"><span>重复</span><select class="select" id="schedule-kind">
+                  <option value="daily">每天</option>
+                  <option value="weekly">每周</option>
+                </select></label>
+                <label class="tc-sched-field"><span>时间</span><input class="path-input schedule-time" id="schedule-time" type="time" value="09:00" step="60" /></label>
+                <label class="tc-sched-field"><span>扫描模式</span><select class="select" id="schedule-mode" title="可选内置扫描模式，或套用扫描页「我的扫描方案」中保存的方案">
+                  <option value="quick">快速扫描</option>
+                  <option value="full">全盘深度扫描</option>
+                  <option value="custom">指定目录</option>
+                </select></label>
+              </div>
+              <p class="schedule-plan-hint" id="schedule-plan-hint" hidden></p>
+              <input class="path-input schedule-targets" id="schedule-targets"
+                     placeholder="指定目录：每行一个路径（仅内置「指定目录」模式使用）"
+                     spellcheck="false" hidden />
+              <div class="schedule-weekdays" id="schedule-weekdays" hidden>
+                <label class="check"><input type="checkbox" value="0" /><span>一</span></label>
+                <label class="check"><input type="checkbox" value="1" /><span>二</span></label>
+                <label class="check"><input type="checkbox" value="2" /><span>三</span></label>
+                <label class="check"><input type="checkbox" value="3" /><span>四</span></label>
+                <label class="check"><input type="checkbox" value="4" /><span>五</span></label>
+                <label class="check"><input type="checkbox" value="5" /><span>六</span></label>
+                <label class="check"><input type="checkbox" value="6" /><span>日</span></label>
+              </div>
+              <div class="sandbox-actions">
+                <button class="btn btn-primary btn-sm" type="button" id="schedule-add">添加计划</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="schedule-refresh">刷新</button>
+                <span class="panel-note" id="schedule-note"></span>
+              </div>
+              <div class="schedule-block-title">我的计划</div>
+              <div class="schedule-list" id="schedule-list"><p class="panel-note">正在读取…</p></div>
+            </div>
+          </div>
+          </details>
+
+          <details class="settings-group">
+            <summary class="settings-group-title"><span class="settings-group-title-text">隔离设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-quarantine-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">隔离区自动清理</div>
+                <div class="enh-card-sub">默认关闭 · 保留天数可设 1–365 天（最多一年）· 修改设置不会删除任何文件 · 只清理开启后新隔离且超过保留天数的条目</div>
+              </div>
+              <span class="enh-pill" id="settings-q-auto-state">未开启</span>
+            </div>
+            <div class="enh-auto-controls">
+              <label class="enh-switch"><input type="checkbox" id="settings-q-auto-enabled" /><span class="enh-switch-track"></span><span class="enh-switch-text">开启自动清理</span></label>
+              <label class="enh-inline-field"><span>保留天数</span><input class="enh-input enh-input-num" id="settings-q-auto-days" type="number" min="1" max="365" step="1" value="30" title="可填 1–365 天（最多保留一年）" /><span>天（1–365）</span></label>
+              <button class="btn btn-sm btn-primary" type="button" id="settings-q-auto-save">保存设置</button>
+            </div>
+            <p class="panel-note" id="settings-q-auto-note">开启前已隔离的旧条目始终保留，不会自动删除；预览与手动清理在「工具箱 → 隔离区」。</p>
+          </div>
+          </details>
+
+          <div class="ws-hero">
+            <div class="ws-hero-copy">
+              <h2>高级设置</h2>
+              <p>主动防御与高级防护中心的开发人员配置（程序与安装控制、敏感数据与账户、网络与流量、性能优化、隐私与日志、能力自检）。配置有风险，请在开发人员指导下配置；改错可能导致防护失效或系统行为异常。</p>
+            </div>
+          </div>
+
+          <details class="settings-group" id="settings-adv-guard">
+            <summary class="settings-group-title"><span class="settings-group-title-text">主动防御</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card ws-card" id="settings-advanced-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">实时防护</div>
+                <div class="enh-card-sub">文件落地自动查杀的底层开关，属主动防御体系，日常使用不需要改动。</div>
+              </div>
+              <span class="enh-pill" style="color:#b54708;">有风险</span>
+            </div>
+            <label class="check"><input type="checkbox" id="adv-realtime" checked /><span>实时文件扫描：文件落地立即查杀（烛龙感染快速通道 + 完整引擎 + HVM 虚拟脱壳）</span></label>
+            <label class="check"><input type="checkbox" id="adv-realtime-hvm" checked /><span>实时扫描启用 HVM 指令沙盘（对强壳 / VM 壳 PE 虚拟脱壳并复核内存候选）</span></label>
+            <label class="check"><input type="checkbox" id="adv-realtime-repair" checked /><span>感染型 PE 自动清毒：先备份原件到隔离区，再清除病毒代码并写回原位（仅 protect 模式）</span></label>
+            <p class="panel-note" id="adv-realtime-status">正在读取实时防护状态…</p>
+            <p class="panel-note">改动会同步到「防护策略」；防护运行中时，停止防护后重新启动才会生效。</p>
+          </div>
+
+          <div class="settings-adv-group" id="adv-group-guard"></div>
+
+          <p class="panel-desc" style="margin-top:18px;">主动防御配置：启动/停止、规则、驱动后端与全部防护开关都在这里；防护状态与防护体检留在主动防御页。</p>
+          <div class="subtabs settings-guard-tabs" id="settings-guard-tabs" role="tablist" aria-label="主动防御配置分区">
+            <button class="subtab is-active" type="button" data-settings-guard-tab="policy" aria-selected="true">防护配置</button>
+            <button class="subtab" type="button" data-settings-guard-tab="defense" aria-selected="false">病毒防御</button>
+            <button class="subtab" type="button" data-settings-guard-tab="driver" aria-selected="false">驱动后端</button>
+            <button class="subtab" type="button" data-settings-guard-tab="network" aria-selected="false">网络 / ETW</button>
+            <button class="subtab" type="button" data-settings-guard-tab="rules" aria-selected="false">规则中心</button>
+          </div>
+          <div class="settings-guard-group" id="settings-guard-group-policy"></div>
+          <div class="settings-guard-group" id="settings-guard-group-defense" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-driver" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-network" hidden></div>
+          <div class="settings-guard-group" id="settings-guard-group-rules" hidden></div>
+          </details>
+
+          <!-- 高级防护中心（原独立页面）：按用途折叠，卡片由 advanced_suite.js 注入 -->
+          <div class="settings-adv-wrap" id="settings-adv-wrap">
+          <details class="settings-group" id="settings-adv-engines">
+            <summary class="settings-group-title"><span class="settings-group-title-text">引擎设置</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card" id="settings-engine-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">默认引擎</div>
+                <div class="enh-card-sub">勾选默认开启的扫描引擎；保存后写入 config.json（engines.enabled）并重建扫描引擎实例。扫描页仍可按次临时调整，扫描时以扫描页勾选为准。</div>
+              </div>
+              <span class="enh-pill" id="settings-engine-pill">读取中…</span>
+            </div>
+            <div class="engine-grid" id="settings-engine-grid"><p class="panel-note">正在读取引擎列表…</p></div>
+            <div class="sandbox-actions">
+              <button class="btn btn-primary btn-sm" type="button" id="settings-engine-save">保存并应用</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="settings-engine-reset" title="恢复为内置默认引擎组合">恢复内置默认</button>
+              <span class="panel-note" id="settings-engine-note"></span>
+            </div>
+          </div>
+          <div class="settings-adv-group" id="adv-group-engines"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-programs">
+            <summary class="settings-group-title"><span class="settings-group-title-text">程序与安装控制</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="settings-adv-group" id="adv-group-programs"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-account">
+            <summary class="settings-group-title"><span class="settings-group-title-text">敏感数据与账户</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="settings-adv-group" id="adv-group-account"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-network">
+            <summary class="settings-group-title"><span class="settings-group-title-text">网络与流量</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="settings-adv-group" id="adv-group-network"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-engine">
+            <summary class="settings-group-title"><span class="settings-group-title-text">性能优化</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="settings-adv-group" id="adv-group-engine"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-privacy">
+            <summary class="settings-group-title"><span class="settings-group-title-text">隐私与日志</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="settings-adv-group" id="adv-group-privacy"></div>
+          </details>
+
+          <details class="settings-group" id="settings-adv-overview">
+            <summary class="settings-group-title"><span class="settings-group-title-text">能力自检</span><span class="settings-group-title-line"></span><svg class="icon icon-14 settings-group-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <div class="panel-card" id="adv-overview-card">
+            <div class="enh-card-head">
+              <div>
+                <div class="enh-card-title">高级防护能力自检</div>
+                <div class="enh-card-sub">逐项检查高级防护能力是否就绪；免打扰只影响通知展示，不关闭任何防护与拦截。</div>
+              </div>
+              <span class="enh-pill" id="adv-overview-pill">读取中…</span>
+            </div>
+            <div class="enh-toolbar">
+              <button class="btn btn-sm btn-primary" type="button" id="adv-refresh-all">刷新</button>
+              <span class="enh-muted" id="adv-overview-meta">—</span>
+            </div>
+            <div class="enh-list enh-compact" id="adv-checklist"><div class="enh-empty">读取中…</div></div>
+          </div>
+          </details>
+          </div>
+
           <details class="panel-card ws-card ux-shortcuts" id="settings-shortcuts">
             <summary>
               <span class="ux-shortcuts-title">键盘快捷键</span>
@@ -3320,6 +3653,17 @@
             <div class="kv"><span>项目目录</span><code id="about-root">—</code></div>
             <div class="kv"><span>日志文件</span><code id="about-log">—</code></div>
             <div class="kv"><span>报告目录</span><code id="about-reports">—</code></div>
+            <div class="kv"><span>界面权限隔离</span><code id="about-isolation">—</code></div>
+          </div>
+          <div class="panel-card" id="about-update-card">
+            <div class="card-title">版本与更新
+              <span class="startup-badge" id="about-update-badge">未检查</span>
+            </div>
+            <p class="panel-note">只读检查 GitHub 仓库最新发布版本，不自动下载或安装更新。</p>
+            <div class="sandbox-actions">
+              <button class="btn btn-secondary btn-sm" type="button" id="about-update-check">检查更新</button>
+            </div>
+            <p class="panel-note" id="about-update-result"></p>
           </div>
           <div class="panel-card enh-diag" id="enh-diag-card">
             <div class="enh-card-head">

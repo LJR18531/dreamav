@@ -22,10 +22,29 @@
  *   - Requires installation as an NDIS lightweight filter (netcfg + INF).
  */
 #include <ndis.h>
-#include <initguid.h>
 #include "dreamav_arp_abi.h"
 
-#pragma warning(disable: 28023 28101)
+C_ASSERT(sizeof(DREAMAV_ARP_CONFIG) == 288);
+C_ASSERT(sizeof(DREAMAV_ARP_STATUS) == 72);
+C_ASSERT(FIELD_OFFSET(DREAMAV_ARP_STATUS, DriverVersion) == 52);
+C_ASSERT(sizeof(DREAMAV_ARP_EVENT) == 56);
+
+DRIVER_INITIALIZE DriverEntry;
+static DRIVER_UNLOAD DreamAVArpDriverUnload;
+static DRIVER_DISPATCH DreamAVArpDispatch;
+static FILTER_ATTACH DreamAVArpAttach;
+static FILTER_DETACH DreamAVArpDetach;
+static FILTER_PAUSE DreamAVArpPause;
+static FILTER_RESTART DreamAVArpRestart;
+static FILTER_SEND_NET_BUFFER_LISTS DreamAVArpSendNetBufferLists;
+static FILTER_SEND_NET_BUFFER_LISTS_COMPLETE DreamAVArpSendNetBufferListsComplete;
+static FILTER_CANCEL_SEND_NET_BUFFER_LISTS DreamAVArpCancelSend;
+static FILTER_RECEIVE_NET_BUFFER_LISTS DreamAVArpReceiveNetBufferLists;
+static FILTER_RETURN_NET_BUFFER_LISTS DreamAVArpReturnNetBufferLists;
+static FILTER_NET_PNP_EVENT DreamAVArpNetPnPEvent;
+static FILTER_DEVICE_PNP_EVENT_NOTIFY DreamAVArpDevicePnPEventNotify;
+static FILTER_STATUS DreamAVArpStatus;
+static FILTER_SET_OPTIONS DreamAVArpSetOptions;
 
 #define DREAMAV_ARP_POOL_TAG 'pvrA'
 #define DREAMAV_ARP_MAX_LEARN 128u
@@ -36,7 +55,7 @@ typedef struct _DREAMAV_ARP_FILTER_CONTEXT {
     NDIS_HANDLE NdisFilterHandle;
     NET_IFINDEX IfIndex;
     NET_IFINDEX BaseMiniportIfIndex;
-    BOOLEAN Paused;
+    volatile LONG Paused;
 } DREAMAV_ARP_FILTER_CONTEXT, *PDREAMAV_ARP_FILTER_CONTEXT;
 
 typedef struct _DREAMAV_ARP_LEARN_ENTRY {
@@ -57,7 +76,8 @@ static KSPIN_LOCK g_ArpLock;
 static volatile ULONG g_ArpMode;
 static DREAMAV_ARP_CONFIG g_ArpConfig;
 static UCHAR g_ArpEffectiveGatewayMac[6];
-static ULONG g_ArpAttachedInterfaces;
+static volatile LONG g_ArpAttachedInterfaces;
+static volatile LONG g_ArpRunningInterfaces;
 static ULONG g_ArpLastError;
 static ULONG g_ArpObserved;
 static ULONG g_ArpBlocked;
@@ -75,8 +95,6 @@ static NDIS_STRING g_DeviceName = RTL_CONSTANT_STRING(DREAMAV_ARP_DEVICE_NAME);
 static NDIS_STRING g_SymbolicName = RTL_CONSTANT_STRING(DREAMAV_ARP_SYMBOLIC_NAME);
 static UNICODE_STRING g_DeviceSddl =
     RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-static const GUID g_ArpDeviceClassGuid =
-    { 0x2a6c9e84, 0x71b3, 0x4f0a, { 0x9e, 0x2d, 0x51, 0xc4, 0x8a, 0x74, 0x90, 0x1f } };
 
 static BOOLEAN DreamAVArpEqual(_In_reads_bytes_(Length) const UCHAR *A,
                                 _In_reads_bytes_(Length) const UCHAR *B, _In_ ULONG Length)
@@ -87,11 +105,6 @@ static BOOLEAN DreamAVArpEqual(_In_reads_bytes_(Length) const UCHAR *A,
 static BOOLEAN DreamAVArpIpIsZero(_In_reads_(4) const UCHAR *Ip)
 {
     return (Ip[0] | Ip[1] | Ip[2] | Ip[3]) == 0;
-}
-
-static long DreamAVArpReadAttached(VOID)
-{
-    return InterlockedCompareExchange((volatile LONG *)&g_ArpAttachedInterfaces, 0, 0);
 }
 
 static BOOLEAN DreamAVArpMacIsZero(_In_reads_(6) const UCHAR *Mac)
@@ -252,13 +265,14 @@ static BOOLEAN DreamAVArpInspectFrame(_In_ ULONG IfIndex,
         return FALSE;
     }
 
-    nowMs = DreamAVArpNowMs();
     KeAcquireSpinLock(&g_ArpLock, &oldIrql);
     mode = g_ArpMode;
     if (mode == DREAMAV_ARP_MODE_OFF) {
         KeReleaseSpinLock(&g_ArpLock, oldIrql);
         return FALSE;
     }
+    /* Sample in lock order so concurrent packets cannot move LastSeenMs back. */
+    nowMs = DreamAVArpNowMs();
     windowMs = (ULONGLONG)g_ArpConfig.WindowSeconds * 1000ULL;
     senderInvalid = DreamAVArpMacIsZero(arp + 8) ||
                     DreamAVArpMacIsBroadcastOrMulticast(arp + 8);
@@ -365,6 +379,33 @@ static VOID DreamAVArpAppendNbl(_Inout_ PNET_BUFFER_LIST *Head,
     }
 }
 
+static ULONG DreamAVArpInterfaceIndex(_In_ const DREAMAV_ARP_FILTER_CONTEXT *Context)
+{
+    return Context->IfIndex != 0 ? Context->IfIndex : Context->BaseMiniportIfIndex;
+}
+
+/* Completion flags are not the same bitfield as send flags.  Subsets of a
+ * single-queue/single-source chain retain those properties. */
+static VOID DreamAVArpCompleteSend(_In_ NDIS_HANDLE Handle, _In_ PNET_BUFFER_LIST Head,
+                                  _In_ ULONG SendFlags, _In_ NDIS_STATUS Status)
+{
+    PNET_BUFFER_LIST nbl;
+    ULONG flags = 0;
+    if (SendFlags & NDIS_SEND_FLAGS_DISPATCH_LEVEL) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL;
+    }
+    if (SendFlags & NDIS_SEND_FLAGS_SINGLE_QUEUE) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_SINGLE_QUEUE;
+    }
+    if (SendFlags & NDIS_SEND_FLAGS_SWITCH_SINGLE_SOURCE) {
+        flags |= NDIS_SEND_COMPLETE_FLAGS_SWITCH_SINGLE_SOURCE;
+    }
+    for (nbl = Head; nbl != NULL; nbl = NET_BUFFER_LIST_NEXT_NBL(nbl)) {
+        NET_BUFFER_LIST_STATUS(nbl) = Status;
+    }
+    NdisFSendNetBufferListsComplete(Handle, Head, flags);
+}
+
 static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
                                          _In_ PNET_BUFFER_LIST NetBufferList,
                                          _In_ NDIS_PORT_NUMBER PortNumber,
@@ -375,18 +416,20 @@ static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
     PNET_BUFFER_LIST allowedHead = NULL, allowedTail = NULL;
     PNET_BUFFER_LIST dropHead = NULL, dropTail = NULL;
     ULONG ifIndex;
-    ULONG completeFlags;
 
-    if (ctx == NULL) {
+    if (ctx == NULL || NetBufferList == NULL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&ctx->Paused, 0, 0)) {
+        DreamAVArpCompleteSend(ctx->NdisFilterHandle, NetBufferList, SendFlags,
+                               NDIS_STATUS_PAUSED);
         return;
     }
     if (g_ArpMode == DREAMAV_ARP_MODE_OFF) {
         NdisFSendNetBufferLists(ctx->NdisFilterHandle, NetBufferList, PortNumber, SendFlags);
         return;
     }
-    ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
-    completeFlags = (KeGetCurrentIrql() >= DISPATCH_LEVEL) ?
-        NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0u;
+    ifIndex = DreamAVArpInterfaceIndex(ctx);
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
         if (DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_OUTBOUND,
@@ -401,12 +444,7 @@ static VOID DreamAVArpSendNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext,
         NdisFSendNetBufferLists(ctx->NdisFilterHandle, allowedHead, PortNumber, SendFlags);
     }
     if (dropHead != NULL) {
-        PNET_BUFFER_LIST dropIter;
-        for (dropIter = dropHead; dropIter != NULL;
-             dropIter = NET_BUFFER_LIST_NEXT_NBL(dropIter)) {
-            NET_BUFFER_LIST_STATUS(dropIter) = NDIS_STATUS_SUCCESS;
-        }
-        NdisFSendNetBufferListsComplete(ctx->NdisFilterHandle, dropHead, completeFlags);
+        DreamAVArpCompleteSend(ctx->NdisFilterHandle, dropHead, SendFlags, NDIS_STATUS_SUCCESS);
     }
 }
 
@@ -434,18 +472,39 @@ static VOID DreamAVArpReceiveNetBufferLists(_In_ NDIS_HANDLE FilterModuleContext
     ULONG returnFlags = 0;
     ULONG ifIndex;
 
-    UNREFERENCED_PARAMETER(NumberOfNetBufferLists);
-    if (ctx == NULL) {
+    if (ctx == NULL || NetBufferLists == NULL) {
         return;
     }
-    if (g_ArpMode == DREAMAV_ARP_MODE_OFF) {
+    if (g_ArpMode == DREAMAV_ARP_MODE_OFF || InterlockedCompareExchange(&ctx->Paused, 0, 0)) {
         NdisFIndicateReceiveNetBufferLists(ctx->NdisFilterHandle, NetBufferLists,
                                            PortNumber, NumberOfNetBufferLists, ReceiveFlags);
         return;
     }
-    ifIndex = (ctx->IfIndex != 0) ? (ULONG)ctx->IfIndex : (ULONG)ctx->BaseMiniportIfIndex;
+    ifIndex = DreamAVArpInterfaceIndex(ctx);
+    if (ReceiveFlags & NDIS_RECEIVE_FLAGS_RESOURCES) {
+        /* Borrowed chain: NDIS reclaims ALL original NBLs on callback return.
+         * Indicate allowed NBLs synchronously, restoring each link. Never
+         * explicitly return a dropped NBL or relink this chain into subsets. */
+        while (current != NULL) {
+            PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
+            if (!DreamAVArpInspectNetBufferList(ifIndex, DREAMAV_ARP_DIR_INBOUND, current)) {
+                NET_BUFFER_LIST_NEXT_NBL(current) = NULL;
+                NdisFIndicateReceiveNetBufferLists(ctx->NdisFilterHandle, current,
+                                                   PortNumber, 1, ReceiveFlags);
+                NET_BUFFER_LIST_NEXT_NBL(current) = next;
+            }
+            current = next;
+        }
+        return;
+    }
     if ((ReceiveFlags & NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL) != 0) {
         returnFlags |= NDIS_RETURN_FLAGS_DISPATCH_LEVEL;
+    }
+    if (ReceiveFlags & NDIS_RECEIVE_FLAGS_SINGLE_QUEUE) {
+        returnFlags |= NDIS_RETURN_FLAGS_SINGLE_QUEUE;
+    }
+    if (ReceiveFlags & NDIS_RECEIVE_FLAGS_SWITCH_SINGLE_SOURCE) {
+        returnFlags |= NDIS_RETURN_FLAGS_SWITCH_SINGLE_SOURCE;
     }
     while (current != NULL) {
         PNET_BUFFER_LIST next = NET_BUFFER_LIST_NEXT_NBL(current);
@@ -533,15 +592,17 @@ static NDIS_STATUS DreamAVArpAttach(_In_ NDIS_HANDLE NdisFilterHandle,
     NDIS_STATUS status;
 
     UNREFERENCED_PARAMETER(FilterDriverContext);
-    if (AttachParameters == NULL) {
+    if (AttachParameters == NULL || NdisFilterHandle == NULL) {
         return NDIS_STATUS_FAILURE;
+    }
+    if (AttachParameters->MiniportMediaType != NdisMedium802_3) {
+        return NDIS_STATUS_INVALID_PARAMETER;
     }
     ctx = (PDREAMAV_ARP_FILTER_CONTEXT)ExAllocatePoolZero(
         NonPagedPoolNx, sizeof(DREAMAV_ARP_FILTER_CONTEXT), DREAMAV_ARP_POOL_TAG);
     if (ctx == NULL) {
         return NDIS_STATUS_RESOURCES;
     }
-    RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->NdisFilterHandle = NdisFilterHandle;
     ctx->IfIndex = AttachParameters->IfIndex;
     ctx->BaseMiniportIfIndex = AttachParameters->BaseMiniportIfIndex;
@@ -556,19 +617,30 @@ static NDIS_STATUS DreamAVArpAttach(_In_ NDIS_HANDLE NdisFilterHandle,
         ExFreePoolWithTag(ctx, DREAMAV_ARP_POOL_TAG);
         return status;
     }
-    InterlockedIncrement((volatile LONG *)&g_ArpAttachedInterfaces);
+    InterlockedIncrement(&g_ArpAttachedInterfaces);
     return NDIS_STATUS_SUCCESS;
 }
 
-static VOID DreamAVArpDetach(_In_ NDIS_HANDLE FilterModuleContext)
+_Use_decl_annotations_
+static VOID DreamAVArpDetach(NDIS_HANDLE FilterModuleContext)
 {
     PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
+    KIRQL oldIrql;
+    ULONG ifIndex, i;
     if (ctx == NULL) {
         return;
     }
-    if (DreamAVArpReadAttached() > 0) {
-        InterlockedDecrement((volatile LONG *)&g_ArpAttachedInterfaces);
+    /* NDIS detaches a paused module. Its interface index can be reused by a
+     * different link before the duplicate-claim window expires. */
+    ifIndex = DreamAVArpInterfaceIndex(ctx);
+    KeAcquireSpinLock(&g_ArpLock, &oldIrql);
+    for (i = 0; i < DREAMAV_ARP_MAX_LEARN; i++) {
+        if (g_ArpLearn[i].Valid && g_ArpLearn[i].IfIndex == ifIndex) {
+            g_ArpLearn[i].Valid = 0;
+        }
     }
+    InterlockedDecrement(&g_ArpAttachedInterfaces);
+    KeReleaseSpinLock(&g_ArpLock, oldIrql);
     ExFreePoolWithTag(ctx, DREAMAV_ARP_POOL_TAG);
 }
 
@@ -577,8 +649,10 @@ static NDIS_STATUS DreamAVArpPause(_In_ NDIS_HANDLE FilterModuleContext,
 {
     PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
     UNREFERENCED_PARAMETER(PauseParameters);
-    if (ctx != NULL) {
-        ctx->Paused = TRUE;
+    /* No local NBL queues, clones or originated requests to drain. Forwarded
+     * sends/receives still pass through the completion/return callbacks. */
+    if (ctx != NULL && !InterlockedExchange(&ctx->Paused, TRUE)) {
+        InterlockedDecrement(&g_ArpRunningInterfaces);
     }
     return NDIS_STATUS_SUCCESS;
 }
@@ -588,8 +662,11 @@ static NDIS_STATUS DreamAVArpRestart(_In_ NDIS_HANDLE FilterModuleContext,
 {
     PDREAMAV_ARP_FILTER_CONTEXT ctx = (PDREAMAV_ARP_FILTER_CONTEXT)FilterModuleContext;
     UNREFERENCED_PARAMETER(RestartParameters);
-    if (ctx != NULL) {
-        ctx->Paused = FALSE;
+    if (ctx == NULL) {
+        return NDIS_STATUS_FAILURE;
+    }
+    if (InterlockedExchange(&ctx->Paused, FALSE)) {
+        InterlockedIncrement(&g_ArpRunningInterfaces);
     }
     return NDIS_STATUS_SUCCESS;
 }
@@ -606,13 +683,15 @@ static VOID DreamAVArpFillStatusLocked(_Out_ PDREAMAV_ARP_STATUS Status)
 {
     RtlZeroMemory(Status, sizeof(*Status));
     Status->Version = DREAMAV_ARP_ABI_VERSION;
+    Status->DriverVersion = DREAMAV_ARP_DRIVER_VERSION;
     Status->Mode = g_ArpMode;
+    Status->AttachedInterfaces = (ULONG)InterlockedCompareExchange(&g_ArpAttachedInterfaces, 0, 0);
     Status->Active = (g_ArpMode != DREAMAV_ARP_MODE_OFF &&
-                      DreamAVArpReadAttached() > 0) ? 1u : 0u;
+                      Status->AttachedInterfaces != 0 &&
+                      InterlockedCompareExchange(&g_ArpRunningInterfaces, 0, 0) > 0) ? 1u : 0u;
     Status->Flags = g_ArpConfig.Flags;
     Status->BlockReasons = g_ArpConfig.BlockReasons;
     Status->WindowSeconds = g_ArpConfig.WindowSeconds;
-    Status->AttachedInterfaces = (ULONG)DreamAVArpReadAttached();
     Status->BindingCount = g_ArpConfig.BindingCount;
     Status->QueuedEvents = g_ArpEventCount;
     Status->DroppedEvents = g_ArpDropped;
@@ -760,15 +839,6 @@ static VOID DreamAVArpClearEvents(VOID)
     KeReleaseSpinLock(&g_ArpLock, oldIrql);
 }
 
-static NTSTATUS DreamAVArpUnsupported(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
-{
-    UNREFERENCED_PARAMETER(DeviceObject);
-    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
 static NTSTATUS DreamAVArpDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
@@ -807,9 +877,9 @@ static NTSTATUS DreamAVArpDispatch(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIR
                 outputLength < sizeof(DREAMAV_ARP_STATUS)) {
                 status = STATUS_BUFFER_TOO_SMALL;
             } else {
-                DREAMAV_ARP_CONFIG input;
-                RtlCopyMemory(&input, buffer, sizeof(input));
-                status = DreamAVArpSetConfig(&input, (PDREAMAV_ARP_STATUS)buffer);
+                /* SetConfig snapshots all input before writing this shared METHOD_BUFFERED buffer. */
+                status = DreamAVArpSetConfig((const DREAMAV_ARP_CONFIG *)buffer,
+                                             (PDREAMAV_ARP_STATUS)buffer);
                 if (NT_SUCCESS(status)) {
                     information = sizeof(DREAMAV_ARP_STATUS);
                 }
@@ -870,12 +940,10 @@ static VOID DreamAVArpDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 static NTSTATUS DreamAVArpRegisterControlDevice(VOID)
 {
     NDIS_DEVICE_OBJECT_ATTRIBUTES attributes;
-    ULONG i;
     NDIS_STATUS status;
 
-    for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
-        g_MajorFunctions[i] = DreamAVArpUnsupported;
-    }
+    /* NDIS owns PnP and power. Only populate the control IRPs we implement. */
+    NdisZeroMemory(g_MajorFunctions, sizeof(g_MajorFunctions));
     g_MajorFunctions[IRP_MJ_CREATE] = DreamAVArpDispatch;
     g_MajorFunctions[IRP_MJ_CLOSE] = DreamAVArpDispatch;
     g_MajorFunctions[IRP_MJ_CLEANUP] = DreamAVArpDispatch;
@@ -890,7 +958,7 @@ static NTSTATUS DreamAVArpRegisterControlDevice(VOID)
     attributes.MajorFunctions = g_MajorFunctions;
     attributes.ExtensionSize = 0;
     attributes.DefaultSDDLString = &g_DeviceSddl;
-    attributes.DeviceClassGuid = &g_ArpDeviceClassGuid;
+    attributes.DeviceClassGuid = NULL; /* reserved by NDIS */
     status = NdisRegisterDeviceEx(g_FilterDriverHandle, &attributes,
                                   &g_ControlDevice, &g_ControlDeviceHandle);
     if (status != NDIS_STATUS_SUCCESS) {
@@ -920,6 +988,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     g_ArpConfig.WindowSeconds = DREAMAV_ARP_DEFAULT_WINDOW_SECONDS;
     g_ArpMode = DREAMAV_ARP_MODE_OFF;
     g_ArpAttachedInterfaces = 0;
+    g_ArpRunningInterfaces = 0;
     g_ArpLastError = 0;
     g_ArpObserved = 0;
     g_ArpBlocked = 0;
@@ -934,7 +1003,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     characteristics.MajorNdisVersion = 6;
     characteristics.MinorNdisVersion = 30;
     characteristics.MajorDriverVersion = 1;
-    characteristics.MinorDriverVersion = 0;
+    characteristics.MinorDriverVersion = 1;
     characteristics.Flags = 0;
     characteristics.FriendlyName = g_FriendlyName;
     characteristics.UniqueName = g_UniqueName;

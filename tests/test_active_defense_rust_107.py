@@ -31,7 +31,7 @@ def test_smartguard_backend_and_status_shape() -> None:
     status = smart.smartguard_status()
     assert status["backend"] == "rust"
     assert status["state"] == "ready"
-    assert status["rule_count"] == len(smart._RISK_FACTOR_SPECS) == 20
+    assert status["rule_count"] == len(smart._RISK_FACTOR_SPECS) == 21
     assert status["supported"] + len(status["unsupported"]) == status["rule_count"]
     assert status["supported"] >= 12
     # 含前瞻/后顾的少量规则由 Python 按原顺序补评，其余由 Rust 线性匹配。
@@ -82,6 +82,11 @@ def test_smartguard_backend_and_status_shape() -> None:
     (
         "powershell -w hidden -Command -",
         "powershell -w hidden -Command -",
+        "unknown",
+    ),
+    (
+        r'''powershell -w hidden -c "& 'C:\Users\Public\payload.ps1'"''',
+        r'''powershell -w hidden -c "& 'C:\Users\Public\payload.ps1'"''',
         "unknown",
     ),
 ])

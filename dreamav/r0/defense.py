@@ -19,6 +19,7 @@ R0_EVENT_REGISTRY = 1
 R0_EVENT_PROCESS = 2
 R0_EVENT_THREAD = 3
 R0_EVENT_PROCESS_EXIT = 4
+R0_HANDLE_EVENT_BATCH = 64
 
 
 def normalize_driver_event(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -58,6 +59,55 @@ def normalize_image_event(event: dict[str, Any], process_id: int = 0) -> dict[st
             "time": event.get("time")}
 
 
+def normalize_handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize one Kernel object-callback access reduction/observation."""
+    if not isinstance(event, dict):
+        return None
+
+    def access_mask(name: str) -> int | None:
+        if name not in event or isinstance(event[name], bool) or not isinstance(event[name], int):
+            return None
+        value = event[name]
+        return value if 0 <= value <= 0xFFFFFFFF else None
+
+    original = access_mask("original_access")
+    result = access_mask("result_access")
+    flags = access_mask("flags") if "flags" in event else 0
+    if original is None or result is None or flags is None:
+        return None
+    caller_pid = access_mask("caller_process_id")
+    target_pid = access_mask("target_process_id")
+    if caller_pid is None or target_pid is None:
+        return None
+    reduced_mask = original & ~result
+    reduced = reduced_mask != 0
+    memory_observed = bool(event.get("memory_guard") or (flags & 0x10))
+    memory_blocked = (memory_observed and reduced and
+                      bool(event.get("memory_guard_blocked") or (flags & 0x20)))
+    if not reduced and not memory_observed:
+        return None
+    return {
+        "event": "handle_access_audit", "source": "r0",
+        "pid": caller_pid,
+        "caller_pid": caller_pid,
+        "target_pid": target_pid,
+        "target_type": str(event.get("target_type") or "unknown"),
+        "operation": str(event.get("operation") or "unknown"),
+        "original_access": original, "result_access": result,
+        "access_reduced_mask": reduced_mask,
+        "flags": flags,
+        "self_protected": bool(event.get("self_protected") or (flags & 0x01)),
+        "protected_list": bool(event.get("protected_list") or (flags & 0x02)),
+        "remote_thread_guard": bool(event.get("remote_thread_guard") or (flags & 0x04)),
+        "thread_handle_guard": bool(event.get("thread_handle_guard") or (flags & 0x08)),
+        "memory_guard": memory_observed,
+        "memory_guard_blocked": memory_blocked,
+        "blocked": reduced,
+        "time": event.get("time"),
+        "time_iso": str(event.get("time_iso") or ""),
+    }
+
+
 def evaluate_driver_event(event: dict[str, Any], *,
                           rules: tuple[DefenseRule, ...] | None = None) -> list[dict[str, Any]]:
     """Evaluate one driver event (raw or already normalized)."""
@@ -70,22 +120,27 @@ def evaluate_driver_event(event: dict[str, Any], *,
 
 def evaluate_client_batch(client: Any, *, event_limit: int = 128,
                           image_limit: int = 64, thread_limit: int = 32,
+                          handle_limit: int = R0_HANDLE_EVENT_BATCH,
                           collect: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Drain the R0 control device queues and evaluate shared WESP defence rules.
 
     Each returned row is ``{"normalized": ..., "matches": [...], "blocked": bool}``.
-    Events with neither a rule match nor a native block are dropped to keep the
-    Guard audit readable.  Missing/unsupported drain methods are ignored so the
-    poller also tolerates older or mocked clients.
+    Handle audit records are a separate destructive queue, drained at most
+    ``handle_limit`` rows per pass (not broadcast to other readers). The client
+    clamps this request to the driver's 64-event IOCTL maximum. Events with
+    neither a rule match nor a native block are dropped to keep the Guard audit
+    readable. Missing/unsupported drain methods are ignored so the poller also
+    tolerates older or mocked clients.
 
-    When ``collect`` is provided, the raw drained ``events``, ``images`` and
-    ``threads`` lists are copied into it so higher-level bridges can consume
-    the same batch without racing on the kernel queues.
+    When ``collect`` is provided, the raw drained ``events``, ``images``,
+    ``threads`` and ``handles`` lists are copied into it so higher-level
+    bridges can consume the same batch without racing on the kernel queues.
     """
     rows: list[dict[str, Any]] = []
     collected_events: list[dict[str, Any]] = []
     collected_images: list[dict[str, Any]] = []
     collected_threads: list[dict[str, Any]] = []
+    collected_handles: list[dict[str, Any]] = []
     drain_events = getattr(client, "drain_events", None)
     if callable(drain_events):
         try:
@@ -136,10 +191,31 @@ def evaluate_client_batch(client: Any, *, event_limit: int = 128,
             matches = evaluate_event(normalized)
             if matches:
                 rows.append({"normalized": normalized, "matches": matches, "blocked": False})
+    drain_handles = getattr(client, "drain_handle_events", None)
+    if callable(drain_handles):
+        try:
+            requested_handle_limit = int(handle_limit)
+        except (TypeError, ValueError, OverflowError):
+            requested_handle_limit = R0_HANDLE_EVENT_BATCH
+        handle_batch_limit = max(0, min(requested_handle_limit, R0_HANDLE_EVENT_BATCH))
+        try:
+            raw_handles = drain_handles(handle_batch_limit) or []
+        except Exception:  # noqa: BLE001 - optional audit ring can be unavailable
+            raw_handles = []
+        collected_handles = list(raw_handles) if isinstance(raw_handles, list) else []
+        for raw in collected_handles:
+            try:
+                normalized = normalize_handle_event(raw)
+            except Exception:  # noqa: BLE001 - 单条坏记录不能丢弃后续已消费的事件
+                continue
+            if normalized is not None:
+                rows.append({"normalized": normalized, "matches": [],
+                             "blocked": bool(normalized["blocked"])})
     if collect is not None:
         collect["events"] = collected_events
         collect["images"] = collected_images
         collect["threads"] = collected_threads
+        collect["handles"] = collected_handles
     return rows
 
 
@@ -168,7 +244,7 @@ def parity_matrix() -> dict[str, Any]:
                               "limitation": "旧驱动事件无创建者字段，按 flags 位回退；仅创建/退出审计，不主动阻断"},
             "ob_create_handle": {"status": "native",
                                  "mechanism": "ObRegisterCallbacks（保护进程/自保护句柄剥离）+ 0.14.0 句柄审计环 + 0.15.0 线程句柄控制写保护",
-                                 "limitation": "仅记录发生权限缩减的受保护目标，不是全量句柄遥测；无法获知目标映像名"},
+             "limitation": "权限缩减及内存守卫观察事件由 Guard 消费式读取（每轮最多 64 条，CLI/合作方可能竞争读取）；不是全量句柄遥测，且无法获知目标映像名或进程创建时间"},
             "remote_thread_guard": {"status": "native",
                                     "mechanism": "0.15.0 跨进程句柄条带：进程句柄剥离 PROCESS_CREATE_THREAD(0x0002)，线程句柄剥离控制写权限（TERMINATE/SUSPEND_RESUME/SET_CONTEXT/SET_INFORMATION/IMPERSONATE 等）",
                                     "limitation": "默认关闭、需显式启用；不追已打开的旧句柄；线程句柄覆盖需 0.15.0+ 驱动"},

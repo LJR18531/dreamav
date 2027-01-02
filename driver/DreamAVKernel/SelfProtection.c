@@ -12,13 +12,11 @@
  *     or protection mode is changed;
  *   - destructive control IOCTLs (clear lists, disable mode, change policy,
  *     terminate via driver, etc.) are refused for every process except the
- *     anchor while protection is active;
- *   - DriverObject->DriverUnload is cleared while active so the service
- *     cannot be stopped/unloaded until the anchor disables protection or dies.
+ *     anchor while protection is active.
  *
- * The only way to release it is from the anchor process itself (normal Guard
- * shutdown) or automatic cleanup when the anchor process exits; the protected
- * process also cannot terminate itself through the driver's terminate IOCTL.
+ * Do not change the unload entry point at runtime. The I/O manager does not
+ * take our private lock when it reads that pointer. Normal unload releases
+ * the anchor after callbacks have drained.
  */
 
 static EX_PUSH_LOCK g_KernelSelfLock;
@@ -28,35 +26,8 @@ static volatile LONG g_KernelSelfActive = 0;
 static volatile LONG g_KernelSelfControlRejected = 0;
 static volatile LONG g_KernelSelfEnableRejected = 0;
 static volatile LONG g_KernelSelfRegistryBlocked = 0;
-static PDRIVER_OBJECT g_KernelSelfDriverObject = NULL;
-static PDRIVER_UNLOAD g_KernelSelfOriginalUnload = NULL;
-static BOOLEAN g_KernelSelfUnloadLocked = FALSE;
 
-static VOID DreamAVKernelSelfLockUnloadLocked(VOID)
-{
-    if (g_KernelSelfUnloadLocked || g_KernelSelfDriverObject == NULL) {
-        return;
-    }
-    if (g_KernelSelfDriverObject->DriverUnload != NULL) {
-        g_KernelSelfOriginalUnload = g_KernelSelfDriverObject->DriverUnload;
-        g_KernelSelfDriverObject->DriverUnload = NULL;
-        g_KernelSelfUnloadLocked = TRUE;
-    }
-}
-
-static VOID DreamAVKernelSelfRestoreUnloadLocked(VOID)
-{
-    if (!g_KernelSelfUnloadLocked || g_KernelSelfDriverObject == NULL) {
-        return;
-    }
-    if (g_KernelSelfOriginalUnload != NULL) {
-        g_KernelSelfDriverObject->DriverUnload = g_KernelSelfOriginalUnload;
-    }
-    g_KernelSelfOriginalUnload = NULL;
-    g_KernelSelfUnloadLocked = FALSE;
-}
-
-VOID DreamAVKernelSelfProtectionInitialize(_In_ PDRIVER_OBJECT DriverObject)
+VOID DreamAVKernelSelfProtectionInitialize(VOID)
 {
     ExInitializePushLock(&g_KernelSelfLock);
     g_KernelSelfProcess = NULL;
@@ -65,9 +36,6 @@ VOID DreamAVKernelSelfProtectionInitialize(_In_ PDRIVER_OBJECT DriverObject)
     InterlockedExchange(&g_KernelSelfControlRejected, 0);
     InterlockedExchange(&g_KernelSelfEnableRejected, 0);
     InterlockedExchange(&g_KernelSelfRegistryBlocked, 0);
-    g_KernelSelfDriverObject = DriverObject;
-    g_KernelSelfOriginalUnload = NULL;
-    g_KernelSelfUnloadLocked = FALSE;
 }
 
 VOID DreamAVKernelSelfProtectionShutdown(VOID)
@@ -80,7 +48,6 @@ VOID DreamAVKernelSelfProtectionShutdown(VOID)
         g_KernelSelfProcess = NULL;
         g_KernelSelfProcessId = NULL;
         InterlockedExchange(&g_KernelSelfActive, 0);
-        DreamAVKernelSelfRestoreUnloadLocked();
     }
     DreamAVReleaseExclusiveLock(&g_KernelSelfLock);
 
@@ -165,7 +132,6 @@ VOID DreamAVKernelSelfProtectionProcessExit(_In_ PEPROCESS Process)
         g_KernelSelfProcess = NULL;
         g_KernelSelfProcessId = NULL;
         InterlockedExchange(&g_KernelSelfActive, 0);
-        DreamAVKernelSelfRestoreUnloadLocked();
     }
     DreamAVReleaseExclusiveLock(&g_KernelSelfLock);
 
@@ -207,7 +173,7 @@ NTSTATUS DreamAVGetKernelSelfProtection(
         Output->SelfProtected =
             (g_ObjectCallbacksRegistered && g_ObjectCallbackHandle != NULL) ? 1u : 0u;
         Output->ControlLocked = 1u;
-        Output->UnloadLocked = g_KernelSelfUnloadLocked ? 1u : 0u;
+        Output->UnloadLocked = 0; /* ABI field retained; no unload interlock. */
     }
     DreamAVReleaseSharedLock(&g_KernelSelfLock);
 
@@ -284,7 +250,6 @@ NTSTATUS DreamAVSetKernelSelfProtection(
         g_KernelSelfProcessId = currentId;
         process = NULL; /* reference transferred to the anchor slot */
         InterlockedExchange(&g_KernelSelfActive, 1);
-        DreamAVKernelSelfLockUnloadLocked();
         DreamAVReleaseExclusiveLock(&g_KernelSelfLock);
         InterlockedExchange((volatile LONG *)&g_ProtectionMode,
                             (LONG)DREAMAV_PROTECTION_ENABLED);
@@ -304,7 +269,6 @@ NTSTATUS DreamAVSetKernelSelfProtection(
             g_KernelSelfProcess = NULL;
             g_KernelSelfProcessId = NULL;
             InterlockedExchange(&g_KernelSelfActive, 0);
-            DreamAVKernelSelfRestoreUnloadLocked();
         }
         DreamAVReleaseExclusiveLock(&g_KernelSelfLock);
 

@@ -162,7 +162,7 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
             },
             "boot_guard_status": {
                 "permission": "driver.read", "params": {},
-                "description": "MBR/GPT/启动扇区写保护（BootGuard 0.16.0+）状态：模式、磁盘数、计数与允许 PID",
+                "description": "BootGuard 诊断状态；真实后端已暂停磁盘挂接，保留查询和关闭",
             },
             "set_boot_guard": {
                 "permission": "driver.write",
@@ -172,7 +172,7 @@ DRIVER_CATALOG: dict[str, dict[str, Any]] = {
                     "allow_pids": "可选 int 数组，最多 8 个受信任 PID（启用进程自动受信任）",
                     "confirm": "mode=off 时必填 true",
                 },
-                "description": "设置启动引导保护：监控/阻断对磁盘前段保护区的原始写、分区表 IOCTL 与写/格式化 SCSI 透传",
+                "description": "真实后端仅接受 off，monitor/block 只可在模拟后端测试",
             },
             "clear_boot_guard": {
                 "permission": "driver.write",
@@ -1898,6 +1898,7 @@ class DriverGateway:
                          "max_rules": int(version.get("max_rules", 0) or 0),
                          "required_version": ag.DRIVER_VERSION_TEXT,
                          "required_max_rules": ag.MAX_RULES})
+        self._check_partner_snapshot(ag, version, status, "status")
         return {"backend": "dreamav-api-guard", **status,
                 "tenant": "partner", "tenant_isolated": True,
                 "shared_rule_capacity": ag.MAX_RULES,
@@ -1905,7 +1906,17 @@ class DriverGateway:
                 "reserved_rules": ag.RESERVED_RULES}
 
     @staticmethod
-    def _require_api_guard_tenant(ag: Any, client: Any) -> dict[str, Any]:
+    def _check_partner_snapshot(ag: Any, version: Any, status: Any, action: str) -> None:
+        error = ag.readiness_error(version, status) if isinstance(status, dict) else "missing status"
+        if not error and (status.get("scope") != "tenant" or type(status.get("owner_id")) is not int
+                          or status["owner_id"] != ag.OWNER_PARTNER):
+            error = "unexpected API Guard tenant"
+        if error:
+            raise p.ProtocolError(p.ERR_CONFLICT, error, details={
+                "driver": "api_guard", "action": action, "reason": "driver_not_ready"})
+
+    @classmethod
+    def _require_api_guard_tenant(cls, ag: Any, client: Any) -> dict[str, Any]:
         version = client.version()
         if int(version.get("max_owners", 0) or 0) < ag.MAX_OWNERS:
             raise p.ProtocolError(
@@ -1927,6 +1938,11 @@ class DriverGateway:
                          "max_rules": int(version.get("max_rules", 0) or 0),
                          "required_version": ag.DRIVER_VERSION_TEXT,
                          "required_max_rules": ag.MAX_RULES})
+        error = ag.readiness_error(version)
+        if error:
+            raise p.ProtocolError(p.ERR_CONFLICT, error, details={
+                "driver": "api_guard", "action": "tenant_check", "reason": "driver_not_ready"})
+        cls._check_partner_snapshot(ag, version, client.status(), "tenant_check")
         return version
 
     def _api_guard_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1942,9 +1958,7 @@ class DriverGateway:
                 version = client.version()
                 return {"backend": "dreamav-api-guard", **version,
                         "tenant": "partner",
-                        "tenant_ready": (
-                    int(version.get("max_owners", 0) or 0) >= ag.MAX_OWNERS
-                    and int(version.get("max_rules", 0) or 0) >= ag.MAX_RULES)}
+                        "tenant_ready": not ag.readiness_error(version)}
             self._require_api_guard_tenant(ag, client)
             if action == "set_mode":
                 mode = params.get("mode")
@@ -2275,6 +2289,7 @@ class MockDriverGateway(DriverGateway):
         return {
             "available": True, "backend": "dreamav-arp", "mock": True,
             "version": ac.ABI_VERSION, "mode": state["mode"],
+            "driver_version": ac.DRIVER_VERSION, "ready": True,
             "active": state["mode"] != "off",
             "flags": flags,
             "flag_names": [name for name, bit in ac.FLAG_NAMES.items() if flags & bit],

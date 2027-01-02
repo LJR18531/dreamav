@@ -31,10 +31,11 @@ def _make_mbr(parts) -> bytes:
     return bytes(data)
 
 
-def _make_gpt_disk(total_sectors: int = 131072, sector_size: int = 512):
+def _make_gpt_disk(total_sectors: int = 131072, sector_size: int = 512,
+                   type_guid_hex: str = "A2A0D0EBE5B9334487C068B6B72699C7"):
     entry_count, entry_size = 128, 128
     entries = bytearray(entry_count * entry_size)
-    entries[0:16] = bytes.fromhex("A2A0D0EBE5B9334487C068B6B72699C7")
+    entries[0:16] = bytes.fromhex(type_guid_hex)
     entries[16:32] = b"\x11" * 16
     struct.pack_into("<QQQ", entries, 32, 2048, 100000, 0)
     name = "EFI System".encode("utf-16le")
@@ -127,6 +128,7 @@ def test_boot_analyze_valid_gpt_and_vbr_clean():
     assert gpt["present"] and gpt["valid"] and gpt["backup_matches"] is True
     assert gpt["partitions"][0]["name"] == "EFI System"
     assert gpt["partitions"][0]["last_lba"] == 100000
+    assert gpt["esp_present"] is False and gpt["esp_partitions"] == []
     vbr = report["vbrs"][0]
     assert vbr["filesystem"] == "NTFS" and vbr["anomalies"] == []
 
@@ -255,13 +257,54 @@ def _boot_files_fixture(digest: str = "a" * 64) -> list[dict]:
     ]
 
 
-def _disk_fixture() -> dict:
-    mbr, primary, backup, disk_size = _make_gpt_disk()
+def _disk_fixture(esp: bool = False) -> dict:
+    guid = ("28732AC11FF8D211BA4B00A0C93EC93B" if esp
+            else "A2A0D0EBE5B9334487C068B6B72699C7")
+    mbr, primary, backup, disk_size = _make_gpt_disk(type_guid_hex=guid)
     return {
         "index": 0, "path": r"\\.\PhysicalDrive0", "mbr": mbr,
         "gpt_primary": primary, "gpt_backup": backup,
         "sector_size": 512, "size_bytes": disk_size,
     }
+
+
+def test_gpt_esp_semantic_field_and_baseline_disappearance(tmp_path):
+    baseline = tmp_path / "baseline.json"
+    history = tmp_path / "history.json"
+    common = dict(
+        firmware=_firmware_fixture(), boot_files=_boot_files_fixture(),
+        volumes=[{"name": "C:", "data": _make_vbr("NTFS")}],
+        baseline_path=baseline, history_path=history,
+    )
+    first = bg.audit_boot(record=True, include_clean=True,
+                          disks=[_disk_fixture(esp=True)], **common)
+    assert first["ok"] is True
+    gpt_row = next(item for item in first["items"] if item["kind"] == "gpt")
+    assert gpt_row["esp_present"] is True
+    assert gpt_row["esp_partitions"] == [0]
+    # Direct analyzer contract: valid GPT with ESP type GUID.
+    direct = bg.analyze_boot_buffers(
+        mbr=_disk_fixture(esp=True)["mbr"],
+        gpt_primary=_disk_fixture(esp=True)["gpt_primary"],
+        gpt_backup=_disk_fixture(esp=True)["gpt_backup"],
+        sector_size=512, disk_size=_disk_fixture(esp=True)["size_bytes"],
+    )
+    assert direct["gpt"]["valid"] is True
+    assert direct["gpt"]["esp_present"] is True
+    assert direct["gpt"]["esp_partitions"] == [0]
+
+    # Replace ESP with a normal data partition and recompute valid GPT CRCs:
+    # structurally legal GPT, but ESP disappeared from the baseline.
+    vanished = bg.audit_boot(disks=[_disk_fixture(esp=False)], **common)
+    assert vanished["baseline"]["status"] == "changed"
+    change = next(item for item in vanished["baseline"]["changes"]
+                  if item["code"] == "gpt_esp_missing")
+    assert change["severity"] == "critical"
+    assert change["old"]["present"] is True
+    assert change["new"]["present"] is False
+    codes = {code for item in vanished["items"] for code in (item.get("codes") or [])}
+    assert "gpt_esp_missing" in codes
+    assert "gpt_changed" in codes
 
 
 def test_audit_boot_offline_record_and_baseline_changes(tmp_path):

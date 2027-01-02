@@ -93,7 +93,7 @@ def test_backend_get_returns_rich_status_and_presets(monkeypatch: pytest.MonkeyP
         "windows": "10.0", "error": "", "events": 0,
     })
     monkeypatch.setattr(api, "_r0_status", lambda: {
-        "available": True, "read_only": False, "driver_version_text": "1.2.3",
+        "available": True, "ready": True, "read_only": False, "driver_version_text": "0.20.1",
         "mode": "block", "error": "",
     })
     api._guard = None
@@ -170,7 +170,7 @@ def test_guard_start_applies_saved_preset_and_r0_backend(monkeypatch: pytest.Mon
     cfg = _FakeConfig({"security.backend": "r0", "guard.preset": "balanced", "wesp.enabled": True})
     monkeypatch.setattr(api_mod, "load_config", lambda: cfg)
     monkeypatch.setattr(api, "_r0_status", lambda: {
-        "available": True, "read_only": False, "driver_version_text": "1.2.3", "error": "",
+        "available": True, "ready": True, "read_only": False, "driver_version_text": "0.20.1", "error": "",
     })
     monkeypatch.setattr(api, "_wesp_monitor", None)
     captured: list[dict] = []

@@ -49,6 +49,7 @@ CATEGORY_LABELS = {
     "execution": "进程执行",
     "input_capture": "键盘/输入捕获",
     "browser_hijack": "浏览器劫持",
+    "hvm_behavior": "HVM行为链",
     "static_pe": "静态分析",
 }
 
@@ -65,6 +66,13 @@ VM_WEAK_STRINGS = ("sandbox",)
 PROC_ENUM_RESOLVE_APIS = frozenset({
     "CreateToolhelp32Snapshot", "Process32First", "Process32Next",
     "EnumProcesses", "EnumProcessModules", "GetModuleFileNameExA",
+})
+# 仅用于“动态解析并准备直接调用”的高风险原生 NT 接口：强制蓝屏/硬错误、改对象
+# ACL、创建符号链接/目录对象、令牌比较、终止进程等；正常程序几乎不会在运行期
+# 通过 GetProcAddress 批量解析这些低层入口，常见于提权绕过/反分析/系统篡改载荷。
+RARE_NATIVE_RESOLVE_APIS = frozenset({
+    "NtRaiseHardError", "NtSetSecurityObject", "NtCreateSymbolicLinkObject",
+    "NtCompareTokens", "NtTerminateProcess", "NtCreateDirectoryObjectEx",
 })
 PERSIST_KEYS = (
     "\\currentversion\\run",
@@ -268,7 +276,13 @@ def _runtime_resolution_view(
     resolve_events: list[tuple[str, str]] = []
     api_set_seen = False
     for event in events:
-        if event.get("type") != "resolve" or not event.get("api_name"):
+        etype = str(event.get("type") or "")
+        if etype == "module":
+            mod = str(event.get("module") or event.get("detail") or "").lower()
+            if mod.startswith(("api-ms-win-", "ext-ms-")) or "api-ms-win-" in mod or "ext-ms-" in mod:
+                api_set_seen = True
+            continue
+        if etype != "resolve" or not event.get("api_name"):
             continue
         name = str(event.get("api_name") or "")
         module = str(event.get("module") or "").lower()
@@ -278,8 +292,11 @@ def _runtime_resolution_view(
     resolved_names = {name for name, _ in resolve_events}
     runtime_bootstrap = (
         api_set_seen
-        and "InitializeCriticalSectionEx" in resolved_names
         and bool(resolved_names & {"FlsAlloc", "FlsSetValue", "FlsGetValue", "FlsFree"})
+        and (
+            "InitializeCriticalSectionEx" in resolved_names
+            or {"EncodePointer", "DecodePointer"} <= resolved_names
+        )
     )
     if not runtime_bootstrap:
         return raw_resolve, raw_libs, resolved_names, False
@@ -356,15 +373,17 @@ def _runtime_resolution_view(
 def _is_generic_dll_resolver(
     counts: Counter, events: list[dict[str, Any]] | None, is_dll: bool
 ) -> bool:
-    """DLL 解析上百个导出、加载多个模块、但未执行可执行内存操作：按导入分发器看待。
+    """DLL 解析上百个不同导出、加载多个模块、但未执行可执行内存操作：按导入分发器看待。
 
     这类模式在正常 COM/系统 DLL 中很常见（一次解析大量跨模块导出后按需调用）；
-    动态解析本身不应再折算成加壳/隐藏执行/注入证据。若同时出现可执行内存操作、
-    FlushInstructionCache 或隐藏属性，则仍按原规则计分。
+    动态解析本身不应再折算成加壳/隐藏执行/注入证据。统计按「不同导出名」去重：
+    服务/守护循环里反复解析同一批 API 不应被当成解析了上百个导出。
+    若同时出现可执行内存操作、FlushInstructionCache 或隐藏属性，则仍按原规则计分。
     """
     if not is_dll:
         return False
-    resolve = counts.get("GetProcAddress", 0)
+    resolved = _resolved_api_names(events or [])
+    resolve = len(resolved) if events else counts.get("GetProcAddress", 0)
     libs = (
         counts.get("LoadLibraryA", 0)
         + counts.get("LoadLibraryW", 0)
@@ -375,7 +394,6 @@ def _is_generic_dll_resolver(
         return False
     if counts.get("SetFileAttributesA") or counts.get("SetFileAttributesW"):
         return False
-    resolved = _resolved_api_names(events or [])
     if "FlushInstructionCache" in resolved:
         return False
     for event in events or []:
@@ -455,7 +473,8 @@ def _contains_any(text: str, needles: tuple[str, ...]) -> bool:
 
 
 def _registry_text(event: dict[str, Any]) -> str:
-    return f"{event.get('key', '')}\\{event.get('value', '')}".lower()
+    key = re.sub(r"[\\/]+", lambda _m: "\\", str(event.get("key", "")))
+    return f"{key}\\{event.get('value', '')}".lower()
 
 
 def _score_injection(
@@ -464,6 +483,16 @@ def _score_injection(
     evidence: list[str] = []
     alloc_ex = counts.get("VirtualAllocEx", 0)
     wpm = counts.get("WriteProcessMemory", 0)
+    if events:
+        # 仅统计真正跨进程的 WriteProcessMemory：安全软件/运行库常用
+        # WriteProcessMemory(GetCurrentProcess(), ...) 修补自身内存，不是注入。
+        _self_wpm = sum(
+            1 for event in events
+            if event.get("type") == "injection"
+            and event.get("api") == "WriteProcessMemory"
+            and event.get("process_self")
+        )
+        wpm = max(0, wpm - _self_wpm)
     crt = counts.get("CreateRemoteThread", 0)
     apc = counts.get("QueueUserAPC", 0)
     context = counts.get("SetThreadContext", 0)
@@ -501,7 +530,11 @@ def _score_injection(
         score += 0.1
         evidence.append("OpenProcess + ReadProcessMemory（跨进程读取）")
     for event in events:
-        if event.get("type") == "injection" and event.get("starts_mz"):
+        if (
+            event.get("type") == "injection"
+            and event.get("starts_mz")
+            and not event.get("process_self")
+        ):
             score += 0.1
             evidence.append("写入远端内存的数据带 MZ 头")
             break
@@ -522,9 +555,14 @@ def _score_injection(
         len(resolved_inj) == 1
         and resolved_inj[0] in ("NtUnmapViewOfSection", "ZwUnmapViewOfSection")
     )
-    if strong_resolved_inj and not weak_resolved_only and not _is_generic_dll_resolver(counts, events, is_dll):
-        # 运行时自己解析强注入 API（分配/写入/远程线程/进程空洞化）足以按动态注入计分；
-        # 只解析 SetThreadContext 这类通用线程上下文名（调试器/系统 DLL 延迟导入）不算。
+    if (
+        (len(strong_resolved_inj) >= 2 or any(int(counts.get(api, 0) or 0) > 0 for api in strong_resolved_inj))
+        and not weak_resolved_only
+        and not _is_generic_dll_resolver(counts, events, is_dll)
+    ):
+        # 运行时解析到多项强注入 API（分配/写入/远程线程/进程空洞化）才按动态注入计分；
+        # 只解析到单个 VirtualAllocEx/WriteProcessMemory 等名字常见于正常程序延迟导入
+        # 或功能探测（例如 Qt 程序解析 VirtualAllocEx），降为弱信号，避免误报。
         score += 0.35
         evidence.append("运行时动态解析注入相关 API: " + ", ".join(resolved_inj[:4]))
     elif resolved_inj and not _is_generic_dll_resolver(counts, events, is_dll):
@@ -543,7 +581,7 @@ def _score_persistence(counts: Counter, events: list[dict[str, Any]], text: str)
         # 浏览器辅助对象注册通常先创建 BHO 根键，再在其下创建 CLSID 子键并写
         # CLSID/模块值。仅创建根键并写根默认值常见于注册表清理/设置工具，不能
         # 单独算作浏览器扩展持久化；必须出现根键下的非空子键创建。
-        key_lower = str(event.get("key") or "").lower()
+        key_lower = re.sub(r"[\\/]+", lambda _m: "\\", str(event.get("key") or "")).lower()
         if action == "create" and "\\browser helper objects" in key_lower:
             tail = key_lower.split("\\browser helper objects", 1)[1]
             if any(seg.strip() for seg in tail.split("\\")):
@@ -719,15 +757,17 @@ def _score_browser_hijack(counts: Counter, events: list[dict[str, Any]]) -> tupl
     for event in events:
         if event.get("type") != "registry" or event.get("action") != "set":
             continue
-        key_lower = str(event.get("key") or "").lower()
+        key_lower = re.sub(r"[\\/]+", lambda _m: "\\", str(event.get("key") or "")).lower()
         value_lower = str(event.get("value") or "").strip().lower()
         data = str(event.get("data") or "")
         data_lower = data.lower()
         if (
             "\\internet explorer\\main" in key_lower
             and value_lower in strong_values
-            and ("http://" in data_lower or "https://" in data_lower or value_lower == "start page")
+            and ("http://" in data_lower or "https://" in data_lower)
         ):
+            # 仅把 IE 主页/搜索页指向远程 http(s) 站点才算劫持；res:// 内置资源、
+            # about:blank、本地帮助页等是 IE/安装程序自身的正常配置。
             score = max(score, 0.8)
             evidence.append(f"篡改 IE 浏览器设置: {event.get('value')} = {data[:100]}")
             continue
@@ -757,6 +797,20 @@ def _score_network(counts: Counter, events: list[dict[str, Any]], text: str) -> 
         score += 0.9
         urls = [e.get("url", "") for e in events if e.get("type") == "download" and e.get("url")]
         evidence.append(f"{downloads[0]} 下载文件" + (f": {urls[0][:100]}" if urls else ""))
+    # 托管/封装下载器（如 .NET WebClient）可能只在事件层记录 URLDownloadToFileW
+    # 的 download 事件，底层 api_names 计数里没有该导出；显式下载到 HTTP(S) URL
+    # 仍是真实下载行为（良性遥测/本地请求不会产生 download 事件）。
+    _dl_events = [
+        e for e in events
+        if e.get("type") == "download"
+        and str(e.get("url") or e.get("detail") or "").strip().lower().startswith(
+            ("http://", "https://")
+        )
+    ]
+    if _dl_events and not downloads:
+        score += 0.9
+        _dl_url = str(_dl_events[0].get("url") or _dl_events[0].get("detail") or "")
+        evidence.append(f"运行时下载文件: {_dl_url[:100]}")
     winhttp = sum(
         counts.get(name, 0)
         for name in ("WinHttpConnect", "WinHttpOpenRequest", "WinHttpSendRequest", "WinHttpReceiveResponse")
@@ -806,11 +860,57 @@ def _score_network(counts: Counter, events: list[dict[str, Any]], text: str) -> 
         winhttp = 0
         wininet = 0
     if winhttp:
-        score += 0.6
+        _net_body = any(
+            counts.get(_n, 0)
+            for _n in (
+                "WinHttpReceiveResponse", "WinHttpReadData",
+                "WinHttpQueryDataAvailable", "InternetReadFile",
+            )
+        )
+        # 真正读取响应体，或高频握手/重试（>=8）才按强联网行为计分；仅
+        # 少量 Open/Connect/Send 的成功请求（遥测上报/健康检查）为弱信号 0.45。
+        # 只有单个握手阶段记录（例如只有 WinHttpReceiveResponse 而没有观察到
+        # 请求阶段）时，即便读过响应体也可能只是普通更新检查，仍按弱信号计分。
+        score += 0.6 if ((_net_body and winhttp >= 2) or winhttp >= 8) else 0.45
         evidence.append(f"WinHTTP 联网 API×{winhttp}")
     if wininet:
-        score += 0.6
+        _net_body = any(
+            counts.get(_n, 0)
+            for _n in (
+                "WinHttpReceiveResponse", "WinHttpReadData",
+                "WinHttpQueryDataAvailable", "InternetReadFile",
+            )
+        )
+        _wininet_open_url = counts.get("InternetOpenUrlA", 0) + counts.get("InternetOpenUrlW", 0)
+        # 直接 InternetOpenUrlA/W 已是发起具体 URL 请求；读取响应体、
+        # 高频重试（>=8）或明确 OpenUrl 时才按强联网行为计分，仅少量
+        # Open/Connect/Send 的成功请求（遥测上报/健康检查）保持弱信号 0.45。
+        score += 0.6 if (
+            _net_body or wininet >= 8 or _wininet_open_url
+        ) else 0.45
         evidence.append(f"WinINet 联网 API×{wininet}")
+    if winhttp or wininet:
+        # 请求明确指向下载端点或可执行/脚本文件名（非回环主机）：在已有联网
+        # 请求基础上补充“拉取载荷”语义，与 URLDownloadToFileW 下载证据同向；
+        # 仅遥测上报/健康检查路径（无下载指标）不叠加。
+        _marker_urls = []
+        for _e in events or []:
+            if _e.get("type") != "network":
+                continue
+            _u = str(_e.get("url") or _e.get("detail") or "").strip()
+            if _u.startswith("http_request "):
+                _u = _u[len("http_request "):].strip()
+            if not _u.lower().startswith(("http://", "https://")):
+                continue
+            if re.search(
+                r"(?:/download(?:[/?]|$)|\.(?:exe|dll|msi|ps1|bat|cmd|scr|hta|vbs|js)(?:[?#].*)?$)",
+                _u,
+                re.IGNORECASE,
+            ):
+                _marker_urls.append(_u)
+        if _marker_urls:
+            score += 0.2
+            evidence.append(f"联网请求指向下载端点/可执行文件: {_marker_urls[0][:100]}")
     if sockets >= 3:
         # 单纯 socket API 次数无法区分正常联网软件与恶意程序（Steam 等正常
         # 程序也会做多次连接/收发）；作为弱并集信号保留，强网络证据由
@@ -825,6 +925,31 @@ def _score_network(counts: Counter, events: list[dict[str, Any]], text: str) -> 
         # 与其它弱信号组合时仍可参与并集评分。
         score += 0.08
         evidence.append("单次 socket API 调用")
+    # 原始 Winsock 通道在非标准端口直接发送 TLS ClientHello：正常 HTTPS 客户端
+    # 通常访问 443/8443 等标准端口并经由 WinHTTP/Schannel；自实现 TLS 栈 +
+    # 非常规端口更像隐蔽 C2/后门信令。仅作为网络类中强信号（+0.18），单独仍
+    # 不越线，需与动态解析/可执行内存/持久化等其他行为并集。
+    tls_custom: list[str] = []
+    for _e in events:
+        if _e.get("type") != "network" or _e.get("action") != "tls_handshake":
+            continue
+        _addr = str(_e.get("address") or "").strip()
+        if not _addr:
+            continue
+        _host, _, _port_s = _addr.rpartition(":")
+        try:
+            _port = int(_port_s)
+        except Exception:
+            continue
+        if _host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or _host.startswith("127."):
+            continue
+        if _port in (80, 443, 8080, 8443):
+            continue
+        if _addr not in tls_custom:
+            tls_custom.append(_addr)
+    if tls_custom:
+        score += 0.18
+        evidence.append(f"原始 socket 非标准端口 TLS 握手: {tls_custom[0][:100]}")
     if sockets >= 50 and int(counts.get("IsDebuggerPresent", 0) or 0) > 0:
         # 大≥50 次 socket 操作同时进行反调试检测：正常网络程序不会把高频
         # 网络行为与 IsDebuggerPresent 组合；单有高频 socket 或单有反调试
@@ -862,7 +987,29 @@ def _score_crypto(counts: Counter, events: list[dict[str, Any]]) -> tuple[float,
     _eff_resolve, _eff_libs, _resolved_names, _runtime_bootstrap = _runtime_resolution_view(counts, events)
     encrypt = sum(counts.get(name, 0) for name in ("CryptEncrypt", "BCryptEncrypt"))
     decrypt = sum(counts.get(name, 0) for name in ("CryptDecrypt", "BCryptDecrypt"))
-    keygen = sum(counts.get(name, 0) for name in ("CryptGenKey", "CryptAcquireContextA", "BCryptOpenAlgorithmProvider"))
+    _acq_ctx = sum(counts.get(name, 0) for name in ("CryptAcquireContextA", "CryptAcquireContextW"))
+    _hard_keygen = sum(counts.get(name, 0) for name in ("CryptGenKey", "BCryptOpenAlgorithmProvider"))
+    # 若获取 CSP 后**只**调用 CryptGenRandom 生成随机数（GUID/临时名/盐值等），
+    # 没有任何其它 Crypt*/BCrypt*/NCrypt* 操作（哈希、派生、导入导出、加解密、
+    # 生成密钥…），那只是把 CSP 当随机源用，不是「密钥/算法初始化」。
+    _other_crypto_ops = 0
+    for _cname, _cn in counts.items():
+        _cs = str(_cname)
+        if _cs.startswith("unmodeled:"):
+            _cs = _cs[len("unmodeled:"):]
+        if not _cs.startswith(("Crypt", "BCrypt", "NCrypt")):
+            continue
+        if _cs in (
+            "CryptAcquireContextA", "CryptAcquireContextW", "CryptReleaseContext",
+            "CryptGenRandom", "BCryptGenRandom",
+        ):
+            continue
+        _other_crypto_ops += int(_cn or 0)
+    _csp_rng_only = bool(
+        _acq_ctx and not _hard_keygen and not encrypt and not decrypt
+        and counts.get("CryptGenRandom", 0) and _other_crypto_ops == 0
+    )
+    keygen = _hard_keygen + (0 if _csp_rng_only else _acq_ctx)
     if encrypt:
         score += 0.25
         evidence.append(f"加密 API×{encrypt}")
@@ -872,9 +1019,9 @@ def _score_crypto(counts: Counter, events: list[dict[str, Any]]) -> tuple[float,
         if _eff_resolve >= 20:
             # 密钥/算法初始化与高次数动态 API 解析同时出现：常见于加密壳/勒索/
             # 反分析载荷先批量解析加密与系统 API 再初始化算法。良性语料里带密钥
-            # 初始化的样本最高只解析过 8 个 API，18k 良性 0 命中；黑样本命中 2 例
-            # 仅靠该组合漏报（23/38 次解析 + 密钥初始化）。
-            score += 0.15
+            # 初始化的样本最高只解析过 8 个 API，全量 30k 良性 0 命中；黑样本命中
+            # 2 例仅靠该组合漏报（23/38 次解析 + 密钥初始化）。
+            score += 0.20
             evidence.append(
                 f"密钥/算法初始化 + 大量动态 API 解析×{_eff_resolve}（加密载荷组合）"
             )
@@ -973,6 +1120,29 @@ def _score_crypto(counts: Counter, events: list[dict[str, Any]]) -> tuple[float,
     elif len(suspicious_deletes) >= 3:
         score += 0.04
         evidence.append(f"文件删除×{len(suspicious_deletes)}")
+    _set_attrs = (
+        int(counts.get("SetFileAttributesA", 0) or 0)
+        + int(counts.get("SetFileAttributesW", 0) or 0)
+    )
+    _reg_creates = (
+        int(counts.get("RegCreateKeyA", 0) or 0)
+        + int(counts.get("RegCreateKeyExA", 0) or 0)
+        + int(counts.get("RegCreateKeyW", 0) or 0)
+        + int(counts.get("RegCreateKeyExW", 0) or 0)
+    )
+    if len(suspicious_deletes) >= 3 and _set_attrs >= 3:
+        # 批量删除普通文件同时成批改文件属性（隐藏/系统/只读），再叠加高频
+        # 遍历/注册表改写时为破坏型清除/勒索落盘特征；安装器批量清理临时目录
+        # 不会反复改文件属性。
+        score += 0.55
+        evidence.append(
+            f"批量文件删除×{len(suspicious_deletes)} + 属性修改×{_set_attrs}（破坏型清除组合）"
+        )
+    if len(suspicious_deletes) >= 8 and enumerations >= 10 and _reg_creates >= 2:
+        score += 0.55
+        evidence.append(
+            f"密集文件遍历×{enumerations} + 批量删除×{len(suspicious_deletes)} + 注册表改写×{_reg_creates}（批量破坏/持久化组合）"
+        )
     # 向多个磁盘卷根目录写入同一份非空内容：典型勒索信（README/恢复说明）在
     # 各盘符投放行为；安装器/普通软件即使在根目录放说明文件也很少跨多个盘符
     # 写入完全相同内容。按写入事件的内容哈希与卷根路径判定，不依赖文件名。
@@ -1033,6 +1203,21 @@ def _score_antianalysis(
         evidence.append(
             f"RegisterServiceProcess×{counts['RegisterServiceProcess']}（隐藏进程/服务注册，规避任务管理器）"
         )
+    elif (
+        counts.get("CreateToolhelp32Snapshot")
+        and (counts.get("Process32First") or counts.get("Process32Next"))
+        and (counts.get("InternetOpenA") or counts.get("InternetOpenW"))
+        and any(
+            e.get("type") == "resolve" and str(e.get("api_name") or "") == "RegisterServiceProcess"
+            for e in events
+        )
+    ):
+        # 运行期探测 NT 不存在的隐藏进程导出 RegisterServiceProcess，同时枚举
+        # 进程快照并通过 WinINet 探测联网状态：隐藏自身进程 + 环境/外联探测
+        # 组合，正常程序不会解析该导出；单个解析意图（如安全组件 API 扫描）
+        # 不单独计分，避免误伤。
+        score += 0.55
+        evidence.append("解析隐藏进程 API RegisterServiceProcess + 进程枚举/WinINet 探测")
     # Sleep(INFINITE=0xFFFFFFFF) 是合法线程同步/等待语义（sleepEx/auth worker
     # 反复等待 APC），不代表「反沙箱超长拖延」；不要把它累计成恶意证据。
     sleeps = [
@@ -1044,9 +1229,53 @@ def _score_antianalysis(
         1 for e in events
         if e.get("type") == "process" and e.get("action") in ("create", "exec")
     )
+    _suspicious_timing = False
     if sleeps:
         total = sum(sleeps)
         long_sleeps = [ms for ms in sleeps if ms >= 30000]
+        medium_sleeps = [ms for ms in sleeps if ms >= 10000]
+        # 只有出现长睡（>=30s）、反复中长睡（>=10 次且累计 >=5 分钟）等
+        # 明显延时模式，才属于反沙箱时序规避并参与 GetTickCount/动态解析组合；
+        # 服务/守护线程每 1~10 秒轮询、累计几十秒到两分钟是正常业务循环，
+        # 不触发时序反调试组合证据。单次 2~60 分钟等待（更新检查/启动器轮询）
+        # 同样不触发组合。
+        _tick_calls = int(counts.get("GetTickCount", 0) or 0) + int(counts.get("GetTickCount64", 0) or 0) if counts is not None else 0
+        _short_subsecond = [ms for ms in sleeps if 0 < ms < 1000]
+        _has_exec_mem_event = any(
+            e.get("type") == "memory" and (int(e.get("prot") or 0) & 0xF0)
+            for e in events
+        )
+        _event_wait_calls = 0
+        if counts is not None:
+            for _wname in (
+                "WTSWaitSystemEvent", "WaitForSingleObject", "WaitForSingleObjectEx",
+                "WaitForMultipleObjects", "WaitForMultipleObjectsEx",
+                "MsgWaitForMultipleObjects", "MsgWaitForMultipleObjectsEx",
+                "GetMessageA", "GetMessageW", "PeekMessageA", "PeekMessageW",
+                "SleepEx", "WaitOnAddress", "SignalObjectAndWait",
+                "WaitForDebugEvent", "WSAWaitForMultipleEvents",
+            ):
+                _event_wait_calls += int(counts.get(_wname, 0) or 0)
+                _event_wait_calls += int(counts.get("unmodeled:" + _wname, 0) or 0)
+        # 事件/消息/同步对象等待循环（如服务线程 WTSWaitSystemEvent + Sleep(1)）
+        # 里的短睡是节流等待，不是反沙箱时序探测；等待 API 与短睡量级相当时
+        # 不把短睡计入时序反调试组合。
+        _event_wait_driven = len(_short_subsecond) >= 2 and _event_wait_calls >= max(
+            8, len(_short_subsecond) // 4
+        )
+        _suspicious_timing = (
+            bool(long_sleeps)
+            or (len(medium_sleeps) >= 10 and sum(medium_sleeps) >= 300000)
+            or (
+                len(_short_subsecond) >= 2
+                and sum(_short_subsecond) >= 500
+                and _tick_calls >= 4
+                and _has_exec_mem_event
+                and not _event_wait_driven
+            )
+        )
+        if len(long_sleeps) == 1 and 120000 <= long_sleeps[0] <= 3600000:
+            _suspicious_timing = False
         if long_sleeps:
             # 单次 30~120 秒长睡常是壳/木马避开沙箱的短等待（随后继续载荷），
             # 与反复超长睡（守护/后台轮询）区分：后者仍按 .2 弱信号累计。
@@ -1081,7 +1310,6 @@ def _score_antianalysis(
                 f"反复超长 Sleep×{len(long_sleeps)}（累计 {sum(long_sleeps)}ms，反沙箱拖延）"
             )
         else:
-            medium_sleeps = [ms for ms in sleeps if ms >= 10000]
             if len(medium_sleeps) >= 10 and sum(medium_sleeps) >= 300000:
                 # 每次 10~30s 连续 10 次以上（累计 >=5 分钟）同样构成拖延，
                 # 但阈比 30s 长睡更严（次数/总时长双门槛），避免普通定时轮询误伤。
@@ -1089,7 +1317,7 @@ def _score_antianalysis(
                 evidence.append(
                     f"反复超长 Sleep×{len(medium_sleeps)}（累计 {sum(medium_sleeps)}ms，反沙箱拖延）"
                 )
-        if total >= 60000 and len(sleeps) >= 2:
+        if total >= 120000 and len(sleeps) >= 2:
             score += 0.1
             evidence.append(f"累计 Sleep {total}ms")
         # 长时间等待后再批量删除文件：延时清理/规避取证组合（黑样本 4 条命中，
@@ -1100,8 +1328,10 @@ def _score_antianalysis(
         if total >= 60000 and file_deletes >= 3:
             score += 0.35
             evidence.append(f"长时间等待（Sleep 累计 {total}ms）+ 多文件删除×{file_deletes}（延时清理）")
-    if counts.get("GetTickCount") or counts.get("GetTickCount64"):
-        if sleeps:
+    if sleeps and _suspicious_timing:
+        _tick = int(counts.get("GetTickCount", 0) or 0) + int(counts.get("GetTickCount64", 0) or 0)
+        sleep_calls = int(counts.get("Sleep", 0) or 0) + int(counts.get("SleepEx", 0) or 0)
+        if _tick or sleep_calls:
             score += 0.1
             evidence.append("GetTickCount + Sleep（时序反调试）")
             has_exec_mem = any(
@@ -1152,14 +1382,19 @@ def _score_antianalysis(
         and e.get("api") == "NtSetInformationThread"
         and any(token in str(e.get("detail", "")) for token in ("class=17", "class=0x11"))
     ]
-    if nt_hides:
+    if nt_hides and not is_dll:
+        # DLL 的入口在宿主进程里由宿主/加载器调用，DRM、反作弊、授权与安全类
+        # 组件在 DllMain 里调用 ThreadHideFromDebugger 属于常见自保护；对 DLL
+        # 不把单次隐藏线程计入主程序级别的反调试权重（EXE 保持原判据）。
         score += 0.10
         evidence.append("NtSetInformationThread(class=0x11 ThreadHideFromDebugger)")
     _load_libs = sum(
         int(counts.get(_k, 0) or 0)
         for _k in ("LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW")
     )
-    if counts.get("CheckRemoteDebuggerPresent") and _load_libs:
+    if counts.get("CheckRemoteDebuggerPresent") and _load_libs and not is_dll:
+        # LoadLibrary 在 DLL 里本就是常规操作（延迟加载/插件/资源模块），与一次
+        # CheckRemoteDebuggerPresent 的组合不构成主程序级别的反分析证据。
         score += 0.20
         evidence.append("CheckRemoteDebuggerPresent + 运行时 LoadLibrary（反调试+动态加载组合）")
     _exec_protect_events = 0
@@ -1180,9 +1415,40 @@ def _score_antianalysis(
         )
     strong_hits = [needle for needle in VM_STRONG_STRINGS if needle in text]
     weak_hits = [needle for needle in VM_WEAK_STRINGS if needle in text]
+    # 运行时 OutputDebugString 输出商业保护器/虚拟机壳名称（Themida/WinLicense、
+    # VMProtect 等）不属于静态字符串：这是壳在模拟环境中主动运行的调试日志行为。
+    # 正常软件一般不会在调试输出里声明自己经过商业加壳/代码虚拟化保护。
+    _protector_banner_tokens = (
+        "themida", "winlicense", "oreans", "vmprotect", "enigma protector",
+        "asprotect", "obsidium", "safengine", "armadillo",
+    )
+    _protector_banners: list[str] = []
+    for _ev in events:
+        if _ev.get("type") != "antidebug":
+            continue
+        if not str(_ev.get("api") or "").startswith("OutputDebugString"):
+            continue
+        _detail = str(_ev.get("detail") or "").lower()
+        for _tok in _protector_banner_tokens:
+            if _tok in _detail and _tok not in _protector_banners:
+                _protector_banners.append(_tok)
+    if _protector_banners:
+        score += 0.45
+        evidence.append(
+            "运行时保护器/代码虚拟化壳调试输出: " + ", ".join(_protector_banners[:3])
+        )
     if strong_hits:
         score += 0.3
         evidence.append("VM/沙箱检测字符串: " + ", ".join((strong_hits + weak_hits)[:4]))
+        _sleep_calls = int(counts.get("Sleep", 0) or 0)
+        if max(len(sleeps), _sleep_calls) >= 200 and resolve_calls >= 3 and _load_libs >= 3:
+            # 识别到具体虚拟化平台（vbox/vmware 等）后进入高频等待轮询，并动态
+            # 解析加载系统模块：典型反沙箱判定后的延迟/规避链路；普通虚拟化
+            # 组件自身不会在短预算内反复 Sleep 上千次再动态解析 API。
+            score += 0.35
+            evidence.append(
+                f"VM 检测 + 高频等待×{max(len(sleeps), _sleep_calls)} + 动态 API 解析×{resolve_calls}/加载×{_load_libs}（反沙箱延迟组合）"
+            )
     elif weak_hits:
         score += 0.1
         evidence.append("弱 VM/沙箱检测字符串: " + ", ".join(weak_hits[:4]))
@@ -1199,6 +1465,17 @@ def _score_privilege(
         # 正常管理工具里很常见，单独只给弱信号，必须叠加真正的高风险行为。
         score += 0.02
         evidence.append(f"AdjustTokenPrivileges×{counts['AdjustTokenPrivileges']}")
+        _elevated = [
+            e for e in (events or [])
+            if e.get("action") == "shell_execute"
+            and "runas" in str(e.get("verb") or "").lower()
+        ]
+        if _elevated:
+            # 先启用令牌特权/调整权限，再以 runas 请求高完整性级别重新执行自身或载荷，
+            # 是 UAC 绕过/提权链的组合行为；单独 runas 或单独 Adjust 都可能是管理工具，
+            # 组合出现才升级为较强提权证据。
+            score += 0.15
+            evidence.append("请求提权执行（runas）+ AdjustTokenPrivileges（提权准备组合）")
     if counts.get("OpenProcessToken"):
         score += 0.01
         evidence.append("OpenProcessToken")
@@ -1227,6 +1504,12 @@ def _score_privilege(
         # 打开进程句柄再查询进程信息/映像路径：进程枚举与目标进程探测。
         score += 0.1
         evidence.append("OpenProcess + 进程信息查询（进程枚举/探测）")
+    rare_native = sorted(_resolved_api_names(events or []) & RARE_NATIVE_RESOLVE_APIS)
+    if len(rare_native) >= 2:
+        # 运行期批量解析高风险原生 NT 接口（硬错误/对象 ACL/符号链接/令牌比较等）：
+        # 正常应用不通过 GetProcAddress 准备这类低层入口，常见于提权/反分析载荷。
+        score += 0.30
+        evidence.append("运行时解析多个高风险原生 NT API: " + ", ".join(rare_native[:5]))
     return min(score, 1.0), evidence
 
 
@@ -1294,6 +1577,9 @@ def _score_dropper(
     persistent_writes = [
         e for e in file_writes
         if not _transient_write(e)
+        and not str(e.get("path") or "").replace("/", "\\").strip().lower().startswith(
+            ("\\\\.\\pipe\\", "\\\\?\\pipe\\")
+        )
         and str(e.get("path") or "").replace("/", "\\").strip().lower()
         not in service_writes
     ]
@@ -1367,7 +1653,7 @@ def _score_dropper(
                 if e.get("type") == "resource" and e.get("action") == "find"
                 and e.get("rtype") is not None
             ]
-            _std_types = {1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 14, 16, 17, 19, 20, 21, 22, 24}
+            _std_types = {1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 14, 16, 17, 19, 20, 21, 22, 23, 24}
             _resolved_mods = Counter(
                 str(e.get("module") or "").lower()
                 for e in (events or [])
@@ -1470,6 +1756,10 @@ def _score_dropper(
                 if e.get("type") == "file"
                 and e.get("action") in ("copy", "move")
                 and str(e.get("api") or "") in ("CopyFileA", "rtcFileCopy", "MoveFileA", "MoveFileExA")
+                and (
+                    "dst" not in e
+                    or bool(str(e.get("dst") or "").strip())
+                )
                 and not _is_installer_temp_artifact(e.get("dst") or "")
             )
         else:
@@ -1501,6 +1791,7 @@ def _api_hammer_loop(
     api_alloc_returns: dict[str, int] | None = None,
     api_time_advances: dict[str, int] | None = None,
     api_state_restore: dict[str, int] | None = None,
+    insns: int | None = None,
 ) -> tuple[int, list[str]]:
     """识别 API 刷屏循环：非等待/IO/CRT 类系统 API 在少量指令内被反复调用。
 
@@ -1510,16 +1801,19 @@ def _api_hammer_loop(
     向控制台输出文本的 API 产生可观察的 console 事件，属于真实输出而非规避分析
     的空转，也不作为刷屏候选。
     """
-    console_apis = {
-        str(e.get("api") or "")
-        for e in (events or [])
-        if e.get("type") == "console"
-        and (
-            (lambda m: bool(m) and int(m.group(1)) >= 16)(
-                re.search(r"(\d+)\s*字节", str(e.get("detail") or ""))
-            )
-        )
-    }
+    console_apis = set()
+    for _ce in (events or []):
+        if _ce.get("type") != "console":
+            continue
+        _capi = str(_ce.get("api") or "")
+        if _capi in ("WriteConsoleA", "WriteConsoleW"):
+            # Unicode/ANSI 控制台输出事件直接携带输出文本；正常 CLI/编译器
+            # 运行库会反复刷新用法/进度文本，应作为真实业务输出锚点。
+            console_apis.add(_capi)
+            continue
+        _cm = re.search(r"(\d+)\s*字节", str(_ce.get("detail") or ""))
+        if _cm and int(_cm.group(1)) >= 16:
+            console_apis.add(_capi)
     # 产生等待/休眠事件的 API 属于阻塞等待而非规避型空转刷屏（不按名称名单，
     # 只看本次模拟是否真的产生了可观察的阻塞事件）。
     blocking_apis = {
@@ -1533,7 +1827,11 @@ def _api_hammer_loop(
     io_apis = {
         str(e.get("api") or "")
         for e in (events or [])
-        if e.get("type") in ("file", "registry", "network") and e.get("api")
+        if e.get("type") in ("file", "registry", "network")
+        and e.get("api")
+        # 单纯“打开成功”不构成有效 I/O：同参反复 CreateFile 探测/空转仍属
+        # 规避型刷屏；只有读写/删除/改名等真实副作用才豁免循环判定。
+        and not (e.get("type") == "file" and e.get("action") == "open")
     }
     poll_apis = {
         str(e.get("api") or "")
@@ -1716,10 +2014,15 @@ def _api_hammer_loop(
             # 从调用轨迹检测到的「无参读取 -> 少量中转 -> 用同值回写」状态保存/
             # 恢复序列：运行库/线程辅助反复保存并恢复错误码或 TLS 槽位，是正常
             # 簿记循环，不是规避分析的空转刷屏（纯语义序列判定，不依赖名称名单）。
-            # 对 400 次以上量级的同参恢复循环仅当存在可观察应用行为时按簿记
-            # 噪声剔除；否则保留为高频循环证据（覆盖无界面输出的脚本/加载器
-            # 反复状态读写的刷屏）。400 次以下仍整体按运行库初始化噪声处理。
-            if count < 400 or _has_observable_behavior:
+            # 状态保存/恢复循环按运行阶段区分：短命进程启动/退出期（指令少、
+            # 总 API 量低）的 400 次以内循环是运行库簿记噪声；若进程长时间运行
+            # 或总 API 量很高仍反复执行该闭环，则是明确的同参刷屏证据。400 次
+            # 以上仅在存在可观察应用行为时按簿记噪声剔除。
+            if count < 400:
+                total_api_now = sum(max(0, int(v or 0)) for v in counts.values())
+                if (insns is None or insns < 1_000_000) and total_api_now < 5000:
+                    continue
+            elif _has_observable_behavior:
                 continue
         site_info = (api_call_sites or {}).get(name)
         if site_info and len(site_info) >= 2:
@@ -1767,6 +2070,91 @@ def _api_hammer_loop(
     ]
 
 
+def _api_random_arg_flood(
+    counts: Counter,
+    api_arg_repeat: dict[str, int] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    api_transitions: dict[str, int] | None = None,
+    api_call_sites: dict[str, list[int]] | None = None,
+    api_alloc_returns: dict[str, int] | None = None,
+    api_time_advances: dict[str, int] | None = None,
+    api_state_restore: dict[str, int] | None = None,
+) -> tuple[int, list[str]]:
+    """随机参数型 API 刷屏（API 混淆调用）：
+
+    与 `_api_hammer_loop` 的「同参重复」不同，这里识别的是「参数逐次随机变化、
+    但多个互不相关的系统 API 各自被调用上百次，产生不了任何可观察副作用」的
+    混淆调用：调用点分散（同一 API 在多个不同返回地址被调用，不是单一算法
+    循环），全程序没有任何文件/注册表/网络/控制台/等待/弹窗等行为产出。
+
+    良性程序里高频的多是运行库辅助（堆/锁/错误码/TLS/字符转换），它们会被
+    分配返回新地址、成对进出、状态保存恢复、参数相同且单一调用点等结构条件
+    剔除；正常算法循环只重复同一个 API 且集中在单一调用点，也不会命中。
+    """
+    if not counts or not api_call_sites:
+        return 0, []
+    total_api = sum(max(0, int(v or 0)) for v in counts.values())
+    if total_api < 250:
+        return 0, []
+    # 整次模拟只调用了极少数（≤9 个）不同的系统 API：真实程序（哪怕很小）启动/
+    # 运行也至少会触及十几个不同 API，且其高频调用集中在运行库辅助上；只有
+    # 「随机挑选几个 API 疯狂乱调」的混淆器才会出现这么窄的 API 面。全量良性
+    # 验证：带运行库高频辅助的样本 API 面均 ≥10，此门控把误报全部挡在外面。
+    distinct_modeled = sum(1 for k in counts if not str(k).startswith("unmodeled:"))
+    if distinct_modeled > 9:
+        return 0, []
+    # 窄 API 面（≤9 个不同 API）时放宽结构要求：这类混淆器往往固守 2~4 个无关
+    # API 各调几百次（参数相同/随机都有，调用点单一），只要其中 ≥2 个 API 各自
+    # 被调 ≥80 次、合计 ≥250 次且没有产生强副作用，就属 API 刷屏混淆。全量良性
+    # 中窄 API 面的样本（CRT 微 DLL/运行时桩）最多只有 1 个 API ≥80 次，不会命中。
+    min_count = 80
+    min_cands = 2
+    min_total = 250
+    # 强副作用事件：只有真的产生文件/注册表/网络/弹窗/服务/进程/控制台等可观察
+    # 行为的 API 才豁免；mutex/sync/thread/memory/module/resolve 等簿记类弱事件
+    # 不豁免（混淆器本身就会乱调 CreateMutex/CreateEvent/Heap 系列）。
+    _weak_event_types = {
+        "mutex", "sync", "thread", "memory", "module", "resolve", "string",
+        "sleep", "wait", "poll", "heapex", "section", "keyed_event",
+    }
+    strong_event_apis = {
+        str(e.get("api") or "")
+        for e in (events or [])
+        if e.get("api") and str(e.get("type") or "") not in _weak_event_types
+    }
+    cands: list[tuple[str, int]] = []
+    for api, raw_count in counts.items():
+        name = str(api)
+        if name.startswith("unmodeled:"):
+            continue
+        try:
+            count = int(raw_count or 0)
+        except Exception:
+            continue
+        if count < min_count:
+            continue
+        if name in strong_event_apis:
+            continue
+        if int((api_alloc_returns or {}).get(name, 0) or 0) * 2 >= count:
+            continue
+        if int((api_time_advances or {}).get(name, 0) or 0) * 2 >= count:
+            continue
+        if int((api_state_restore or {}).get(name, 0) or 0) * 2 >= count:
+            continue
+        cands.append((name, count))
+    if len(cands) < min_cands:
+        return 0, []
+    cand_total = sum(c for _, c in cands)
+    if cand_total < min_total:
+        return 0, []
+    cands.sort(key=lambda item: -item[1])
+    top_name, top_count = cands[0]
+    return cand_total, [
+        f"随机参数系统 API 刷屏混淆：{top_name}×{top_count} 等 {len(cands)} 个 API 合计 {cand_total} 次"
+        "（窄 API 面同步空转、无可观察副作用）"
+    ]
+
+
 def _score_packing_evasion(
     counts: Counter,
     events: list[dict[str, Any]] | None = None,
@@ -1799,6 +2187,7 @@ def _score_packing_evasion(
     exec_alloc = 0
     large_exec_alloc = False
     exec_protect = 0
+    large_inplace_exec_protect = False
     nt_exec_protect = 0
     exec_dynamic = 0
     exec_addrs: list[int] = []
@@ -1836,6 +2225,18 @@ def _score_packing_evasion(
                 continue
             if prot & 0xF0:
                 exec_protect += 1
+                _exec_size = int(event.get("size") or 0)
+                if not _exec_size:
+                    _m = re.search(
+                        r"\bsize=(0x[0-9a-fA-F]+|\d+)", str(event.get("detail") or "")
+                    )
+                    if _m:
+                        try:
+                            _exec_size = int(_m.group(1), 0)
+                        except ValueError:
+                            _exec_size = 0
+                if _exec_size >= 0x80000:
+                    large_inplace_exec_protect = True
                 if api == "NtProtectVirtualMemory":
                     nt_exec_protect += 1
     core_resolved = sorted(resolved & PACKING_CORE_RESOLVE_APIS)
@@ -1856,6 +2257,29 @@ def _score_packing_evasion(
             _resolved_modules.get("comdlg32.dll", 0) >= 1
             or "UpdateResourceA" in resolved
         )
+    )
+    # 重建完整 Win32 桌面 API 表（user32 + advapi32 + GDI/Shell/OLE/WinMM/Version 等
+    # 多模块合计大量导出）：自解压/自包含运行库/加载器这类「导入表重建」不属于壳的
+    # 极小核心 API 解析；要求动态解析到相当规模的桌面工具链后再豁免弱解包组合。
+    _desktop_other_resolve = sum(
+        _resolved_modules.get(_m, 0)
+        for _m in (
+            "gdi32.dll", "comctl32.dll", "comdlg32.dll", "shell32.dll",
+            "oleaut32.dll", "winmm.dll", "version.dll",
+        )
+    )
+    desktop_toolkit_import = (
+        _resolved_modules.get("user32.dll", 0) >= 10
+        and _resolved_modules.get("advapi32.dll", 0) >= 12
+        and _resolved_modules.get("gdi32.dll", 0) >= 2
+        and _desktop_other_resolve >= 8
+    )
+    _gui_form_resource = any(
+        e.get("type") == "resource"
+        and e.get("action") == "find"
+        and str(e.get("rtype") or "").strip() in ("10", "23")
+        and int(e.get("size") or 0) < 0x4000
+        for e in (events or [])
     )
     score = 0.0
     if exec_dynamic and not is_dll:
@@ -1916,7 +2340,7 @@ def _score_packing_evasion(
             )
         _obf_rules = (
             ("native_compute_storm", 0.75, "原生可执行程序耗尽指令预算但无系统行为输出（代码虚拟化/解密死循环）"),
-            ("native_budget_spin", 0.65, "原生可执行程序耗尽指令预算仅停留在内存/模块解析准备动作（代码虚拟化/反模拟空转）"),
+            ("native_budget_spin", 0.22, "原生可执行程序耗尽指令预算仅停留在内存/模块解析准备动作（代码虚拟化/反模拟空转）"),
             ("native_quiet_spin", 0.60, "原生可执行程序仅做互斥体/反调试探测后长时间纯计算（反分析/虚拟化忙循环）"),
             ("native_memory_spin", 0.70, "原生可执行程序少量内存 API 后长时间纯计算（内存解包/原生混淆循环）"),
             ("vb6_busy_loop", 0.70, "VB6 原生事件过程高频调用运行时辅助且方法异常终止（混淆忙循环）"),
@@ -1930,6 +2354,14 @@ def _score_packing_evasion(
             ]
             if _hits:
                 _w = _weight
+                if _action == "native_compute_storm":
+                    # 若运行期间把自身镜像大量页面原地重写（≥50 页 / ≥200KB），
+                    # 属于真实在做的解包/解密/压缩计算（大量良性软件也会如此），
+                    # 只用弱权重 0.45；几乎不改写镜像的纯计算空转/虚拟化循环保持
+                    # 0.75 强信号。老调用方不提供 rewrite_pages 时保留原权重。
+                    _rp = _hits[0].get("rewrite_pages")
+                    if _rp is not None and int(_rp or 0) >= 50:
+                        _w = 0.45
                 if _action == "native_budget_spin" and gui_toolkit_import:
                     # 自包含 GUI 运行库（Delphi/BCB 等）在入口初始化时完整重建
                     # GDI/通用控件/对话框导入表，低 API 量的长初始化可能先触及
@@ -2019,8 +2451,17 @@ def _score_packing_evasion(
         # 可执行主程序（EXE）才把高频同参 API 循环作为加壳/反分析证据。
         _hammer_total, _hammer_evidence = _api_hammer_loop(
             counts, api_arg_repeat, events, api_transitions, api_call_sites, api_stack_ctx,
-            api_alloc_returns, api_time_advances, api_state_restore,
+            api_alloc_returns, api_time_advances, api_state_restore, insns=insns,
         )
+        if not _hammer_evidence:
+            # 同参刷屏未命中时再看「随机参数、多 API、分散调用点、零副作用」的
+            # 混淆调用刷屏（壳把无关 API 随机调用几百次来拖垮/误导行为分析）。
+            _flood_total, _flood_evidence = _api_random_arg_flood(
+                counts, api_arg_repeat, events, api_transitions, api_call_sites,
+                api_alloc_returns, api_time_advances, api_state_restore,
+            )
+            if _flood_evidence:
+                _hammer_total, _hammer_evidence = _flood_total, _flood_evidence
     else:
         # DLL 同样不做通用运行时 API 刷屏归因，但「反复 CreateMutex + 立即
         # CloseHandle」数千次、始终不进入任何真实行为，不是 CRT 初始化或导入
@@ -2054,22 +2495,43 @@ def _score_packing_evasion(
         score += 0.55
         evidence.extend(_hammer_evidence)
     memory_resolved = sorted(set(core_resolved) & PACKING_MEMORY_RESOLVE_APIS)
+    # 解析集合里没有任何内存类核心 API 时（只有 LoadLibrary/GetModuleHandle 这类
+    # 模块装载导出），「+ 内存操作」这一半必须是实质性的内存动作（可执行申请/
+    # 改保护/大块申请/多次申请），只调用过一次普通 VirtualAlloc 的常规运行库
+    # 初始化不构成动态解包组合。
+    _strong_mem_action = bool(
+        exec_alloc or exec_protect or large_rw_alloc or alloc >= 2
+    )
+    _long_sleep_ms = sum(
+        int(e.get("ms") or 0)
+        for e in (events or [])
+        if e.get("type") == "sleep"
+    )
     if (
         resolve
         and core_resolved
         and has_mem_action
         and not gui_toolkit_import
-        and (memory_resolved or (len(core_resolved) >= 2 and resolve >= 8))
+        and not desktop_toolkit_import
+        and (
+            memory_resolved
+            or (len(core_resolved) >= 2 and resolve >= 8 and _strong_mem_action)
+        )
     ):
         score += 0.5
         evidence.append(
             "动态解包特征: GetProcAddress×%d 解析核心内存/模块 API（%s）+ 内存操作"
             % (resolve, ", ".join(core_resolved[:3]))
         )
-    elif resolve and exec_alloc:
-        # 解析了 API 并真正申请了可执行内存：动态解包弱组合。维持 0.35 而不是
-        # 0.40，避免把大量合法 CRT/OLEAUT 动态解析 + 4KB RWX 页的安装器/组件
-        # （unins000/360LogCenter/byas/iSeeImage）从 0.45 顶到阈值以上。
+    elif resolve and exec_alloc and (exec_dynamic or _long_sleep_ms >= 10000):
+        # 解析了 API 并申请了可执行内存：控制流真实进入动态代码区（已执行
+        # 生成代码），或随后伴随长时间休眠规避（>=10s，典型沙箱逃逸等待）；
+        # 仅申请一块从未执行的 RWX 页且无后续规避动作（运行库/保护组件预留
+        # 缓冲）不构成解包组合，退回下方弱解析权重。
+        # 维持 0.35 而不是 0.40，避免把大量合法 CRT/OLEAUT 动态解析 + 4KB RWX
+        # 页的安装器/组件（unins000/360LogCenter/byas/iSeeImage）从 0.45 顶到
+        # 阈值以上。（全量验证：对 resolve>=50 提到 0.42 会让 24 个 Inno
+        # 卸载器/Delphi 应用越过阈值，故保持原权重。）
         score += 0.35
         evidence.append(f"GetProcAddress×{resolve} + 可执行内存分配")
     elif resolve and exec_protect:
@@ -2119,10 +2581,14 @@ def _score_packing_evasion(
         evidence.append(f"运行时大规模 API 解析循环：LoadLibrary×{libs} + GetProcAddress×{resolve}")
     elif (
         weak_resolve >= 250 and libs >= 10 and not gui_toolkit_import
-        and (has_mem_action or core_resolved)
+        and (core_resolved or not exec_alloc)
     ):
         # 超大规模动态解析循环且涉及核心内存 API 或进入解析后仍未调用内存操作：
         # 仍可作强证据；单纯解析大量界面/运行库导出不升级。
+        # 解析集合里完全没有核心内存/模块 API、只是把成百上千个界面/安装/网络
+        # 类导出全量解析一遍并顺手申请过可执行内存（如 Delphi VCL + SetupAPI/
+        # Winsock 的常规导入重建）时，已由上方「GetProcAddress + 可执行内存分配」
+        # 计过弱组合，不再叠加此类大规模解析加强分。
         score += 0.25
         evidence.append(
             f"运行时超大规模 API 解析循环：LoadLibrary×{libs} + GetProcAddress×{resolve}"
@@ -2139,6 +2605,12 @@ def _score_packing_evasion(
             evidence.append(
                 f"大量动态 API 解析×{resolve} + VirtualProtect 改为可执行保护（动态代码改写组合）"
             )
+    if large_inplace_exec_protect and not exec_alloc:
+        # 不新申请内存，直接把 ≥512KB 的已有大块页面翻成可执行保护：典型自修改/
+        # 内存解密后原地执行链（JIT/运行库通常只翻小页或先申请 RWX 缓冲）。
+        # 与单个 0.05 弱改保护并集后 >0.5；≥512KB 阈值避开常见运行库小页热补丁。
+        score += 0.5
+        evidence.append("大块已有内存改可执行保护（≥512KB，自修改/解密载荷）")
     if nt_exec_protect:
         # 直接调用 NtProtectVirtualMemory 把内存改为可执行保护：绕过 kernel32
         # 的底层系统调用常见于壳/反射加载器/人工解析导入的载荷。全量 18k 良性
@@ -2160,9 +2632,16 @@ def _score_packing_evasion(
             # 打印组件或运行时代码缓存）并短暂进入执行，缺少大型载荷内存或动态
             # API 解析配合时不足以构成解包证据；只有申请大块可执行区（≥128KB）
             # 仍按强信号处理（反射加载器/大型 shellcode 载荷）。
-            if large_exec_alloc:
+            if large_exec_alloc and exec_dynamic:
                 score += 0.5
                 evidence.append(f"直接申请大块可执行内存×{exec_alloc}（VirtualAlloc 可执行保护，且无 GetProcAddress）")
+            elif large_exec_alloc:
+                # 大块可执行区已申请但取指钩子从未观察到控制流进入该区域（例如
+                # 打印/图形驱动组件在长初始化期准备代码缓存却未在本入口运行）：
+                # 缺少执行确认时只记弱信号，不能单独越线；有真实进入动态代码区
+                # 的大块分配仍按 0.5 强信号计。
+                score += 0.2
+                evidence.append(f"DLL 申请大块可执行内存×{exec_alloc} 但未观察到执行进入（弱信号）")
             else:
                 score += 0.2
                 evidence.append(f"DLL 申请小型可执行内存×{exec_alloc}（运行时代码缓存，弱信号）")
@@ -2209,6 +2688,14 @@ def _score_packing_evasion(
                 # 隐藏落盘文件并改写属性的组合。
                 score += 0.25
                 evidence.append("动态 API 解析 + SetFileAttributes/文件读取（隐藏属性动态规避组合）")
+            elif weak_libs >= 8:
+                # 运行时大量模块装载（LoadLibrary×8+）与隐藏属性改写/文件读取同时
+                # 出现：壳/加载器逐模块装载的同时改写落盘文件属性。全量 30k 良性
+                # 中「SetFileAttributes + 文件读取」证据 0 命中。
+                score += 0.30
+                evidence.append(
+                    f"运行时 LoadLibrary×{weak_libs} + SetFileAttributes/文件读取（隐藏属性动态规避组合）"
+                )
             if alloc and not resolve:
                 # 运行期申请内存同时改写隐藏属性并读取：隐藏落盘 + 运行期内存装载。
                 score += 0.25
@@ -2272,6 +2759,8 @@ def _score_execution(
         + counts.get("CreateProcessW", 0)
         + counts.get("ShellExecuteA", 0)
         + counts.get("ShellExecuteW", 0)
+        + counts.get("ShellExecuteExA", 0)
+        + counts.get("ShellExecuteExW", 0)
         + counts.get("WinExec", 0)
     )
     # 用 ShellExecute("explorer <url>") 打开网页/帮助链接是常见正常行为；
@@ -2279,8 +2768,21 @@ def _score_execution(
     # CreateProcess 命令行（后者可能是脚本/下载器行为）。
     url_execs = 0
     self_execs = 0
+    launcher_execs = 0
+    document_execs = 0
+    # ShellExecute 打开文档/图片/音视频等非可执行数据文件时走文件关联（阅读器/
+    # 播放器等），并不代表样本自身创建/执行了进程；只有可执行文件、脚本、无扩展
+    # 名程序或未知目标才进入进程执行计数。
+    shell_document_exts = frozenset({
+        "pdf", "chm", "hlp", "doc", "docx", "rtf", "xls", "xlsx",
+        "ppt", "pptx", "jpg", "jpeg", "png", "gif", "bmp", "ico",
+        "mp3", "wav", "wma", "mp4", "avi", "mkv", "zip", "rar", "7z",
+    })
     own_name = (name or "").strip().lower()
-    exec_apis = ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec")
+    exec_apis = ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec")
+    all_resolved_names = _runtime_resolution_view(counts, events or [])[2]
+    called_exec_names = {a for a in EXEC_RESOLVE_APIS if int(counts.get(a, 0) or 0) > 0}
+    dyn_called_exec = sorted((all_resolved_names & EXEC_RESOLVE_APIS) & called_exec_names)
     cmd_del_hits: set[str] = set()
     cmd_temp_hits: set[str] = set()
     ie_http_hits: set[str] = set()
@@ -2384,7 +2886,7 @@ def _score_execution(
                 or (len(base) <= 2 and any(ord(ch) > 127 for ch in base))
             ):
                 odd_unicode_hits.add(base[:32])
-            if api in ("ShellExecuteA", "ShellExecuteW"):
+            if api in ("ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW"):
                 # 交给系统外壳打开 https/自定义协议链接（官网、客户端协议回调）
                 # 属于链接跳转，不是直接创建/执行本地进程；但明文 http://
                 # 直接启动仍保留为弱执行/联网证据（下载器/广告程序常见手法）。
@@ -2393,6 +2895,14 @@ def _score_execution(
                     continue
                 if re.match(r"^[a-z][a-z0-9+.-]*://", lower) and not lower.startswith("http://"):
                     url_execs += 1
+                elif (
+                    not re.match(r"^[a-z][a-z0-9+.-]*://", lower)
+                    and not re.search(r"\.(exe|com|scr|bat|cmd|pif|msi|dll|vbs|js|ps1|hta)(?:\s|\"|$)", base)
+                    and base and "." in base
+                    and base.rsplit(".", 1)[-1] in shell_document_exts
+                ):
+                    document_execs += 1
+                    continue
                 continue
             # 程序从仿真工作目录重新拉起自身（许可证守护、更新器、单实例重启）不是
             # 可疑执行：只匹配与当前样本同名的 C:\dreamav\<name> 命令行，其他释放
@@ -2402,7 +2912,17 @@ def _score_execution(
                 expected = f"c:\\dreamav\\{own_name}"
                 if cmd.startswith(expected) and (len(cmd) == len(expected) or cmd[len(expected)] in ' " \t'):
                     self_execs += 1
-        deducted = url_execs + self_execs
+                elif (
+                    "\\" not in t_norm
+                    and base.endswith(".exe")
+                    and base not in ("cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe")
+                    and own_name in lower
+                ):
+                    # 安装器/启动器把自身样本路径作为参数交给同目录相对路径的
+                    # 安装器（升级/引导链）：不视为可疑进程执行。仍计其他可疑
+                    # 命令行与路径证据；仅抵减这一条弱执行计数。
+                    launcher_execs += 1
+        deducted = url_execs + self_execs + launcher_execs + document_execs
         if deducted:
             execs = max(0, execs - min(execs, deducted))
     if root_exec_hits:
@@ -2417,6 +2937,14 @@ def _score_execution(
         # 由命令行可疑工具/隐藏解析执行 API 来升级。
         score += 0.30
         evidence.append(f"进程创建/执行 API×{execs}")
+        if dyn_called_exec and score < 0.35:
+            # 样本通过 GetProcAddress 动态解析执行 API 并实际调用，比普通导入表调用
+            # 更具隐藏性；但大量正常软件（测试工具、启动器）也会动态调用
+            # ShellExecuteA/W 打开程序或文档，单次隐藏执行不足以承担 0.45 强权重。
+            # 保持 0.35 中档强度（与 0.26 动态解析组合时仍可越线），提权/可疑目标
+            # 由下方针对性证据继续升级。
+            score = 0.35
+            evidence.append("动态解析并调用执行 API: " + ", ".join(dyn_called_exec[:4]))
         timing_probe = bool(
             (counts.get("GetTickCount") or counts.get("GetTickCount64"))
             and any(e.get("type") == "sleep" for e in (events or []))
@@ -2433,6 +2961,15 @@ def _score_execution(
         # 落盘批处理自清理、脚本下载执行或加载器。
         score += 0.30
         evidence.append("直接执行脚本文件: " + ", ".join(sorted(script_target_hits)[:3]))
+    if counts.get("RtlDecompressBuffer") and dyn_called_exec and not _temp_extract:
+        # 运行期调用 ntdll 解压例程处理内存数据后，再通过 GetProcAddress 动态解析并
+        # 调用执行 API：典型的压缩载荷内存解压后直接拉起。单独的 RtlDecompressBuffer
+        # 或单独动态执行都不足以构成强证据，两者组合才升级。
+        score += 0.25
+        evidence.append(
+            "内存解压（RtlDecompressBuffer）+ 动态解析并调用执行 API: "
+            + ", ".join(dyn_called_exec[:4])
+        )
     if malformed_exe_hits:
         score += 0.25
         evidence.append("执行目标为畸形/不完整可执行路径: " + ", ".join(sorted(malformed_exe_hits)[:2]))
@@ -2458,7 +2995,7 @@ def _score_execution(
         if event.get("type") != "process" or event.get("action") not in ("create", "exec"):
             continue
         api = str(event.get("api") or "")
-        if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec", "Process.Start"):
+        if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec", "Process.Start"):
             continue
         target_raw = str(event.get("app") or event.get("file") or event.get("detail") or "").strip().strip('"')
         if not target_raw:
@@ -2525,11 +3062,9 @@ def _score_execution(
         for e in (events or [])
         if e.get("type") == "resolve" and e.get("api_name")
     )
-    all_resolved_names = _runtime_resolution_view(counts, events)[2]
     # 动态解析后已经实际调用过的执行 API 不再按「隐藏执行意图」重复计分：
     # 隐藏意图只针对解析了但未通过正常导入调用的执行 API；实际调用由下方
     # 执行次数与命令上下文证据评估。
-    called_exec_names = {a for a in EXEC_RESOLVE_APIS if int(counts.get(a, 0) or 0) > 0}
     resolved_exec = sorted((all_resolved_names & EXEC_RESOLVE_APIS) - called_exec_names)
     # 完整动态重建 Win32 GUI 控件/对话框 API 导入表的程序（典型为 Delphi/BCB 等
     # 自包含 GUI 运行库）会把 CreateProcessA/W 一并解析用于启动外部程序；当同时
@@ -2543,12 +3078,36 @@ def _score_execution(
             or "UpdateResourceA" in all_resolved_names
         )
     )
+    _desktop_other_resolve = sum(
+        resolved_modules.get(_m, 0)
+        for _m in (
+            "gdi32.dll", "comctl32.dll", "comdlg32.dll", "shell32.dll",
+            "oleaut32.dll", "winmm.dll", "version.dll",
+        )
+    )
+    desktop_toolkit_import = (
+        resolved_modules.get("user32.dll", 0) >= 10
+        and resolved_modules.get("advapi32.dll", 0) >= 12
+        and resolved_modules.get("gdi32.dll", 0) >= 2
+        and _desktop_other_resolve >= 8
+    )
     strong_resolved_exec = [a for a in resolved_exec if a not in ("CreateProcessA", "CreateProcessW")]
+    _service_install_events = [
+        e for e in (events or [])
+        if (
+            e.get("type") == "service" and e.get("action") in ("create", "start")
+        ) or (
+            e.get("type") == "registry"
+            and e.get("action") in ("create", "set")
+            and "\\services\\" in str(e.get("key") or "").lower()
+        )
+    ]
     if (
         resolved_exec
-        and not is_dll
+        and (not is_dll or _service_install_events)
         and not _is_generic_dll_resolver(counts, events or [], is_dll)
-        and not (gui_toolkit_import and not strong_resolved_exec)
+        and not (gui_toolkit_import and not strong_resolved_exec and not _service_install_events)
+        and not (desktop_toolkit_import and not _service_install_events)
     ):
         # 解析了执行 API 却没走导入表：即使还没来得及调用，也说明样本在隐藏执行意图
         # （如资源释放器 FindResource/LoadResource + GetProcAddress("ShellExecuteA")）。
@@ -2569,7 +3128,7 @@ def _score_execution(
         if event.get("action") not in ("create_process", "create"):
             continue
         api = str(event.get("api") or "")
-        if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec"):
+        if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec"):
             continue
         blob = " ".join(
             str(event.get(k) or "") for k in ("detail", "cmdline", "file", "app")
@@ -2597,7 +3156,7 @@ def _score_execution(
                 if event.get("type") not in ("string", "process"):
                     continue
                 api = str(event.get("api") or "")
-                if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec"):
+                if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec"):
                     continue
                 blob = " ".join(
                     str(event.get(k) or "") for k in ("detail", "cmdline", "file", "app")
@@ -2639,7 +3198,7 @@ def _score_execution(
                     if event.get("type") not in ("string", "process"):
                         continue
                     api = str(event.get("api") or "")
-                    if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec", "Process.Start"):
+                    if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec", "Process.Start"):
                         continue
                     if event.get("type") == "string" and event.get("action") not in ("create_process", "shell_execute", "winexec"):
                         continue
@@ -2669,12 +3228,14 @@ def _score_execution(
         # 被执行，说明样本把载荷投放到系统目录并拉起。
         sysroot = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
         odd_sys_exec: list[str] = []
+        odd_sys_exec_created = False
         for event in events:
             if event.get("type") not in ("string", "process"):
                 continue
             api = str(event.get("api") or "")
-            if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec"):
+            if api not in ("CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW", "WinExec"):
                 continue
+            _is_create_api = api in ("CreateProcessA", "CreateProcessW", "WinExec")
             blob = " ".join(
                 str(event.get(k) or "") for k in ("detail", "cmdline", "file", "app")
             ).lower()
@@ -2693,9 +3254,71 @@ def _score_execution(
                     continue
                 if match.group(0) not in odd_sys_exec:
                     odd_sys_exec.append(match.group(0))
+                if _is_create_api:
+                    odd_sys_exec_created = True
         if odd_sys_exec:
-            score += 0.35
+            # 宿主系统目录没有该文件时：名字缺少 .exe 扩展名的系统目录路径明显
+            # 不是正常系统组件（保持原强权重）；带 .exe 且由 CreateProcess/WinExec
+            # 直接拉起完整系统路径也属于投放系统目录载荷，保持强权重；仅通过 shell
+            # 启动器以短名+参数调用（可能是不同 Windows 版本裁剪/可选组件，如
+            # shmgrate.exe）按弱信号计。
+            _odd_bases = [
+                x.replace("/", "\\").rsplit("\\", 1)[-1].lower() for x in odd_sys_exec
+            ]
+            if odd_sys_exec_created or any(not _b.endswith(".exe") for _b in _odd_bases):
+                score += 0.35
+            else:
+                score += 0.12
             evidence.append("在系统目录执行非常规可执行文件: " + odd_sys_exec[0])
+    if events:
+        _empty_proc_create = False
+        _selfdir_renamed_exec = ""
+        for event in events:
+            if event.get("type") != "process" or event.get("action") != "create":
+                continue
+            if str(event.get("api") or "") not in ("CreateProcessA", "CreateProcessW"):
+                continue
+            _raw = str(event.get("cmdline") or event.get("detail") or event.get("app") or "").strip()
+            _target = _raw.strip('"').replace("/", "\\").strip().lower()
+            if not _target:
+                _empty_proc_create = True
+                continue
+            if _target.startswith("c:\\dreamav\\") and own_name:
+                _exp = f"c:\\dreamav\\{own_name}"
+                _rel = _target[len("c:\\dreamav\\"):]
+                # 仅接受直接位于工作目录根下的单个可执行文件名（无子目录/参数/
+                # 空格/引号）：良性应用常通过 C:\dreamav\libs\node.exe main.js 或
+                # crashrpt.exe 带参数方式拉起工作目录子目录/报告器，不能按改名
+                # 自复制重启计；改名样本是根目录下孤立随机名 exe 且无参数。
+                if (
+                    _rel
+                    and "\\" not in _rel
+                    and " " not in _rel
+                    and '"' not in _rel
+                    and _rel.endswith(".exe")
+                    and not (
+                        _target == _exp or _target.startswith(_exp + " ")
+                        or _target.startswith(_exp + "\t")
+                    )
+                ):
+                    _selfdir_renamed_exec = _rel[:100]
+        if _empty_proc_create and counts.get("ResumeThread"):
+            # CreateProcess 未给出可执行目标（空命令行/空路径）却又恢复新进程线程：
+            # 正常启动器会给出真实目标；空目标+ResumeThread 属于畸形/隐藏创建组合。
+            score += 0.25
+            evidence.append("CreateProcess 目标为空且随后 ResumeThread 恢复线程")
+        if _selfdir_renamed_exec and (
+            counts.get("CreateMutexA") or counts.get("CreateMutexW")
+        ) and (
+            counts.get("GetModuleFileNameA") or counts.get("GetModuleFileNameW")
+        ):
+            # 读取自身模块路径、创建互斥体后拉起工作目录中改名可执行文件：典型
+            # 自复制/改名重启规避分析的行为链（普通程序重启自身通常使用原名路径）。
+            score += 0.30
+            evidence.append(
+                "获取自身路径/创建互斥体后拉起工作目录改名程序: "
+                + _selfdir_renamed_exec.rsplit("\\", 1)[-1]
+            )
     return min(score, 0.7), evidence
 
 
@@ -2906,15 +3529,42 @@ def detect_chains(events: list[dict[str, Any]], counts: Counter) -> list[dict[st
         ]
         add("process_injection", "进程注入：分配 → 写入 → 执行", steps)
 
+    def is_suspicious_exec(e: dict[str, Any]) -> bool:
+        blob = " ".join(
+            str(e.get(k) or "") for k in ("app", "file", "cmdline", "detail", "path")
+        ).lower().replace("/", "\\")
+        if not blob.strip():
+            return False
+        if any(tok in blob for tok in (
+            "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+            "certutil", "bitsadmin", "schtasks", "wmic ", "vssadmin", "bcdedit",
+            "http://", "https://", "\\temp\\", "\\tmp\\", "%temp%", "\\appdata\\",
+            "\\users\\public\\", "\\programdata\\", "\\recovery\\",
+        )):
+            return True
+        if re.search(r"cmd(?:\.exe)?\s*/[ck]\b", blob):
+            return bool(re.search(r"\b(del|copy|move|start|powershell|http|reg\s+add|sc\s+create|taskkill|attrib)\b", blob))
+        return False
+
     download_index = _first_index(events, is_download)
     exec_index = _first_index(events, is_exec)
     pe_write_index = _first_index(events, is_pe_write)
     if download_index is not None and exec_index is not None and download_index < exec_index:
-        steps = ["下载"]
-        if pe_write_index is not None and download_index < pe_write_index < exec_index:
-            steps.append("写文件")
-        steps.append("创建进程/执行")
-        add("download_execute", "下载 → 执行", steps)
+        strong_exec_index = None
+        for i in range(download_index + 1, len(events)):
+            e = events[i]
+            if not is_exec(e):
+                continue
+            pe_between = any(is_pe_write(events[j]) for j in range(download_index + 1, i))
+            if pe_between or is_suspicious_exec(e):
+                strong_exec_index = i
+                break
+        if strong_exec_index is not None:
+            steps = ["下载"]
+            if any(is_pe_write(events[j]) for j in range(download_index + 1, strong_exec_index)):
+                steps.append("写文件")
+            steps.append("创建进程/执行")
+            add("download_execute", "下载 → 执行", steps)
     if pe_write_index is not None and exec_index is not None and pe_write_index < exec_index:
         add("dropper_execute", "释放 PE/载荷 → 执行", ["WriteFile(PE/MZ)", "CreateProcess/ShellExecute/WinExec"])
 
@@ -3039,6 +3689,7 @@ def detect_unsupported_runtime(data: bytes) -> tuple[str, str] | None:
             oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", data, desc_off)
             if not (oft or name_rva or ft):
                 break
+            dll = ""
             if name_rva:
                 name_off = _rva_to_offset(data, name_rva, sections, size_of_headers)
                 if name_off is not None:
@@ -3048,7 +3699,12 @@ def detect_unsupported_runtime(data: bytes) -> tuple[str, str] | None:
                     if dll.startswith("mfc"):
                         return ("mfc", f"MFC 程序（{dll.upper()} 运行时）")
             thunk_rva = oft or ft
-            if thunk_rva:
+            # _CorExeMain/_CorDllMain 只会从 CLR 垫片 DLL（mscoree.dll 等）导入；
+            # 对普通 native DLL 的数百个导入描述符逐个扫 4096 个 thunk 纯属浪费
+            #（大 DLL 每样本可达数毫秒、数百万次字符串解析）。只对 CLR 相关描述符
+            # 或名称缺失的畸形表保留逐 thunk 检查。
+            scan_thunks = (not dll) or ("mscoree" in dll) or ("clr" in dll)
+            if scan_thunks and thunk_rva:
                 thunk_off = _rva_to_offset(data, thunk_rva, sections, size_of_headers)
                 if thunk_off is not None:
                     ordinal_flag = 1 << (thunk_size * 8 - 1)
@@ -3148,11 +3804,12 @@ def analyze(
         effective_budget = Budget.from_value(merged)
     else:
         effective_budget = budget
+    _dotnet_done = False
     if runtime is not None and runtime[0] == "dotnet":
         # 托管 .NET（CLI）程序集：进入 CIL 指令级解释器（栈机逐条执行 IL，不真执行）。
         dn_seconds = min(1.5, max(0.25, effective_budget.max_seconds * 0.9))
         dn_ops = min(2_000_000, max(120_000, effective_budget.max_insns))
-        dn = run_dotnet(data, name=name, max_seconds=dn_seconds, max_ops=dn_ops)
+        dn = run_dotnet(data, name=name, max_seconds=dn_seconds, max_ops=dn_ops, deterministic=True)
         if dn is not None and dn.emulated:
             emu = dn
             result.arch = emu.arch
@@ -3171,17 +3828,16 @@ def analyze(
                 result.notes.append(f"hint={hint}")
             # 直接进入统一的行为评分流程（跳过原生 x86 Emulator）。
             emulator = None
+            _dotnet_done = True
         else:
-            if hint:
-                result.notes.append(f"hint={hint}")
-            result.stopped_reason = f"unsupported_runtime:{runtime[0]}"
-            result.notes.append(f"模拟未成功执行指令：{result.stopped_reason}")
+            # 带有 CLR 线索但 CLI 头/元数据不可解析：可能是清空 CLR 目录、
+            # 仅保留 mscoree/_CorExeMain 导入的原生壳/加壳程序，继续尝试
+            # 原生 x86 指令级模拟，而不是直接放弃（原行为会让这类样本 0 分）。
             result.notes.append(
-                f"{runtime[1]}：云镜托管 IL 解释器未能解析该样本；"
-                "以上未产生行为证据，不代表样本清白"
+                f"{runtime[1]}：CLI 头或元数据不可解析，回退原生 x86 指令级模拟"
             )
-            return result
-    else:
+            runtime = None
+    if not _dotnet_done:
         emulator = Emulator(
             data,
             effective_budget,
@@ -3197,6 +3853,7 @@ def analyze(
                 and effective_budget.max_seconds >= 1.0
                 else 0
             ),
+            deterministic_time=True,
         )
         emu = emulator.run()
     result.arch = emu.arch
@@ -3285,6 +3942,22 @@ def analyze(
         result.hvm = _hvm_analyze(result.events, name=name)
     except Exception as exc:  # noqa: BLE001 - 行为识别失败不能影响行为模拟结果
         result.hvm = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    # 把 HVM 有序行为链的恶意结论并入连续类别分数：只有规则自身判定为
+    # malicious 且 confidence≥0.85 的强结论才参与，同源相似度只作旁证不抬分。
+    if result.hvm.get("verdict") == "malicious":
+        hvm_conf = float(result.hvm.get("confidence") or 0.0)
+        strong = [
+            det for det in (result.hvm.get("detections") or [])
+            if det.get("severity") == "malicious" and float(det.get("confidence") or 0.0) >= 0.85
+        ]
+        if strong and hvm_conf >= 0.85:
+            prev = result.categories.get("hvm_behavior", 0.0)
+            result.categories["hvm_behavior"] = round(min(1.0, max(prev, hvm_conf)), 4)
+            bucket = result.evidence.setdefault("hvm_behavior", [])
+            for det in strong[:3]:
+                note = f"{det.get('detection', 'HVM')}：{det.get('summary', '')}"
+                if note not in bucket:
+                    bucket.append(note)
     for chain in result.chains:
         boost = CHAIN_BOOSTS.get(chain["id"])
         if boost is None:
@@ -3297,6 +3970,16 @@ def analyze(
         if note not in bucket:
             bucket.append(note)
     result.categories = {k: round(min(v, 1.0), 4) for k, v in result.categories.items() if v > 0}
+    # 网络交互 + 加密初始化同时出现：C2 通信/勒索载荷组合证据。全量 28k 良性中
+    # 无同时命中两类行为的样本；单个弱类别（socket API×2 + 算法初始化×1）合成后
+    # 应能反映完整行为链。
+    if result.categories.get("download_network", 0.0) > 0 and result.categories.get("crypto_ransom", 0.0) > 0:
+        if result.categories["crypto_ransom"] < 0.4:
+            result.categories["crypto_ransom"] = 0.4
+            bucket = result.evidence.setdefault("crypto_ransom", [])
+            note = "网络交互与加密初始化组合（C2/勒索载荷行为）"
+            if note not in bucket:
+                bucket.append(note)
     result.score = round(_combine(result.categories), 4)
     if runtime is None and emu.stopped_reason.startswith("exception:"):
         result.notes.append(
